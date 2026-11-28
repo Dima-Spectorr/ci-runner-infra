@@ -66,6 +66,11 @@ dependency failed is skipped rather than cached as a pass. If the repository's o
 node's heap for these tasks, set `build_node_max_old_space_mb` to the same value
 and size `machine_type` to fit. Node sizes its default heap from system RAM, and
 warm `f69cde75` (2026-10-02) lost a bundle to exit 134 on `E2_HIGHCPU_8`.
+Turbo runs 10 tasks at once unless `turbo_concurrency` says otherwise, and the
+slot share the step publishes (`CI_SLOT_VCPUS`) is divided by the same number.
+Set it so each task gets the memory it gets on a runner slot: IntegrateIT's
+admin-api lint ran out of worker heap on `E2_HIGHCPU_32` beside nine other
+tasks, on every warm from 2026-11-26, and passes on a 16 GB slot running 4.
 
 `prepare_command` and `build_command` are still there, and the honest advice is
 not to use them. A command written here is a claim in a Terraform root about a

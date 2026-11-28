@@ -845,7 +845,7 @@ locals {
 
   build_command = coalesce(var.build_command, join(" ", [
     "${local.install_full};",
-    "npx --no-install turbo run ${local.turbo_task_args} --continue=dependencies-successful --cache-dir=${local.turbo_cache_dir_arg}",
+    "npx --no-install turbo run ${local.turbo_task_args} --continue=dependencies-successful --cache-dir=${local.turbo_cache_dir_arg} --concurrency=${local.turbo_concurrency}",
   ]))
 
   # Single-quoted so a directory with a space or a glob character in it is one
@@ -864,10 +864,12 @@ locals {
   # for 330 s and aborted (exit 134). That failed build is what keeps mark-warmed
   # from ever recording the commit, so an unchanged main was rebuilt once per
   # claim window instead of not at all. The share is the hosts' formula with
-  # turbo's concurrent tasks as the slots: this step runs turbo at its default
-  # of 10 (`build_command` passes no `--concurrency`), floored at 1.
-  slot_share                = "CI_SLOT_VCPUS=$(( $(nproc) / ${local.turbo_default_concurrency} )); [ \"$CI_SLOT_VCPUS\" -ge 1 ] || CI_SLOT_VCPUS=1; export CI_SLOT_VCPUS\n"
+  # turbo's concurrent tasks as the slots: `var.turbo_concurrency`, else turbo's
+  # default of 10, floored at 1. The default `build_command` passes the same
+  # number as `--concurrency`, so the share and the tasks run cannot disagree.
+  slot_share                = "CI_SLOT_VCPUS=$(( $(nproc) / ${local.turbo_concurrency} )); [ \"$CI_SLOT_VCPUS\" -ge 1 ] || CI_SLOT_VCPUS=1; export CI_SLOT_VCPUS\n"
   turbo_default_concurrency = 10
+  turbo_concurrency         = coalesce(var.turbo_concurrency, local.turbo_default_concurrency)
 
   build_step_script = "#!/usr/bin/env bash\ntrap 'touch ${local.build_done}' EXIT\n${local.slot_share}${local.skip_guard}${local.derive_step}${local.serve_step}${local.build_command} || { touch ${local.build_failed}; echo '[warm] build failed; publishing what it produced'; }\n${local.serve_summary}"
 
