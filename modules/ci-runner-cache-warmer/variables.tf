@@ -276,6 +276,31 @@ variable "build_node_max_old_space_mb" {
   }
 }
 
+variable "turbo_concurrency" {
+  description = <<-EOT
+    How many turbo tasks the default `build_command` runs at once, passed as
+    `--concurrency`. It is also the divisor of the slot share the build step
+    publishes (`CI_SLOT_VCPUS = nproc / turbo_concurrency`, floored at 1). Null
+    by default, which is turbo's own default of 10.
+
+    Set it so each concurrent task gets the memory a runner slot gives it: the
+    machine's RAM divided by this number should match a slot's RAM divided by
+    the tasks the repository's CI runs on it. Measured (IntegrateIT, every warm
+    from 2026-11-26 to 2026-11-28): admin-api's type-aware lint ran 4 ESLint
+    workers on `E2_HIGHCPU_32` (32 GB) beside nine other tasks and died with
+    ERR_WORKER_OUT_OF_MEMORY, while the same 4 workers pass on a 16 GB runner
+    slot running 4 tasks. A custom `build_command` must pass this value to its
+    own turbo, or the published share describes a concurrency it does not use.
+  EOT
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.turbo_concurrency == null || try(var.turbo_concurrency >= 1 && var.turbo_concurrency <= 64 && floor(var.turbo_concurrency) == var.turbo_concurrency, false)
+    error_message = "turbo_concurrency must be null or a whole number between 1 and 64."
+  }
+}
+
 variable "turbo_cache_dir" {
   description = <<-EOT
     Where turbo leaves its finished task artifacts. The default is turbo's own

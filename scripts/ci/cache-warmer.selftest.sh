@@ -889,9 +889,11 @@ publishes_the_slot_share() { # <main.tf>
   code=$(code_of "$1")
   matches "$code" 'trap .touch \$\{local\.build_done\}. EXIT\\n\$\{local\.slot_share\}' || return 1
   matches "$code" 'turbo_default_concurrency = 10$' || return 1
+  matches "$code" 'turbo_concurrency  *= coalesce\(var\.turbo_concurrency, local\.turbo_default_concurrency\)$' || return 1
+  matches "$code" '\-\-cache-dir=\$\{local\.turbo_cache_dir_arg\} \-\-concurrency=\$\{local\.turbo_concurrency\}"' || return 1
   share=$(printf '%s\n' "$code" | sed -n 's/^  slot_share  *= "\(.*\)\\n"$/\1/p')
   [ -n "$share" ] || return 1
-  share=$(printf '%s' "$share" | sed 's/\${local\.turbo_default_concurrency}/10/; s/\\"/"/g')
+  share=$(printf '%s' "$share" | sed 's/\${local\.turbo_concurrency}/10/; s/\\"/"/g')
   t=$(mktemp -d)
   for n in 32:3 8:1 4:1 160:16; do
     printf '#!/bin/sh\necho %s\n' "${n%%:*}" >"$t/nproc"; chmod +x "$t/nproc"
@@ -1448,7 +1450,15 @@ mutate "the slot share no longer floored at 1" "$MAIN" \
   publishes_the_slot_share
 
 mutate "the slot share sized from the whole machine" "$MAIN" \
-  's@\$(( \$(nproc) / \${local\.turbo_default_concurrency} ))@$(nproc)@' \
+  's@\$(( \$(nproc) / \${local\.turbo_concurrency} ))@$(nproc)@' \
+  publishes_the_slot_share
+
+mutate "the default build no longer runs turbo at the share's concurrency" "$MAIN" \
+  's@ --concurrency=\${local\.turbo_concurrency}",@",@' \
+  publishes_the_slot_share
+
+mutate "var.turbo_concurrency no longer reaches the slot share" "$MAIN" \
+  's@coalesce(var\.turbo_concurrency, local\.turbo_default_concurrency)@local.turbo_default_concurrency@' \
   publishes_the_slot_share
 
 mutate "var.gcloud_image put back on the floating :slim tag" "$VARS" \
