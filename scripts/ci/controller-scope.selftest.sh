@@ -2083,9 +2083,11 @@ check "adopt mutation: without the consolidation skip the surplus host is adopte
 # runnable here.
 # shellcheck disable=SC2016
 _cons_body=$(sed -n '/^    if \[ -n "\${CONS_REL\[\$host\]:-}" \]; then$/,/^    verdict=\$(recycle_decision/p' "$CTRL")
+# shellcheck disable=SC2016
 r=$(printf '%s\n' "$_cons_body" | grep -c 'rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"')
 check "consolidate: a released and a consolidated host both reset the registration clocks" 2 "$r"
-printf '%s\n' "$_cons_body" | sed -n '1,4p' | grep -q '^      continue$' && r=yes || r=no
+r=$(printf '%s\n' "$_cons_body" | sed -n '1,4p' | grep -c '^      continue$')
+[ "$r" -ge 1 ] && r=yes || r=no
 check "consolidate: a host released this tick waits a tick before any verdict" yes "$r"
 # A failed instance list carries no flag and no birth: nothing to remove on.
 # shellcheck disable=SC2016
