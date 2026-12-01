@@ -59,6 +59,9 @@ locals {
   # of demand, and the max_hosts cap is max_hosts of these.
   jobs_per_host = max(1, var.slots_per_host - var.autoscaler_headroom_slots)
 
+  # null = on where the hosts obey ci-cordon (Linux's slot sweep), off on Windows.
+  recycle_cordon_stops_agents = coalesce(var.recycle_cordon_stops_agents, var.host_os == "linux")
+
   common_labels = merge(var.labels, {
     component = "ci-runner-host-pool"
     pool      = var.name
@@ -1006,7 +1009,7 @@ resource "google_compute_instance_template" "controller" {
     # literal "true"/"false" the pool table compares against, never as a bare
     # bool: in jq the STRING "false" is truthy, and this key arms a mechanism
     # that takes runner agents down.
-    "ci-recycle-cordon-stops-agents" = tostring(var.recycle_cordon_stops_agents)
+    "ci-recycle-cordon-stops-agents" = tostring(local.recycle_cordon_stops_agents)
     # Whether the hosts are Spot VMs, so the controller re-runs a failed job
     # whose host was reclaimed. The literal "true"/"false", for the jq reason
     # above.

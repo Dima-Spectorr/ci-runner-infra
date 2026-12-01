@@ -1038,9 +1038,10 @@ variable "recycle_cordon_stops_agents" {
     instant. Nothing running is ever interrupted; the terminating condition just
     stops depending on luck.
 
-    DEFAULT false, the same way `recycle_max_unavailable` shipped: this is a
-    fleet behaviour change and `v5` is `main`, so every consuming repository
-    takes it the moment the tag moves. Enable on one pool, verify, then widen.
+    DEFAULT null, which means ON for a Linux pool and OFF for a Windows one.
+    It shipped opt-in (#948); every Linux pool in the fleet ran it on, and the
+    surplus consolidation (#1765) only removes hosts from a pool that has it,
+    so off had become the costly default. Set `false` to opt a pool out.
 
     TWO THINGS TO KNOW BEFORE ENABLING:
 
@@ -1054,10 +1055,11 @@ variable "recycle_cordon_stops_agents" {
        alert does not fire on a recycle that is working correctly.
 
     Linux only today. Windows pools livelock identically and have no equivalent
-    sweep; see the follow-up issue.
+    sweep; see the follow-up issue. That is why null resolves by `host_os`:
+    `true` on a Windows pool arms a cordon its hosts cannot obey.
   EOT
   type        = bool
-  default     = false
+  default     = null
 }
 
 # --- the cache snapshot ---------------------------------------------------------

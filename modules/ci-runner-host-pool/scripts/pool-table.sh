@@ -129,7 +129,11 @@ pool_table_parse() {
       # mechanism that STOPS RUNNER AGENTS. A table that said "false" and got a
       # cordon taking every idle slot on the host down is not a wrong number, it
       # is capacity leaving the pool.
+      # Absent means the module default: on for Linux, off for Windows, whose
+      # hosts have no sweep to obey the cordon.
       (if (.recycle_cordon_stops_agents == true or .recycle_cordon_stops_agents == "true")
+       then "true"
+       elif .recycle_cordon_stops_agents == null and (.host_os // "linux") == "linux"
        then "true" else "false" end),
       # Defaults to slots, the value the module renders when headroom is 0.
       (.jobs_per_host // .slots // 1),

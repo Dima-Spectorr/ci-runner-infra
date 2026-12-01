@@ -189,11 +189,14 @@ want_field "a real true does arm token minting" 12 true
 # The same trap, one column further along and with a sharper edge (#948). This
 # column arms a cordon that STOPS RUNNER AGENTS on the host, so a quoted boolean
 # is not a wrong number, it is capacity leaving the pool on the next recycle.
-# And a pool that says NOTHING must read false: v5 is main, so the day this
-# merges every consuming repository is running the new parser against a table
-# written before the column existed.
+# A pool that says NOTHING takes the module default: on for Linux, off for
+# Windows, whose hosts have no sweep to obey the cordon.
 run '[{"name":"p","mig":"m","region":"r","runner_labels":"a"}]'
-want_field "a pool that never heard of the cordon flag reads false" 17 false
+want_field "a Linux pool that never heard of the cordon flag reads true" 17 true
+run '[{"name":"p","mig":"m","region":"r","runner_labels":"a","host_os":"windows"}]'
+want_field "a Windows pool that never heard of the cordon flag reads false" 17 false
+run '[{"name":"p","mig":"m","region":"r","runner_labels":"a","recycle_cordon_stops_agents":false}]'
+want_field "a Linux pool that says false stays off" 17 false
 run '[{"name":"p","mig":"m","region":"r","runner_labels":"a",
   "recycle_cordon_stops_agents":"false"}]'
 want_field 'the string "false" does not arm the host-side cordon' 17 false
