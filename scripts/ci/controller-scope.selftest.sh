@@ -2076,6 +2076,22 @@ check "adopt mutation: without the consolidation skip the surplus host is adopte
   'verdict=cordon cordoned=1 reserve=no events=1' \
   "$(adopt_seq 1,1 none 2 '/HOST_CONSOLIDATE_FLAG.*continue$/d')"
 
+# Surplus consolidation removes a host's slots ON PURPOSE. Those gaps must never
+# feed the capacity-lost (partial-) or never-registered (unreg-) clocks, or the
+# host is replaced or deleted the tick it is released. Both resets, and the
+# one-tick wait after a release, are asserted as source because tick_pool is not
+# runnable here.
+# shellcheck disable=SC2016
+_cons_body=$(sed -n '/^    if \[ -n "\${CONS_REL\[\$host\]:-}" \]; then$/,/^    verdict=\$(recycle_decision/p' "$CTRL")
+r=$(printf '%s\n' "$_cons_body" | grep -c 'rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"')
+check "consolidate: a released and a consolidated host both reset the registration clocks" 2 "$r"
+printf '%s\n' "$_cons_body" | sed -n '1,4p' | grep -q '^      continue$' && r=yes || r=no
+check "consolidate: a host released this tick waits a tick before any verdict" yes "$r"
+# A failed instance list carries no flag and no birth: nothing to remove on.
+# shellcheck disable=SC2016
+grep -q '^  \[ -n "\$HOST_BOOTS" \] || cons_may=0$' "$CTRL" && r=yes || r=no
+check "consolidate: no removal on a tick whose instance list failed" yes "$r"
+
 # The adoption runs in the tick after the list and BEFORE the budget count, so
 # an adopted host is counted against max_unavailable on the tick it is adopted.
 _tick=$(fn tick_pool)

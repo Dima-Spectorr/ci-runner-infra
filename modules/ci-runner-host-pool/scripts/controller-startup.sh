@@ -5493,7 +5493,7 @@ consolidate_host() {
 consolidate_deregister_idle() {
   local host="$1" ids id code tok gone=0 held=0 failed=0
   ids=$(printf '%s' "$RUNNERS_JSON" | jq -r --arg h "$host" \
-    '.runners[]? | select((.name | startswith($h + "-s")) and (.busy != true)) | .id' 2>/dev/null)
+    '.runners[]? | select((.name | startswith($h + "-s")) and (.busy == false)) | .id' 2>/dev/null)
   [ -n "$ids" ] || return 0
   tok=$(gh_token) || { log "consolidate $host: no token — idle slots stay registered until the next tick"; return 0; }
   for id in $ids; do
@@ -5832,12 +5832,15 @@ tick_pool() {
   # needs none of them: it only adds capacity back.
   local cons_active=0 cons_count=0 cons_may=1 cons_verdict cons_n cons_tries
   local cons_cands="" cons_rels="" c_busy c_age c_host c_uri c_hold
-  local -A CONS_NEW=()
+  local -A CONS_NEW=() CONS_REL=()
   [ "$RUNNER_ROSTER" = "complete" ] || cons_may=0
   [ "${DEMAND_RUNS_SKIPPED:-0}" = "0" ] || cons_may=0
   [ "$recycle_hosts" -eq 0 ] || cons_may=0
   [ -n "$RUNNERS_JSON" ] || cons_may=0
   [ "${RECYCLE_CORDON_STOPS_AGENTS:-false}" = "true" ] || cons_may=0
+  # An instance list that failed reads every consolidated host as active and
+  # every host as young: no fact to remove on.
+  [ -n "$HOST_BOOTS" ] || cons_may=0
   while IFS=, read -r host status host_tpl host_uri host_action; do
     [ -n "$host" ] && [ "$status" = "RUNNING" ] || continue
     mig_action_in_flight "$host_action" && continue
@@ -5897,6 +5900,7 @@ tick_pool() {
         [ -n "$c_host" ] || continue
         [ "$cons_n" -gt 0 ] || break
         if release_consolidation "$c_host" "$c_uri"; then
+          CONS_REL["$c_host"]=1
           cons_n=$((cons_n - 1))
           cons_count=$((cons_count - 1))
           CONSOLIDATE_RELEASED=$((CONSOLIDATE_RELEASED + 1))
@@ -6018,7 +6022,18 @@ tick_pool() {
     # REPLACE -- buying a host for a host we are removing as surplus. It goes
     # straight to the drain rule, which removes it once its jobs end. An idle
     # slot it still lists (a deregistration that failed) is retried here.
+    # A host released THIS tick is judged on a roster read while it was out of
+    # rotation, so its gaps are ours, not lost capacity: it waits a tick.
+    if [ -n "${CONS_REL[$host]:-}" ]; then
+      rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"
+      continue
+    fi
     if [ "$consolidating" -eq 1 ]; then
+      # The slots it is missing were removed on purpose. Its partial / absent
+      # clocks are reset every tick, so a host released later -- or read on a
+      # tick whose instance list failed and so carries no flag -- starts from
+      # zero rather than from the time it spent consolidated.
+      rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"
       if [ "$HOST_PRESENT" -gt "$busy" ] && [ "$busy" -gt 0 ]; then
         consolidate_deregister_idle "$host"
       fi
