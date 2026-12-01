@@ -270,8 +270,9 @@ A cordoned host is therefore short of registered slots **by design**, for the
 length of the cordon. The controller excludes cordoned hosts from both sides of
 `ci_slots_missing` so that a recycle working correctly does not page anybody.
 
-Opt-in per pool via `recycle_cordon_stops_agents`, **default `false`**. Two
-things follow from that default and from where the code lives:
+Per pool via `recycle_cordon_stops_agents`, **default on for Linux pools and off
+for Windows** (`null` resolves by `host_os`; set `false` to opt out). Two things
+follow from where the code lives:
 
 * The sweep is part of the **host boot script**, so a pool only gains this
   after it has built hosts from a template created by the apply that turned the

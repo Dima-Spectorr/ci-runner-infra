@@ -72,7 +72,7 @@
 # re-registered is not a scheduling target, and it leaves the repository's
 # runner list — so `busy` reaches 0 within one JOB duration rather
 # than whenever a sample happens to land. Same rule, an input that now converges.
-# Behind `recycle_cordon_stops_agents`, default false.
+# Behind `recycle_cordon_stops_agents`, default on for Linux, off for Windows.
 #
 # WHAT THE CORDON PROVIDES, STATED WITHOUT THE OVERCLAIM: no job is ever
 # interrupted, and a slot once removed from the pool never comes back. It does

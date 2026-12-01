@@ -288,15 +288,18 @@ for _flag in --project= --zone=; do
     "$(printf '%s' "$_cordon" | grep -q -- "$_flag" && echo yes || echo no)"
 done
 
-# Gated, and defaulting OFF. v5 is main, so a merge here is live for every
-# consuming repository the moment the tag moves; this mechanism takes runner
-# agents down, so it is opt-in per pool exactly as recycle_max_unavailable was.
+# Gated per pool. The default is null, resolved by host_os: on for Linux, whose
+# slot sweep obeys ci-cordon, off for Windows, whose hosts cannot.
 check "stopping the host's agents is gated on the pool's flag" yes \
   "$(printf '%s' "$_cordon" | grep -q 'RECYCLE_CORDON_STOPS_AGENTS' && echo yes || echo no)"
 
 d=$(sed -n '/^variable "recycle_cordon_stops_agents"/,/^}/p' "$POOL_TF/variables.tf" |
-  grep -oE 'default *= *(true|false)' | grep -oE '(true|false)')
-check "the pool module ships the cordon flag off" false "$d"
+  grep -oE 'default *= *(true|false|null)' | grep -oE '(true|false|null)')
+check "the pool module's cordon flag defaults to null (resolved by host_os)" null "$d"
+r=$(grep -c 'coalesce(var.recycle_cordon_stops_agents, var.host_os == "linux")' "$POOL_TF/main.tf")
+check "null resolves to on for Linux and off for Windows" 1 "$r"
+r=$(grep -c 'tostring(var.recycle_cordon_stops_agents)' "$POOL_TF/main.tf")
+check "the metadata renders the resolved value, never the raw null" 0 "$r"
 
 # The zone is derived from the instance self-link the tick already holds — the
 # one the MIG's managed-instance list hands it. Called with

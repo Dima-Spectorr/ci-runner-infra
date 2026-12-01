@@ -74,7 +74,7 @@ output "pool_descriptor" {
     # `role` is: the parser defaults it to false, and false is right for a pool
     # that says nothing — but a pool that has been switched ON must not be
     # silently switched off again by moving to a shared controller.
-    recycle_cordon_stops_agents = var.recycle_cordon_stops_agents
+    recycle_cordon_stops_agents = local.recycle_cordon_stops_agents
 
     mints_registration_token = var.controller_mints_registration_token
     runner_labels            = local.runner_labels
