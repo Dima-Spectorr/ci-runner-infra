@@ -697,6 +697,9 @@ MIN_HOSTS=0
 MAX_HOSTS=0
 GRACE=900
 REGISTER_GRACE=600
+# Spare hosts surplus consolidation keeps above demand, so a new run starts warm.
+# A constant, not a knob: every pool gets the same rule (one generic binary).
+CONSOLIDATE_HEADROOM_HOSTS=1
 ORPHAN_CONFIRM_TICKS=3
 RECYCLE_MAX_UNAVAILABLE=0
 # OFF until a pool is selected and says otherwise. The same direction every
@@ -3625,7 +3628,7 @@ host_age_seconds() {
 # empty changes NOTHING: an unreadable fact is not a restart, a host with no
 # birth reads young, and a host with no flag is not adopted as cordoned.
 HOST_BOOTS=""
-declare -A HOST_BORN=() HOST_CORDON_FLAG=()
+declare -A HOST_BORN=() HOST_CORDON_FLAG=() HOST_CONSOLIDATE_FLAG=()
 
 collect_host_boots() {
   HOST_BOOTS=""
@@ -3641,7 +3644,7 @@ collect_host_boots() {
     local listed row
     listed=$(timeout 60 gcloud compute instances list --project="$PROJECT" \
       --filter="name~^$MIG_BASE-" \
-      --format="csv[no-heading](name,id,creationTimestamp,lastStartTimestamp,metadata.items.filter(key:ci-cordon).extract(value).flatten())" 2>/dev/null) || listed=""
+      --format="csv[no-heading](name,id,creationTimestamp,lastStartTimestamp,metadata.items.filter(key:ci-cordon).extract(value).flatten(),metadata.items.filter(key:ci-consolidate).extract(value).flatten())" 2>/dev/null) || listed=""
     while IFS= read -r row; do
       pool_owns_host "$MIG_BASE" "${row%%,*}" || continue
       HOST_BOOTS="${HOST_BOOTS:+$HOST_BOOTS$'\n'}$row"
@@ -3651,18 +3654,24 @@ collect_host_boots() {
   return 0
 }
 
-# index_host_boots — HOST_BOOTS (`name,id,created,started,ci-cordon` rows) into
-# HOST_BORN[name] (epoch of the later timestamp) and HOST_CORDON_FLAG[name].
+# index_host_boots — HOST_BOOTS (`name,id,created,started,ci-cordon,ci-consolidate`
+# rows) into HOST_BORN[name] (epoch of the later timestamp), HOST_CORDON_FLAG[name]
+# and HOST_CONSOLIDATE_FLAG[name]. A row without the last column (a list taken
+# before the column existed) reads as not consolidating.
 index_host_boots() {
   # Re-declared, not merely cleared, for the reason RECYCLE_SKIPS is: one
   # controller serves several pools, and a plain assignment keeps the entries.
-  unset HOST_BORN HOST_CORDON_FLAG
-  declare -gA HOST_BORN=() HOST_CORDON_FLAG=()
-  local name id created started flag t epoch born
-  while IFS=, read -r name id created started flag; do
+  unset HOST_BORN HOST_CORDON_FLAG HOST_CONSOLIDATE_FLAG
+  declare -gA HOST_BORN=() HOST_CORDON_FLAG=() HOST_CONSOLIDATE_FLAG=()
+  local name id created started flag cflag t epoch born
+  while IFS=, read -r name id created started flag cflag; do
     case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
     # Exactly `1`, what cordon_host writes. The host template sets the key empty.
     [ "$flag" = "1" ] && HOST_CORDON_FLAG["$name"]=1
+    # Exactly `1`, what consolidate_host writes; release writes 0. Only counted
+    # with the cordon flag beside it: consolidation without the cordon stops
+    # nothing, so it is not consolidation.
+    [ "$flag" = "1" ] && [ "$cflag" = "1" ] && HOST_CONSOLIDATE_FLAG["$name"]=1
     # RFC 3339 with an offset (`2026-10-10T18:26:19.181-07:00`), which jq's
     # fromdateiso8601 refuses — so date(1), and only on a value of the
     # documented shape.
@@ -3763,6 +3772,10 @@ adopt_flagged_cordons() {
   while IFS=, read -r host status rest; do
     [ -n "$host" ] || continue
     [ "${HOST_CORDON_FLAG[$host]:-}" = "1" ] || continue
+    # A CONSOLIDATED host carries ci-cordon=1 too, but it is surplus being
+    # drained, not a recycle. Adopting it would put it in the recycle set, and
+    # the surge floor would then buy a replacement for a host nobody needs.
+    [ "${HOST_CONSOLIDATE_FLAG[$host]:-}" = "1" ] && continue
     [ -f "$STATE_DIR/cordon-$host" ] && continue
     date +%s >"$STATE_DIR/cordon-$host"
     rm -f "$STATE_DIR/reserve-$host"
@@ -5437,6 +5450,89 @@ cordon_host() {
   return 0
 }
 
+# --- consolidation -------------------------------------------------------------
+#
+# consolidate_decision (drain-decision.sh) says WHEN a pool carries surplus
+# hosts; these two do the I/O. A consolidated host carries BOTH ci-cordon=1 —
+# the key its slot loop already obeys, so no host change is needed — and
+# ci-consolidate=1, which is what separates it from a recycle cordon.
+#
+# THE STATE IS THE INSTANCE METADATA, not a file in $STATE_DIR. A controller
+# that is replaced loses its disk, and a marker-only consolidation would then
+# leave a host cordoned with nothing to drain or release it, or be adopted as a
+# recycle cordon (adopt_flagged_cordons) and buy a replacement for surplus.
+# collect_host_boots reads both keys back every tick.
+
+# consolidate_host <host> <self-link>
+# Takes the host out of rotation: the flag first, then its idle runners are
+# deregistered so the slots that are registered but waiting cannot take one
+# more job. A runner executing a job is refused with 422, which is the mid-job
+# guarantee cordon_host relies on too. Returns 1, with nothing changed, when the
+# flag could not be written: without it the slot loop re-registers every slot
+# we remove and the host never empties.
+consolidate_host() {
+  local host="$1" uri="$2" zone err
+  zone=$(zone_of_uri "$uri")
+  [ -n "$zone" ] || { log "consolidate $host: no zone in the instance self-link — not consolidating"; return 1; }
+  if ! err=$(timeout 60 gcloud compute instances add-metadata "$host" \
+    --project="$PROJECT" --zone="$zone" \
+    --metadata=ci-cordon=1,ci-consolidate=1 2>&1 >/dev/null); then
+    event ERROR consolidate-refused "$host" "consolidate $host: could not set ci-cordon=1 — the host stays in rotation" zone="$zone" reason="$(printf '%s\n' "$err" | head -n1 | cut -c1-200)"
+    return 1
+  fi
+  HOST_CORDON_FLAG["$host"]=1
+  HOST_CONSOLIDATE_FLAG["$host"]=1
+  consolidate_deregister_idle "$host"
+  return 0
+}
+
+# consolidate_deregister_idle <host>
+# Deregisters the host's runners that are not executing a job. Re-run every tick
+# while the host still lists one, because a deregistration that failed once must
+# not leave a slot able to take work for ever. Never fatal.
+consolidate_deregister_idle() {
+  local host="$1" ids id code tok gone=0 held=0 failed=0
+  ids=$(printf '%s' "$RUNNERS_JSON" | jq -r --arg h "$host" \
+    '.runners[]? | select((.name | startswith($h + "-s")) and (.busy == false)) | .id' 2>/dev/null)
+  [ -n "$ids" ] || return 0
+  tok=$(gh_token) || { log "consolidate $host: no token — idle slots stay registered until the next tick"; return 0; }
+  for id in $ids; do
+    case "$id" in '' | *[!0-9]*) continue ;; esac
+    rm -f "$STATE_DIR/api-write.hdr" 2>/dev/null
+    code=$(curl "${CURL_TIMEOUTS[@]}" -s -o /dev/null -D "$STATE_DIR/api-write.hdr" -w '%{http_code}' -X DELETE \
+      -H "Authorization: Bearer $tok" \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/$REPO_FULL/actions/runners/$id")
+    gh_rate_note "$code" "$STATE_DIR/api-write.hdr"
+    case "$code" in
+      204 | 404) gone=$((gone + 1)) ;;
+      422) held=$((held + 1)) ;;
+      *) failed=$((failed + 1)) ;;
+    esac
+  done
+  event INFO consolidate-deregister "$host" "consolidate $host: $gone idle slot(s) removed, $held took a job first, $failed with no usable answer" removed="$gone" held="$held" failed="$failed"
+  return 0
+}
+
+# release_consolidation <host> <self-link>
+# Puts a consolidated host back into rotation: both keys to 0. Its slot loop
+# re-reads ci-cordon every 15s and re-registers through a fresh reset. Never
+# fatal: a release that did not land is retried on the next tick that still
+# needs the capacity.
+release_consolidation() {
+  local host="$1" uri="$2" zone err
+  zone=$(zone_of_uri "$uri")
+  [ -n "$zone" ] || return 1
+  if ! err=$(timeout 60 gcloud compute instances add-metadata "$host" \
+    --project="$PROJECT" --zone="$zone" \
+    --metadata=ci-cordon=0,ci-consolidate=0 2>&1 >/dev/null); then
+    event WARNING consolidate-release-refused "$host" "consolidate $host: could not clear ci-cordon — the host stays out of rotation until the next tick" zone="$zone" reason="$(printf '%s\n' "$err" | head -n1 | cut -c1-200)"
+    return 1
+  fi
+  unset 'HOST_CORDON_FLAG[$host]' 'HOST_CONSOLIDATE_FLAG[$host]'
+  return 0
+}
+
 # --- tick --------------------------------------------------------------------
 
 # tick — one pass over the whole REPOSITORY, then one pass per pool.
@@ -5539,6 +5635,11 @@ tick_pool() {
   DRAIN_ERRORS=0
   REAPED=0
   CORDONED=0
+  # Surplus consolidation, per tick (see consolidate_decision).
+  CONSOLIDATED=0
+  CONSOLIDATE_RELEASED=0
+  CONSOLIDATE_DRAINED=0
+  CONSOLIDATING_HOSTS=0
   # Hosts that entered the make-before-break reserve phase this tick.
   RESERVED=0
   # Per-tick cordon accounting, reset with the rest. `held` and `errors` are not
@@ -5602,7 +5703,7 @@ tick_pool() {
   # about. slots_known is the denominator that goes with it: without it a blind
   # tick and a fleet-wide outage produce the same pair of numbers.
   local slots_registered=0 slots_known=0
-  local host status host_tpl host_uri host_action busy idle age verdict hold tpl cordoned recycling partial_for absent_for reserved_for
+  local host status host_tpl host_uri host_action busy idle age verdict hold tpl cordoned consolidating recycling partial_for absent_for reserved_for
   local skip_reason walked=0
   local -A skip_tally=()
 
@@ -5718,6 +5819,98 @@ tick_pool() {
       "$JOBS_PER_HOST" "$MIN_HOSTS")
   fi
 
+  # SURPLUS CONSOLIDATION (consolidate_decision in drain-decision.sh). Jobs
+  # spread over every host, so no host reaches the idle grace and the pool
+  # holds its peak size. Here the pool is packed: while more hosts take work
+  # than demand plus headroom needs, ONE is taken out of rotation per tick, and
+  # the walk below drains it the moment its own jobs end. When demand grows
+  # back, consolidated hosts are released before the autoscaler buys new ones.
+  #
+  # Removal needs facts it can trust: the whole roster read, demand not
+  # truncated, no recycle in flight (the recycle owns the surge floor), and a
+  # pool whose hosts obey ci-cordon (recycle_cordon_stops_agents). A release
+  # needs none of them: it only adds capacity back.
+  local cons_active=0 cons_count=0 cons_may=1 cons_verdict cons_n cons_tries
+  local cons_cands="" cons_rels="" c_busy c_age c_host c_uri c_hold
+  local -A CONS_NEW=() CONS_REL=()
+  [ "$RUNNER_ROSTER" = "complete" ] || cons_may=0
+  [ "${DEMAND_RUNS_SKIPPED:-0}" = "0" ] || cons_may=0
+  [ "$recycle_hosts" -eq 0 ] || cons_may=0
+  [ -n "$RUNNERS_JSON" ] || cons_may=0
+  [ "${RECYCLE_CORDON_STOPS_AGENTS:-false}" = "true" ] || cons_may=0
+  # An instance list that failed reads every consolidated host as active and
+  # every host as young: no fact to remove on.
+  [ -n "$HOST_BOOTS" ] || cons_may=0
+  while IFS=, read -r host status host_tpl host_uri host_action; do
+    [ -n "$host" ] && [ "$status" = "RUNNING" ] || continue
+    mig_action_in_flight "$host_action" && continue
+    if [ -f "$STATE_DIR/reserve-$host" ] || [ -f "$STATE_DIR/cordon-$host" ]; then
+      continue
+    fi
+    host_facts "$host"
+    if [ "${HOST_CONSOLIDATE_FLAG[$host]:-}" = "1" ]; then
+      cons_count=$((cons_count + 1))
+      cons_rels+="$HOST_BUSY $host $host_uri"$'\n'
+      continue
+    fi
+    cons_active=$((cons_active + 1))
+    # A candidate is a host that has registered (a booting one is capacity on
+    # its way, never a victim), is on the current template (a stale one is the
+    # recycle's to replace) and carries no cordon flag of any kind.
+    c_age=$(host_age_seconds "$host")
+    [ "$c_age" -ge "$REGISTER_GRACE" ] || continue
+    case "$HOST_REG" in present | partial) ;; *) continue ;; esac
+    [ "$(template_state "$host_tpl")" = "current" ] || continue
+    [ "${HOST_CORDON_FLAG[$host]:-}" = "1" ] && continue
+    [ -n "$host_uri" ] || continue
+    cons_cands+="$HOST_BUSY $c_age $host $host_uri"$'\n'
+  done <<<"$HOSTS"
+
+  cons_verdict=$(consolidate_decision "$DEMAND_TOTAL" "$JOBS_PER_HOST" "$MIN_HOSTS" \
+    "$CONSOLIDATE_HEADROOM_HOSTS" "$cons_active" "$cons_count" "$cons_may")
+  case "$cons_verdict" in
+    cordon\ *)
+      # The emptiest host moves the fewest jobs' worth of waiting; on a tie the
+      # oldest, the one closest to its next recycle anyway. A host a live run's
+      # pin holds is passed over, because cordoning it would send that run's
+      # next jobs somewhere cold. At most two hold reads per tick: each is a
+      # guest-attribute call against a per-instance rate limit.
+      cons_tries=0
+      while read -r c_busy c_age c_host c_uri; do
+        [ -n "$c_host" ] || continue
+        cons_tries=$((cons_tries + 1))
+        [ "$cons_tries" -le 2 ] || break
+        c_hold=$(pin_hold_gate "$c_host" "$c_uri")
+        case "$c_hold" in hold:*) continue ;; esac
+        if consolidate_host "$c_host" "$c_uri"; then
+          CONS_NEW["$c_host"]=1
+          CONSOLIDATED=$((CONSOLIDATED + 1))
+          cons_count=$((cons_count + 1))
+          event INFO consolidate "$c_host" "consolidate $c_host: out of rotation as surplus ($cons_verdict demand=$DEMAND_TOTAL busy=$c_busy) — drained when its jobs end" busy="$c_busy" demand="$DEMAND_TOTAL" verdict="$cons_verdict"
+        fi
+        break
+      done < <(printf '%s' "$cons_cands" | sort -k1,1n -k2,2nr)
+      ;;
+    release\ *)
+      # Busiest first: it is the one that would otherwise stay up longest
+      # doing nothing for the demand it could serve.
+      cons_n=${cons_verdict#release }
+      cons_n=${cons_n%% *}
+      while read -r c_busy c_host c_uri; do
+        [ -n "$c_host" ] || continue
+        [ "$cons_n" -gt 0 ] || break
+        if release_consolidation "$c_host" "$c_uri"; then
+          CONS_REL["$c_host"]=1
+          cons_n=$((cons_n - 1))
+          cons_count=$((cons_count - 1))
+          CONSOLIDATE_RELEASED=$((CONSOLIDATE_RELEASED + 1))
+          event INFO consolidate-release "$c_host" "consolidate $c_host: back in rotation ($cons_verdict demand=$DEMAND_TOTAL)" busy="$c_busy" demand="$DEMAND_TOTAL" verdict="$cons_verdict"
+        fi
+      done < <(printf '%s' "$cons_rels" | sort -k1,1nr)
+      ;;
+  esac
+  CONSOLIDATING_HOSTS=$cons_count
+
   while IFS=, read -r host status host_tpl host_uri host_action; do
     [ -n "$host" ] || continue
 
@@ -5740,6 +5933,15 @@ tick_pool() {
     # accounting that follows has to know about it. One file test.
     cordoned=0
     [ -f "$STATE_DIR/cordon-$host" ] && cordoned=1
+    # Consolidated BEFORE this tick. A host consolidated in the pass above was
+    # judged on the runner list read at the start of the tick, which still shows
+    # the idle slots it has just deregistered; it is drained from the next tick,
+    # on a list that has seen the deregistration.
+    consolidating=0
+    if [ "${HOST_CONSOLIDATE_FLAG[$host]:-}" = "1" ] && [ -z "${CONS_NEW[$host]:-}" ] &&
+      [ "$cordoned" -eq 0 ] && [ ! -f "$STATE_DIR/reserve-$host" ]; then
+      consolidating=1
+    fi
 
     # SLOTS THAT ANSWER, over hosts old enough to have answered. A host still
     # inside its registration grace has not registered YET, and a host that is
@@ -5762,7 +5964,8 @@ tick_pool() {
     # Excluded from both `known` and `registered`, so the host contributes
     # nothing rather than a negative.
     if [ "$HOST_PRESENT" -ge 0 ] && [ "$status" = "RUNNING" ] &&
-      [ "$cordoned" -eq 0 ] && [ "$age" -ge "$REGISTER_GRACE" ]; then
+      [ "$cordoned" -eq 0 ] && [ -z "${HOST_CONSOLIDATE_FLAG[$host]:-}" ] &&
+      [ "$age" -ge "$REGISTER_GRACE" ]; then
       slots_known=$((slots_known + SLOTS))
       slots_registered=$((slots_registered + HOST_PRESENT))
     fi
@@ -5812,6 +6015,51 @@ tick_pool() {
     in_set=0
     if [ "$status" = "RUNNING" ] && { [ "$cordoned" -eq 1 ] || [ "$reserved_for" -ge 0 ]; }; then
       in_set=1
+    fi
+
+    # A CONSOLIDATED host skips the recycle rule. Its deregistered slots read
+    # as partial or absent, which the recycle rule would call lost capacity and
+    # REPLACE -- buying a host for a host we are removing as surplus. It goes
+    # straight to the drain rule, which removes it once its jobs end. An idle
+    # slot it still lists (a deregistration that failed) is retried here.
+    # A host released THIS tick is judged on a roster read while it was out of
+    # rotation, so its gaps are ours, not lost capacity: it waits a tick.
+    if [ -n "${CONS_REL[$host]:-}" ]; then
+      rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"
+      continue
+    fi
+    if [ "$consolidating" -eq 1 ]; then
+      # The slots it is missing were removed on purpose. Its partial / absent
+      # clocks are reset every tick, so a host released later -- or read on a
+      # tick whose instance list failed and so carries no flag -- starts from
+      # zero rather than from the time it spent consolidated.
+      rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"
+      if [ "$HOST_PRESENT" -gt "$busy" ] && [ "$busy" -gt 0 ]; then
+        consolidate_deregister_idle "$host"
+      fi
+      verdict=$(drain_decision "$status" "$busy" "$idle" "$GRACE" "$pool_size" "$surge_floor" "$HOST_REG" \
+        "$age" "$REGISTER_GRACE" "$RUNNER_ROSTER" "$absent_for" 1)
+      case "$verdict" in
+        drain:*)
+          c_hold=$(pin_hold_gate "$host" "$host_uri")
+          case "$c_hold" in
+            hold:*)
+              pin_veto_event "$host" "$verdict" "$c_hold"
+              PIN_HELD=$((PIN_HELD + 1))
+              continue
+              ;;
+          esac
+          event INFO drain-decision "$host" "$host: $verdict" verdict="$verdict"
+          draining=$((draining + 1))
+          if drain_host "$host"; then
+            CONSOLIDATE_DRAINED=$((CONSOLIDATE_DRAINED + 1))
+            if [ "$status" = "RUNNING" ]; then
+              pool_size=$((pool_size - 1))
+            fi
+          fi
+          ;;
+      esac
+      continue
     fi
 
     verdict=$(recycle_decision "$status" "$tpl" "$busy" "$HOST_REG" \
@@ -6234,6 +6482,13 @@ tick_pool() {
   queue_series "ci_recycle_verdicts" "$RESERVED" '"outcome":"reserved"'
   queue_series "ci_recycle_verdicts" "$CORDONED" '"outcome":"cordoned"'
   queue_series "ci_recycle_verdicts" "$RETIRED" '"outcome":"retired"'
+  # Surplus consolidation. `ci_consolidated_hosts` is the gauge (hosts out of
+  # rotation right now); the verdicts are per-tick deltas. `consolidated`
+  # climbing with `drained` flat is a pool whose surplus hosts never empty.
+  queue_series "ci_consolidated_hosts" "$CONSOLIDATING_HOSTS"
+  queue_series "ci_consolidate_verdicts" "$CONSOLIDATED" '"outcome":"consolidated"'
+  queue_series "ci_consolidate_verdicts" "$CONSOLIDATE_RELEASED" '"outcome":"released"'
+  queue_series "ci_consolidate_verdicts" "$CONSOLIDATE_DRAINED" '"outcome":"drained"'
   # The three that separate a cordon that is WORKING from one that is not, and
   # from one that never got an answer. Published as a fixed set including the
   # zeroes, for the reason the skip reasons below give: a series that appears

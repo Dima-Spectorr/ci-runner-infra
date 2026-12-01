@@ -648,7 +648,8 @@ unnoted=$(awk '
   fn != "" && /gh_rate_note / { note++ }
   /^\}/ { if (fn != "" && url > 0) { seen++; if (note < url) printf "%s ", fn }; fn = "" }
   END { printf "seen=%d", seen }' "$CTRL")
-check "every function that calls GitHub notes its requests (nine of them)" "seen=9" "$unnoted"
+# Ten since surplus consolidation: consolidate_deregister_idle.
+check "every function that calls GitHub notes its requests (ten of them)" "seen=10" "$unnoted"
 
 if sed -n '/^tick() {/,/^}/p' "$CTRL" \
    | awk '/gh_rate_tick_summary/{s=NR} /queue_controller_series/{q=NR} END{exit !(s && q && s < q)}'; then

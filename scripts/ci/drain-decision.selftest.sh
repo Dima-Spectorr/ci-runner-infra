@@ -198,5 +198,49 @@ action no "gcloud prints the enum upper-case; nothing else matches" deleting
 expect drain "STOPPING with no delete in flight is still a terminal host" \
   STOPPING 0 0 900 1 0 absent
 
+# --- surplus consolidation: the drain half (rule 4b) ---------------------------
+# args: status busy idle grace pool floor reg age reg_grace roster absent_for consolidating
+expect drain:consolidated "a consolidated idle host drains without waiting the warm grace" \
+  RUNNING 0 5 900 6 0 present 3600 600 complete 0 1
+expect drain:consolidated "its deregistered slots read absent: still drained at once, not after the boot grace" \
+  RUNNING 0 0 900 6 0 absent 3600 600 complete 0 1
+expect keep:busy "a consolidated host is never drained under a running job" \
+  RUNNING 2 0 900 6 0 partial 3600 600 complete 0 1
+expect keep:at-floor "a consolidated host still respects the floor" \
+  RUNNING 0 99 900 2 2 present 3600 600 complete 0 1
+expect keep:registration-unknown "a blind tick keeps a consolidated host" \
+  RUNNING 0 99 900 6 0 unknown 3600 600 complete 0 1
+expect keep:roster-incomplete "a truncated roster keeps a consolidated host" \
+  RUNNING 0 99 900 6 0 absent 3600 600 partial 0 1
+expect keep:warm "without the flag the same host stays warm" \
+  RUNNING 0 5 900 6 0 present 3600 600 complete 0 0
+
+# --- surplus consolidation: the packing half ----------------------------------
+# args: demand jobs_per_host min headroom active consolidating may_cordon
+cons() { # <want-prefix> <description> <args...>
+  local want="$1" desc="$2" got
+  shift 2
+  got=$(consolidate_decision "$@")
+  if [[ "$got" == "$want"* ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  args: %s\n  want: %s*\n  got:  %s\n' "$desc" "$*" "$want" "$got"
+  fi
+}
+cons "cordon 1 target=7" "measured case: 23 jobs on 16 four-slot hosts packs toward 6+1" 23 4 0 1 16 0 1
+cons "cordon 1" "only ONE host per tick, however large the surplus" 0 4 0 1 20 0 1
+cons "hold target=7 active=7" "at target nothing moves" 23 4 0 1 7 3 1
+cons "hold" "a reading not good enough to remove capacity removes none" 0 4 0 1 20 0 0
+cons "release 2 target=7 active=5" "demand grew: release consolidated hosts before buying new ones" 23 4 0 1 5 4 1
+cons "release 1" "never release more hosts than are consolidated" 40 4 0 1 2 1 1
+cons "release 3" "release does not need trusted facts: it only adds capacity" 23 4 0 1 4 3 0
+cons "hold target=3" "the floor is a target too" 0 4 3 1 3 0 1
+cons "cordon 1 target=3" "above the floor, surplus over it is packed" 0 4 3 1 4 0 1
+cons "hold target=1 active=1" "an idle pool keeps the headroom host for the drain grace to remove" 0 4 0 1 1 0 1
+cons "hold target=1 active=0" "an empty pool with nothing consolidated does nothing" 0 4 0 1 0 0 1
+cons "cordon 1 target=4" "jobs_per_host matches the autoscaler: ceil(10/4)+1" 10 4 0 1 5 0 1
+cons "hold target=0 active=0" "garbage inputs read as zero, never as a cordon" x 0 y z q r 1
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

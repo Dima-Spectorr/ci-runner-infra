@@ -218,7 +218,8 @@ check "host row: no basename transform shares the key with the self-link" 0 "$r"
 # guard each call site already had, and the wrong answer looked like a right one.
 # shellcheck disable=SC2016
 r=$(grep -c 'zone=$(zone_of_uri "$uri")' "$CTRL")
-check "host row: all five zone derivations go through zone_of_uri" 5 "$r"
+# Seven since surplus consolidation: consolidate_host and release_consolidation.
+check "host row: all seven zone derivations go through zone_of_uri" 7 "$r"
 # ONE, and it is zone_of_uri's own body. A second is a call site that went back
 # to doing it by hand, which is the regression this whole section is about.
 # shellcheck disable=SC2016
@@ -235,7 +236,8 @@ check "zone_of_uri: an empty string yields nothing" "" "$(zone_of_uri '')"
 check "zone_of_uri: a zone URI with no instance yields nothing" "" \
   "$(zone_of_uri 'https://www.googleapis.com/compute/v1/projects/p/zones/test-zone-a')"
 r=$(grep -c 'while IFS=, read -r host status host_tpl host_uri host_action; do' "$CTRL")
-check "host row: both host walks split on the comma" 2 "$r"
+# Three: the consolidation pass walks the rows before the main walk does.
+check "host row: all three host walks split on the comma" 3 "$r"
 # Five names, not four: with four, `read` glues the fifth column onto the
 # self-link ("https://.../instances/h,DELETING") and every zone derived from it
 # is wrong, while currentAction silently reads empty.
@@ -850,8 +852,10 @@ check "regtoken: no --metadata value is interpolated onto the command line" 0 "$
 # diff that slides past because the assertion above happens to still hold.
 # shellcheck disable=SC2016
 r=$(grep -c -- '--metadata=' "$CTRL")
-# The third is ci-drain=1 (#1481), a literal flag, not a credential.
-check "regtoken: still only the three known --metadata arguments" 3 "$r"
+# The third is ci-drain=1 (#1481), a literal flag, not a credential. The
+# fourth and fifth are surplus consolidation's ci-cordon/ci-consolidate pair,
+# set to literal 1 and cleared to literal 0.
+check "regtoken: still only the five known --metadata arguments" 5 "$r"
 # shellcheck disable=SC2016
 grep -q -- '--metadata="${REG_TOKEN_KEY}-issued-${boot}=1"' "$CTRL" && r=yes || r=no
 check "regtoken: and it carries only the issued marker, never the token" yes "$r"
@@ -1970,7 +1974,7 @@ check "age: read from the list, never from a file, and an unlisted host is 0" \
 # The list call. gcloud is a shell function in every harness here and accepts
 # any flag, so the projection is asserted as text — it was run against a live
 # pool, where it returned `name,<numeric id>,<created>,<started>,<1|empty>` per host.
-_PROJ='csv[no-heading](name,id,creationTimestamp,lastStartTimestamp,metadata.items.filter(key:ci-cordon).extract(value).flatten())'
+_PROJ='csv[no-heading](name,id,creationTimestamp,lastStartTimestamp,metadata.items.filter(key:ci-cordon).extract(value).flatten(),metadata.items.filter(key:ci-consolidate).extract(value).flatten())'
 boot_list() { # <MIG_BASE> <gcloud rc>
   local dir; dir=$(mktemp -d)
   : >"$dir/calls"
@@ -2057,6 +2061,38 @@ check "adopt: an unflagged host is reserved as before" \
 check "adopt mutation: not adopting is the incident again" \
   'verdict=reserve cordoned=0 reserve=no events=0' \
   "$(adopt_seq 1 none 2 's@^    date +%s >"\$STATE_DIR/cordon-\$host"$@    continue@')"
+
+# A CONSOLIDATED host (ci-cordon=1 AND ci-consolidate=1) is surplus being
+# drained, not a recycle: adopting it would buy a replacement for a host the
+# controller is removing because nobody needs it.
+check "adopt: a consolidated host is not adopted as a recycle cordon" \
+  'verdict=reserve cordoned=0 reserve=no events=0' "$(adopt_seq 1,1 none 2)"
+check "adopt: ci-consolidate without ci-cordon is not consolidation, and not adopted either" \
+  'verdict=reserve cordoned=0 reserve=no events=0' "$(adopt_seq ,1 none 2)"
+check "adopt: a released host (both keys 0) is not adopted" \
+  'verdict=reserve cordoned=0 reserve=no events=0' "$(adopt_seq 0,0 none 2)"
+# shellcheck disable=SC2016
+check "adopt mutation: without the consolidation skip the surplus host is adopted" \
+  'verdict=cordon cordoned=1 reserve=no events=1' \
+  "$(adopt_seq 1,1 none 2 '/HOST_CONSOLIDATE_FLAG.*continue$/d')"
+
+# Surplus consolidation removes a host's slots ON PURPOSE. Those gaps must never
+# feed the capacity-lost (partial-) or never-registered (unreg-) clocks, or the
+# host is replaced or deleted the tick it is released. Both resets, and the
+# one-tick wait after a release, are asserted as source because tick_pool is not
+# runnable here.
+# shellcheck disable=SC2016
+_cons_body=$(sed -n '/^    if \[ -n "\${CONS_REL\[\$host\]:-}" \]; then$/,/^    verdict=\$(recycle_decision/p' "$CTRL")
+# shellcheck disable=SC2016
+r=$(printf '%s\n' "$_cons_body" | grep -c 'rm -f "$STATE_DIR/partial-$host" "$STATE_DIR/unreg-$host"')
+check "consolidate: a released and a consolidated host both reset the registration clocks" 2 "$r"
+r=$(printf '%s\n' "$_cons_body" | sed -n '1,4p' | grep -c '^      continue$')
+[ "$r" -ge 1 ] && r=yes || r=no
+check "consolidate: a host released this tick waits a tick before any verdict" yes "$r"
+# A failed instance list carries no flag and no birth: nothing to remove on.
+# shellcheck disable=SC2016
+grep -q '^  \[ -n "\$HOST_BOOTS" \] || cons_may=0$' "$CTRL" && r=yes || r=no
+check "consolidate: no removal on a tick whose instance list failed" yes "$r"
 
 # The adoption runs in the tick after the list and BEFORE the budget count, so
 # an adopted host is counted against max_unavailable on the tick it is adopted.
@@ -2165,8 +2201,8 @@ fn drain_host_proven | grep -c '"\$STATE_DIR/boot-\$host"' >/dev/null && r=yes |
 check "restart: the boot record is removed with the host" yes "$r"
 grep -q '^HOST_BOOTS=""$' "$CTRL" && r=yes || r=no
 check "restart: HOST_BOOTS exists at file scope for a tick under set -u" yes "$r"
-grep -q '^declare -A HOST_BORN=() HOST_CORDON_FLAG=()$' "$CTRL" && r=yes || r=no
-check "restart: HOST_BORN and HOST_CORDON_FLAG exist at file scope for a tick under set -u" yes "$r"
+grep -q '^declare -A HOST_BORN=() HOST_CORDON_FLAG=() HOST_CONSOLIDATE_FLAG=()$' "$CTRL" && r=yes || r=no
+check "restart: HOST_BORN, HOST_CORDON_FLAG and HOST_CONSOLIDATE_FLAG exist at file scope for a tick under set -u" yes "$r"
 grep -q 'STATE_DIR/seen-' "$CTRL" && r=no || r=yes
 check "restart: no seen- file is read, written or removed any more" yes "$r"
 
