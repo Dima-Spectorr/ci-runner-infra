@@ -378,7 +378,7 @@ guards_destroys_before_apply() {
   # The image has no plan reader on PATH; gcloud's bundled python3 must be put
   # there BEFORE the call, or every apply with changes is refused.
   local path_n
-  path_n=$(printf '%s\n' "$body" | grep -nF 'export PATH="$PATH:/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin"' | head -1 | cut -d: -f1)
+  path_n=$(printf '%s\n' "$body" | grep -nF 'ln -s /usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3 /usr/local/bin/python3' | head -1 | cut -d: -f1)
   [ -n "$path_n" ] && [ "$path_n" -lt "$call_n" ] || return 1
   # The JSON the guard judges is the one rendered from THIS tf.plan (#1588): the
   # plan step hashes both, and the guard checks that pair — and stops — before
