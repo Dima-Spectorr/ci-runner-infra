@@ -262,6 +262,12 @@ output "metric_names" {
       # on top of the max_hosts cap. Non-zero only during a rollout; stuck
       # non-zero with ci_hosts_stale_template at 0 is a leaked reservation.
       "ci_recycle_surge_hosts",
+      # Surplus consolidation. The gauge is hosts taken out of rotation as
+      # surplus and waiting for their own jobs to end; the verdicts are per-tick
+      # deltas (consolidated / released / drained). `consolidated` climbing with
+      # `drained` flat is a pool whose surplus hosts never empty.
+      "ci_consolidated_hosts",
+      "ci_consolidate_verdicts",
       "ci_poller_heartbeat",
       # Pools the controller's own table refused at boot. A rejected pool has no
       # series of its own — it is simply never ticked — so there is nothing to

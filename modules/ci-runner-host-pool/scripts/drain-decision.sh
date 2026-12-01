@@ -52,7 +52,7 @@ mig_action_in_flight() {
 
 # drain_decision <instance_status> <busy_slots> <idle_seconds> <grace_seconds> \
 #                <pool_size> <min_hosts> <registration_state> \
-#                [age_seconds] [register_grace_seconds] [roster_state] #                [absent_seconds]
+#                [age_seconds] [register_grace_seconds] [roster_state] #                [absent_seconds] [consolidating]
 #
 #   instance_status     : GCE instanceStatus (RUNNING, TERMINATED, ...).
 #   busy_slots          : how many of this host's K runner agents are executing
@@ -98,6 +98,8 @@ mig_action_in_flight() {
 #                         of one reset. That is not death; persistence is. Default
 #                         is age_seconds, the same convention as above: a caller
 #                         with no clock gets the age-only rule.
+#   consolidating       : 1 when the controller has taken this host out of
+#                         rotation as surplus (ci-consolidate=1). Default 0.
 #
 # Echoes "drain:<reason>" or "keep:<reason>". Always exits 0 -- the verdict is
 # the output, not the status, so a `set -e` caller cannot be tripped by a keep.
@@ -113,6 +115,7 @@ drain_decision() {
   local reg_grace="${9:-0}"
   local roster="${10:-complete}"
   local absent_for="${11:-$age}"
+  local consolidating="${12:-0}"
 
   # 1. A host in a terminal power state can hold no job. Delete unconditionally.
   #    This is the path that reclaims a host that crashed or was stopped out of
@@ -183,6 +186,17 @@ drain_decision() {
     return 0
   fi
 
+  # 4b. A CONSOLIDATED host is surplus the controller already took out of
+  #     rotation (consolidate_decision below): ci-cordon stops its slots
+  #     re-registering, so once its last job ends it can never take another one.
+  #     Waiting the warm grace keeps nothing warm -- it only bills. Below rules
+  #     2, 2b, 3 and 4 on purpose: an unreadable roster, a busy slot or the
+  #     floor still keep it.
+  if [ "$consolidating" = "1" ]; then
+    echo "drain:consolidated reg=$reg pool=$pool>min=$floor"
+    return 0
+  fi
+
   # 5. A host with NO agents registered never joined the pool (failed boot,
   #    bad token, image regression). It cannot receive work and it cannot
   #    self-heal, so it is drained rather than kept for the idle grace window --
@@ -237,5 +251,72 @@ drain_decision() {
   #    Runner.Worker remains, and only then delete the instance. This verdict
   #    authorises that sequence; it does not authorise a bare delete.
   echo "drain:idle-past-grace idle=${idle}s>=${grace}s reg=$reg pool=$pool>min=$floor"
+  return 0
+}
+
+# consolidate_decision <demand> <jobs_per_host> <min_hosts> <headroom_hosts> \
+#                      <active_hosts> <consolidating_hosts> <may_cordon>
+#
+# WHY. GitHub hands a job to ANY idle registered runner, so work spreads over
+# every host in a pool, and a host that takes one job every few minutes never
+# reaches the idle grace that drain_decision rule 6 waits for. An ONLY_UP pool
+# therefore settles at its PEAK size, not at its demand. Measured on the
+# busiest pool, 2026-11-24..12-01: 15.6 hosts paid for against 5.7 hosts of
+# jobs. The drain rule is right about each host on its own. The waste comes
+# from the spreading, so the fix packs the work onto fewer hosts: take whole
+# hosts out of rotation (ci-cordon) until the rest can carry the demand, and
+# drain each one as soon as its own jobs end (drain_decision rule 4b).
+#
+#   demand              : the pool's jobs, queued plus running (D_TOTAL).
+#   jobs_per_host       : slots per host; the autoscaler's
+#                         single_instance_assignment.
+#   min_hosts           : the configured floor.
+#   headroom_hosts      : spare hosts kept above demand, so a new run starts
+#                         on a warm host instead of waiting for a boot.
+#   active_hosts        : RUNNING hosts that take work: not consolidating, not
+#                         in the recycle set. Booting hosts count, because they
+#                         are capacity already paid for.
+#   consolidating_hosts : RUNNING hosts already out of rotation.
+#   may_cordon          : 1 when this tick's facts are good enough to remove
+#                         capacity (whole roster read, demand not truncated, no
+#                         recycle in flight). 0 still allows a release, which
+#                         ADDS capacity, so it may follow a weaker reading.
+#
+# Target = max(min_hosts, ceil(demand / jobs_per_host) + headroom_hosts). That
+# is never below the autoscaler's own size, ceil(demand / jobs_per_host), so a
+# drain this asks for is never bought back on the next tick.
+#
+# Echoes one of:
+#   cordon 1  - one active host above target; take ONE out this tick. One per
+#               tick, so a demand reading that is briefly low costs one host's
+#               jobs moving, not the pool.
+#   release N - demand grew past the active hosts; put N consolidating hosts
+#               back into rotation (they still have warm caches).
+#   hold      - nothing to do.
+# Always exits 0.
+consolidate_decision() {
+  local demand="${1:-0}" per="${2:-1}" minh="${3:-0}" head="${4:-1}"
+  local active="${5:-0}" cons="${6:-0}" may="${7:-0}"
+  local v
+  for v in demand minh head active cons; do
+    case "${!v}" in '' | *[!0-9]*) printf -v "$v" 0 ;; esac
+  done
+  case "$per" in '' | *[!0-9]*) per=1 ;; esac
+  [ "$per" -ge 1 ] || per=1
+
+  local target=$(((demand + per - 1) / per + head))
+  [ "$target" -lt "$minh" ] && target=$minh
+
+  if [ "$active" -lt "$target" ] && [ "$cons" -gt 0 ]; then
+    local n=$((target - active))
+    [ "$n" -gt "$cons" ] && n=$cons
+    echo "release $n target=$target active=$active"
+    return 0
+  fi
+  if [ "$may" = "1" ] && [ "$active" -gt "$target" ]; then
+    echo "cordon 1 target=$target active=$active"
+    return 0
+  fi
+  echo "hold target=$target active=$active"
   return 0
 }

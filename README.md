@@ -95,6 +95,32 @@ A `keep:` verdict is never an error. A host is kept when it is busy, when the
 pool is at its floor, when GitHub could not be asked, or when it is idle but
 still inside its warm window.
 
+### Packing a pool that never goes idle
+
+GitHub hands a queued job to any idle runner, so a pool's jobs spread over every
+host it has and no host ever stays idle for the grace: the pool holds its peak
+size all day (measured on two pools: 15.6 hosts paid for 5.7 needed, 12.5 for
+2.1). The idle rule alone cannot fix that, so each tick also runs
+`consolidate_decision()` (same file, pure, self-tested):
+
+- **target** = `max(min_hosts, ceil(demand / jobs_per_host) + 1)` — never below
+  what the autoscaler itself would ask for, so a removal is never bought back.
+- More hosts in rotation than target → **one** host per tick, the emptiest
+  (oldest on a tie, never one a live run's pin holds), gets `ci-cordon=1` and
+  `ci-consolidate=1` in its instance metadata and its idle slots deregistered.
+  It takes no new job; from the next tick the drain rule removes it the moment
+  its own jobs end, skipping the idle grace and the recycle rule.
+- Fewer hosts in rotation than target while some are consolidated → those are
+  **released** (both keys back to 0, busiest first) before the autoscaler buys
+  new ones.
+
+Removal acts only on trusted facts: the whole runner roster read, demand not
+truncated, no recycle in flight, and a pool whose hosts obey `ci-cordon`
+(`recycle_cordon_stops_agents`). The state lives in GCE metadata, not on the
+controller's disk, so a replaced controller resumes it. Watch
+`ci_consolidated_hosts` and `ci_consolidate_verdicts{consolidated,released,drained}`;
+`consolidated` climbing with `drained` flat is surplus hosts whose jobs never end.
+
 ### Getting a new template onto a busy host
 
 `terraform apply` moves the *definition* of a host. It does not move a host. The
@@ -915,7 +941,8 @@ collapses to zero the moment work starts), `ci_demand_queued`,
 `ci_slots_busy`, `ci_host_idle_seconds_max`, `ci_queue_wait_seconds_max`,
 `ci_job_running_seconds_max`, `ci_mig_target_size`, `ci_drain_verdicts{outcome}`,
 `ci_orphan_registrations_reaped`, `ci_hosts_stale_template`,
-`ci_recycle_verdicts{outcome}`, `ci_poller_heartbeat`.
+`ci_recycle_verdicts{outcome}`, `ci_consolidated_hosts`,
+`ci_consolidate_verdicts{outcome}`, `ci_poller_heartbeat`.
 
 **The controller's own health.** `ci_tick_seconds`,
 `ci_runner_list_blind_ticks`, `ci_demand_runs_skipped`,
