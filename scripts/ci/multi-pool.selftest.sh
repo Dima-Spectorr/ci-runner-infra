@@ -313,8 +313,10 @@ legacy=$(
   printf '%s' "$POOLS_JSON" | pool_table_parse 2>/dev/null | tr '\t' '|'
 )
 check "legacy: one row, and every absent key took its default" \
-  "telnet|ci-runner-host-telnet|region-1|3|0|6|900|600|3|1|linux|false|ci|30|900|self-hosted,linux,gcp|false|3|false" \
+  "telnet|ci-runner-host-telnet|region-1|3|0|6|900|600|3|1|linux|false|ci|30|900|self-hosted,linux,gcp|true|3|false" \
   "$legacy"
+# Column 17 (the cordon flag) reads true: absent on a Linux pool takes the
+# module default, on for Linux, off for Windows.
 
 # --- 5. `background` is in the LINUX pool's match set only (#1533) ------------
 #
