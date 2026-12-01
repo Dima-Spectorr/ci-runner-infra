@@ -172,6 +172,10 @@ locals {
       exit 1
     fi
     printf '%s' '${local.guard_script_gz}' | base64 -d | gzip -d > /workspace/tf-apply-guard.sh
+    # cloud-sdk:slim (Debian 13) ships neither jq nor python3 on PATH; gcloud's
+    # own bundled python3 is the reader. Without it every apply that HAS changes
+    # is refused, and a no-change day is green.
+    export PATH="$PATH:/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin"
     bash /workspace/tf-apply-guard.sh --unattended-plan /workspace/.tf-plan.json ${local.guard_allowed_args}
     sha256sum '${local.guard_plan_file}' > /workspace/.apply-guarded
   EOT

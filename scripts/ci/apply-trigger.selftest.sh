@@ -375,6 +375,11 @@ guards_destroys_before_apply() {
   set_n=$(printf '%s\n' "$body" | grep -nE '^[[:space:]]*set -euo pipefail[[:space:]]*$' | head -1 | cut -d: -f1)
   call_n=$(printf '%s\n' "$body" | grep -nE '^[[:space:]]*bash /workspace/tf-apply-guard\.sh --unattended-plan /workspace/\.tf-plan\.json \$\{local\.guard_allowed_args\}$' | head -1 | cut -d: -f1)
   [ -n "$set_n" ] && [ -n "$call_n" ] && [ "$set_n" -lt "$call_n" ] || return 1
+  # The image has no plan reader on PATH; gcloud's bundled python3 must be put
+  # there BEFORE the call, or every apply with changes is refused.
+  local path_n
+  path_n=$(printf '%s\n' "$body" | grep -nF 'export PATH="$PATH:/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin"' | head -1 | cut -d: -f1)
+  [ -n "$path_n" ] && [ "$path_n" -lt "$call_n" ] || return 1
   # The JSON the guard judges is the one rendered from THIS tf.plan (#1588): the
   # plan step hashes both, and the guard checks that pair — and stops — before
   # the call that reads the JSON. A check after the call, or one that does not
