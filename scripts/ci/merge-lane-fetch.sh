@@ -794,10 +794,13 @@ lane_snapshot() {
   tr -d '\r' <"$dir/nodes.once" >"$dir/nodes"
   rm -f "$dir/nodes.once"
   once="$(wc -l <"$dir/nodes" | tr -d ' ')"
-  printf 'open list read in %s GraphQL page(s), %s pull request(s); %s check-suite app field(s) GraphQL could not resolve, their heads'"'"' checks read from REST; %s page read(s) asked again after a server error\n' \
-    "$pages" "$once" "$tolerated" "$reasked" >"$dir/summary"
+  # One line: the driver prints it after `lane: `. The halving clause only
+  # when a page was halved (#1770).
+  local halves=''
   [ "$halved" -eq 0 ] \
-    || printf 'open list: %s time(s) a page was past the resource limit GitHub sets on one query, and was asked again in halves\n' "$halved" >>"$dir/summary"
+    || halves="; $halved time(s) a page was past the resource limit GitHub sets on one query and was asked again in halves"
+  printf 'open list read in %s GraphQL page(s), %s pull request(s); %s check-suite app field(s) GraphQL could not resolve, their heads'"'"' checks read from REST; %s page read(s) asked again after a server error%s\n' \
+    "$pages" "$once" "$tolerated" "$reasked" "$halves" >"$dir/summary"
   if [ "$par_pages" -gt 0 ]; then
     printf 'open list read in parallel: %s page(s) asked at once, at most %s at a time, after a %s-page cursor walk; %s taken, %s read serially after them%s; %s duplicate(s) dropped; %ss in all\n' \
       "$par_pages" "$FETCH_CONCURRENCY" "$par_walk" "$par_taken" "$((pages - par_pages))" \

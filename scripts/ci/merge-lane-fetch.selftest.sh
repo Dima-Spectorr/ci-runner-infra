@@ -1511,7 +1511,7 @@ cases_heavy() { # <fetch-file>
     [ "$(<"$d/serial/rc")" = 0 ] && [ "$(<"$d/serial/numbers")" = '60 59 58 57 56 55 ' ] \
       && [ "$(<"$d/serial/asks")" = '- 2|- 4|c2 2|c4 2|c4 4|' ] \
       && grep -q '^open list read in 2 GraphQL page(s), 6 pull request(s);' "$d/serial/snap/summary" \
-      && grep -q '^open list: 2 time(s) a page was past the resource limit' "$d/serial/snap/summary" \
+      && grep -q 'server error; 2 time(s) a page was past the resource limit GitHub sets on one query and was asked again in halves$' "$d/serial/snap/summary" \
       && grep -q 'RESOURCE_LIMITS_EXCEEDED) — asking again 2 pull request(s) at a time' "$d/serial/err" \
       && cmp -s "$d/light/out" "$d/serial/out"
     say heavy-a-page-past-the-limit-is-asked-in-halves $?
