@@ -701,8 +701,14 @@ build_fixtures() {
   done
   fx graphql '{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":true,"endCursor":"p2"},"nodes":['"$list"']}}}}'
   # The cursor walk a concurrent pass makes first: all fourteen on one page.
-  local edges=''
-  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do edges="$edges${edges:+,}{\"cursor\":\"c$n\",\"node\":{\"number\":$n}}"; done
+  # The tenth's cursor is `p2`, where the second page of ten begins
+  # (LANE_SNAP_PAGE), so the two pages are asked at once and the seam meets.
+  local edges='' c
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+    c="c$n"
+    [ "$n" -ne 10 ] || c=p2
+    edges="$edges${edges:+,}{\"cursor\":\"$c\",\"node\":{\"number\":$n}}"
+  done
   fx graphql_walk '{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":"c14"},"edges":['"$edges"']}}}}'
   # 3, 11: settled red. 7: still running. 14: reports nothing at all.
   fx_checks "$(sha_of 3)" completed '"failure"'
@@ -777,7 +783,7 @@ cases_e2e() {
   [ -s "$s/calls.sorted" ] && cmp -s "$s/calls.sorted" <(grep -vx graphql-walk "$c/calls.sorted") \
     && [ "$(grep -cx graphql-walk "$c/calls")" -eq 1 ] && [ "$(grep -cx graphql-walk "$s/calls")" -eq 0 ] \
     && [[ "$sd" =~ ^[0-9]+$ ]] && [ "$cd" = $((sd + 1)) ] \
-    && [ "$(grep -c '^lane: open list read in parallel: 1 page(s) asked at once, at most 8 at a time, after a 1-page cursor walk; 1 taken, 1 read serially after them; 0 duplicate(s) dropped; ' "$c/log")" -eq 1 ]
+    && [ "$(grep -c '^lane: open list read in parallel: 2 page(s) asked at once, at most 8 at a time, after a 1-page cursor walk; 2 taken, 0 read serially after them; 0 duplicate(s) dropped; ' "$c/log")" -eq 1 ]
   say e2e-same-reads $?
   [ "$(grep -c '^WRITE ' "$s/calls")" -eq 0 ] && [ "$(grep -c '^WRITE ' "$c/calls")" -eq 0 ]
   say e2e-no-write-in-a-dry-run $?
