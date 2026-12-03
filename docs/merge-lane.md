@@ -787,7 +787,7 @@ regresses, the cost of a pass goes back to tracking the number of open pull
 requests in the repository rather than the number the lane could act on.
 
 **The open list, and every head's checks with it, is ONE GraphQL query a page**
-(#1541). `lane_snapshot` asks for the open pull requests on the base, 25 a page,
+(#1541). `lane_snapshot` asks for the open pull requests on the base, 10 a page,
 each with its head, its mergeability, its labels and author, and every check
 suite on the head with its check runs (latest only, as REST's default
 `filter=latest`), its app, its workflow and its event, and the head's commit
@@ -808,6 +808,19 @@ wait-and-re-read exists for that, and a REST read is what starts GitHub
 computing it), and the two reads that exist to be fresh — the mergeability
 re-read and the pre-merge read — which run with `LANE_SNAP` emptied. The
 snapshot is replaced at the start of every pass and is gone with the run.
+
+**A page too heavy for one query is asked again in halves** (#1770). GitHub caps
+the work a single GraphQL query may cost, separately from the rate limit, and
+answers past it with `RESOURCE_LIMITS_EXCEEDED` errors beside partial data. On
+Apigee-Portal (34 open pull requests, ~56 checks each) a page of 25 was past
+that cap on every pass from 2026-11 on, and the lane was blind until this fix
+(run 46945237710). The same list came back whole at 12 a page. So the page is
+10, passed to the query as `$first`, and a page that still comes back with that
+error is asked again from the same cursor for half as many, down to one. The
+parts are read on by cursor and joined back into the one page that was asked
+for, so it still ends where the cursor walk said it would. The pass summary
+says how many times a page was halved. A single pull request still past the
+cap fails the pass closed, as any other refused page does.
 
 **The read pages by cursor and judges every answer's `errors` array, never
 `gh`'s exit status.** `gh api graphql` exits non-zero whenever an answer carries

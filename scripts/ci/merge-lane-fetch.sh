@@ -556,13 +556,21 @@ lane_fetch_unused() {
 # THAT DOES NOT MEET" below for why that changes no answer.
 # ---------------------------------------------------------------------------
 LANE_SNAP=''
-# The page size of LANE_SNAP_QUERY, which the cursor walk strides by. The
-# self-test holds the two equal.
-LANE_SNAP_PAGE=25
+# The page size of LANE_SNAP_QUERY, which the cursor walk strides by: passed to
+# the query as `$first`, so the two cannot drift apart.
+#
+# TEN, NOT 25 (#1770). GitHub caps the work one GraphQL query may cost, apart
+# from the rate limit, and answers past it with `RESOURCE_LIMITS_EXCEEDED`
+# errors beside partial data. On Apigee-Portal 2026-12-02 (lane run
+# 46945237710) 25 open pull requests with ~56 checks each were past it on every
+# pass: 541 such errors, the page refused, the lane blind for weeks. The same
+# list asked 12 at a time came back whole. Ten leaves room, and a page still
+# past the cap is asked again in halves (see "A PAGE TOO HEAVY FOR ONE QUERY").
+LANE_SNAP_PAGE=10
 # shellcheck disable=SC2016 # GraphQL variables, not shell ones
-LANE_SNAP_QUERY='query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
+LANE_SNAP_QUERY='query($owner: String!, $name: String!, $base: String!, $first: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, baseRefName: $base, first: 25, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+    pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number isDraft title headRefOid mergeable
@@ -706,6 +714,31 @@ lane_snap_page_transient() {
   ' "$page" >/dev/null 2>&1
 }
 
+# ---------------------------------------------------------------------------
+# A PAGE TOO HEAVY FOR ONE QUERY IS ASKED AGAIN IN HALVES (#1770).
+#
+# `RESOURCE_LIMITS_EXCEEDED` is not a server's failure and not a refusal: it is
+# GitHub saying this ONE query costs too much — here, too many check runs under
+# one page of pull requests. Asking the same page again changes nothing, and
+# the lane stayed blind on every pass until somebody closed pull requests. So
+# the same cursor is asked again for half as many, down to one, and the parts
+# are read on by the cursors GitHub gives until the page holds the
+# LANE_SNAP_PAGE pull requests it was asked for (or the list ends). The parts
+# are joined into ONE page — the nodes in order, the last part's `pageInfo`,
+# every part's errors — so a caller sees the page it asked for: it ends where
+# the cursor walk said it would, and the seam rule below is unchanged.
+#
+# EVERY PART IS JUDGED AS A PAGE IS: the errors-array rule, and the re-ask after
+# a server error (#1581). A single pull request still past the cap, or any
+# other refused part, is the lane blind, as before.
+# ---------------------------------------------------------------------------
+
+# <page-file> — succeeds when GitHub refused the query as too heavy for one
+# query: any error typed RESOURCE_LIMITS_EXCEEDED.
+lane_snap_page_too_heavy() {
+  jq -e '[(.errors // [])[] | (type == "object") and (.type == "RESOURCE_LIMITS_EXCEEDED")] | any' "$1" >/dev/null 2>&1
+}
+
 # <dir> — reads the open list into <dir> and prints the six list fields a pull
 # request; writes one line to <dir>/summary saying what the read was. One
 # `gh api graphql` call a page, counted and header-noted by the `gh` wrapper
@@ -714,7 +747,7 @@ lane_snap_page_transient() {
 # stderr, on any page `lane_snap_page_ok` refuses; the caller treats that as a
 # blind lane, as it did the REST list.
 lane_snapshot() {
-  local dir="$1" cursor='' prev='' pages=0 tolerated=0 n more='' reasked=0 began total once
+  local dir="$1" cursor='' prev='' pages=0 tolerated=0 n more='' reasked=0 halved=0 began total once
   local par_pages=0 par_taken=0 par_walk=0 par_seam=''
   local page="$dir/page" err="$dir/page.err"
   began="$(date -u +%s)"
@@ -730,7 +763,7 @@ lane_snapshot() {
       1) return 1 ;;
       *)
         : >"$dir/nodes"
-        more='' cursor='' prev='' pages=0 tolerated=0 reasked=0 par_pages=0
+        more='' cursor='' prev='' pages=0 tolerated=0 reasked=0 halved=0 par_pages=0
         printf 'open list read serially: the cursor walk could not be read\n' >"$dir/parallel.fallback"
         ;;
     esac
@@ -739,6 +772,7 @@ lane_snapshot() {
     pages=$((pages + 1))
     lane_snap_ask "$pages" "$cursor" "$page" "$err" || return 1
     reasked=$((reasked + $(<"$page.reasked")))
+    halved=$((halved + $(<"$page.halved")))
     n="$(jq '(.errors // []) | length' "$page" | tr -d '\r')"
     tolerated=$((tolerated + n))
     jq -c '.data.repository.pullRequests.nodes[]' "$page" | tr -d '\r' >>"$dir/nodes"
@@ -750,7 +784,7 @@ lane_snapshot() {
     fi
     prev="$more" cursor="$more"
   done
-  rm -f "$page" "$err" "$page.reasked"
+  rm -f "$page" "$err" "$page.reasked" "$page.halved"
   # A pull request on two pages is kept once, at its first (see "A SEAM THAT
   # DOES NOT MEET"). A serial read never has one; nothing else changes order.
   total="$(wc -l <"$dir/nodes" | tr -d ' ')"
@@ -762,6 +796,8 @@ lane_snapshot() {
   once="$(wc -l <"$dir/nodes" | tr -d ' ')"
   printf 'open list read in %s GraphQL page(s), %s pull request(s); %s check-suite app field(s) GraphQL could not resolve, their heads'"'"' checks read from REST; %s page read(s) asked again after a server error\n' \
     "$pages" "$once" "$tolerated" "$reasked" >"$dir/summary"
+  [ "$halved" -eq 0 ] \
+    || printf 'open list: %s time(s) a page was past the resource limit GitHub sets on one query, and was asked again in halves\n' "$halved" >>"$dir/summary"
   if [ "$par_pages" -gt 0 ]; then
     printf 'open list read in parallel: %s page(s) asked at once, at most %s at a time, after a %s-page cursor walk; %s taken, %s read serially after them%s; %s duplicate(s) dropped; %ss in all\n' \
       "$par_pages" "$FETCH_CONCURRENCY" "$par_walk" "$par_taken" "$((pages - par_pages))" \
@@ -777,20 +813,30 @@ lane_snapshot() {
 # <page-number> <cursor> <page-file> <stderr-file> — one page of the open list,
 # by <cursor> (none for the first). Succeeds when <page-file> holds a page
 # `lane_snap_page_ok` takes, with how many times it was asked again after a
-# server error (#1581) in <page-file>.reasked. Fails, with what the API said on
-# stderr, on a page that is the lane blind.
+# server error (#1581) in <page-file>.reasked, and how many times it was asked
+# again in halves for GitHub's resource limit (#1770) in <page-file>.halved.
+# Fails, with what the API said on stderr, on a page that is the lane blind.
 lane_snap_ask() {
-  local n="$1" cursor="$2" page="$3" err="$4" rc tries=0 wait said
+  local n="$1" page="$3" err="$4" rc tries=0 wait said
+  local size="$LANE_SNAP_PAGE" at="$2" parts=0 got=0 halved=0 next
+  rm -f "$page.nodes" "$page.errors"
   while :; do
     rc=0
-    if [ -n "$cursor" ]; then
-      gh api graphql -F owner="${R%%/*}" -F name="${R#*/}" -F base="$LANE_BASE" -f endCursor="$cursor" \
+    if [ -n "$at" ]; then
+      gh api graphql -F owner="${R%%/*}" -F name="${R#*/}" -F base="$LANE_BASE" -F first="$size" -f endCursor="$at" \
         -f query="$LANE_SNAP_QUERY" >"$page" 2>"$err" || rc=$?
     else
-      gh api graphql -F owner="${R%%/*}" -F name="${R#*/}" -F base="$LANE_BASE" \
+      gh api graphql -F owner="${R%%/*}" -F name="${R#*/}" -F base="$LANE_BASE" -F first="$size" \
         -f query="$LANE_SNAP_QUERY" >"$page" 2>"$err" || rc=$?
     fi
     if ! lane_snap_page_ok "$page"; then
+      # Too heavy for one query: the same cursor, half as many (#1770).
+      if [ "$size" -gt 1 ] && lane_snap_page_too_heavy "$page"; then
+        size=$((size / 2))
+        halved=$((halved + 1))
+        echo "page $n: past the resource limit GitHub sets on one query (RESOURCE_LIMITS_EXCEEDED) — asking again $size pull request(s) at a time" >&2
+        continue
+      fi
       # The same page, by the same cursor, once more after a short wait (#1581).
       if [ "$tries" -lt "$LANE_SNAP_RETRIES" ] && lane_snap_page_transient "$page" "$err"; then
         tries=$((tries + 1))
@@ -803,10 +849,45 @@ lane_snap_ask() {
         || said="$(head -c 300 "$page")"
       echo "page $n (gh exit $rc): $(tr '\n' ' ' <"$err" | cut -c1-200) errors: ${said:0:300}" >&2
       [ "$tries" -eq 0 ] || echo "page $n: a server error on each of $((tries + 1)) attempts — not asked again this pass" >&2
+      if lane_snap_page_too_heavy "$page"; then
+        echo "page $n: past the resource limit GitHub sets on one query even $size pull request(s) at a time" >&2
+      fi
+      rm -f "$page.nodes" "$page.errors"
       return 1
     fi
-    printf '%s' "$tries" >"$page.reasked"
-    return 0
+    # The whole page in one ask: taken as GitHub answered it.
+    if [ "$parts" -eq 0 ] && [ "$size" -eq "$LANE_SNAP_PAGE" ]; then
+      printf '%s' "$tries" >"$page.reasked"
+      printf '0' >"$page.halved"
+      return 0
+    fi
+    # A part of a halved page: kept, and the page read on from where it ended.
+    parts=$((parts + 1))
+    jq -c '.data.repository.pullRequests.nodes[]' "$page" | tr -d '\r' >>"$page.nodes"
+    jq -c '(.errors // [])[]' "$page" | tr -d '\r' >>"$page.errors"
+    got="$(wc -l <"$page.nodes" | tr -d ' ')"
+    next="$(jq -r '.data.repository.pullRequests.pageInfo | if .hasNextPage == true then (.endCursor // "") else "-" end' "$page" | tr -d '\r')"
+    if [ "$next" = - ] || [ "$got" -ge "$LANE_SNAP_PAGE" ]; then
+      if ! jq -c --slurpfile nodes "$page.nodes" --slurpfile errors "$page.errors" '
+          {data: {repository: {pullRequests: {pageInfo: .data.repository.pullRequests.pageInfo, nodes: $nodes}}}}
+          + (if ($errors | length) > 0 then {errors: $errors} else {} end)' "$page" >"$page.whole"; then
+        echo "page $n: its $parts part(s) could not be joined into one page" >&2
+        rm -f "$page.nodes" "$page.errors" "$page.whole"
+        return 1
+      fi
+      tr -d '\r' <"$page.whole" >"$page"
+      rm -f "$page.nodes" "$page.errors" "$page.whole"
+      printf '%s' "$tries" >"$page.reasked"
+      printf '%s' "$halved" >"$page.halved"
+      return 0
+    fi
+    if [ -z "$next" ] || [ "$next" = "$at" ]; then
+      echo "page $n: part $parts says there is a next page but gives no new cursor ('$next')" >&2
+      rm -f "$page.nodes" "$page.errors"
+      return 1
+    fi
+    at="$next"
+    [ $((LANE_SNAP_PAGE - got)) -ge "$size" ] || size=$((LANE_SNAP_PAGE - got))
   done
 }
 
@@ -908,6 +989,7 @@ lane_snap_parallel() {
       return 1
     fi
     reasked=$((reasked + $(<"$dir/par.$k.reasked")))
+    halved=$((halved + $(<"$dir/par.$k.halved")))
   done
   more=-
   for ((k = 0; k < p; k++)); do
