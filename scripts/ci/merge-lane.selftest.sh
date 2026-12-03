@@ -574,7 +574,7 @@ reads_every_page_of_the_open_list() {
   local code
   code=$(code_of "$1")
   ! matches "$code" 'gh api graphql --paginate' || return 1
-  matches "$code" '-f endCursor="\$cursor"' || return 1
+  matches "$code" '-f endCursor="\$at"' || return 1
   matches "$code" '^    \[ "\$more" != - \] \|\| break$'
 }
 
@@ -2203,7 +2203,7 @@ check treats_a_non_verdict_as_a_failure "$DRIVER" "a skipped or neutral required
 check reads_both_check_surfaces "$DRIVER" "only one check surface is read, so a required commit status can never be satisfied"
 check fails_closed_on_empty_configuration "$DRIVER" "empty configuration does not stop the lane"
 check reads_every_page "$DRIVER" "a list endpoint is read unpaginated, so a required check or a whole pull request can be invisible"
-check reads_every_page_of_the_open_list "$FETCH" "the open-list GraphQL query reads one page, so a pull request past the first 25 is never seen"
+check reads_every_page_of_the_open_list "$FETCH" "the open-list GraphQL query reads one page, so a pull request past the first page is never seen"
 check fails_closed_on_an_unreadable_comparison "$DRIVER" "a failed base comparison reads as up-to-date, which is the one answer that lets a merge through"
 check fails_closed_on_an_unreadable_check_surface "$DRIVER" "a failed check read is swallowed into the stream as a nameless object, and every required check on a green pull request then counts as FAILED"
 check fails_closed_on_an_unreadable_check_suite_surface "$DRIVER" "a failed check-suites read is not treated as blindness, so the lane keeps trusting a success it can no longer verify against the current suite"

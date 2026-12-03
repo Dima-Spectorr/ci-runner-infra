@@ -81,7 +81,7 @@ cat >"$WORK/bin/gh" <<'STUB'
 set -u
 [ "${1:-}" = api ] || exit 2
 shift
-url='' prog='' include='' paginate='' cursor='' walk=''
+url='' prog='' include='' paginate='' cursor='' walk='' first=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --jq) prog="$2"; shift 2 ;;
@@ -90,6 +90,7 @@ while [ $# -gt 0 ]; do
     # `graphql-walk`, answered from the fixture `graphql_walk` the same way.
     -f) if [ "$url" = graphql ] && [ $# -ge 2 ] && [[ "$2" == query=*laneOpenListCursors* ]]; then walk=1; shift 2; continue; fi ;;&
     -f) if [ "$url" = graphql ] && [ $# -ge 2 ] && [ "${2%%=*}" = endCursor ]; then cursor="${2#endCursor=}"; shift 2; continue; fi ;;&
+    -F) if [ "$url" = graphql ] && [ $# -ge 2 ] && [ "${2%%=*}" = first ]; then first="${2#first=}"; shift 2; continue; fi ;;&
     # `-i`: the answer's header block first, in `gh`'s own shape — a status line,
     # CR LF header lines, a lone CR LF. The window it reports is set by the case
     # (GH_STUB_REMAINING / _RESET / _RESOURCE); GH_STUB_NO_HEADERS answers with
@@ -166,6 +167,33 @@ file="$GH_STUB_FIXTURES/$key.${#seen}"
 # `errors` is what gh makes of one: the body raw on stdout (gh skips `--jq`
 # then), its first message on stderr, exit 1. A page that reads `HTTP <code>`
 # is a refusal with no GraphQL body at all.
+# A SIZED open list (`graphql_sized`, one pull request node a line) is paged
+# the way GitHub pages it: `first` of them after the cursor `cN` (after the
+# N-th; none is the start), each page ending on `c<last>`. A page asking for
+# more than GH_STUB_RESOURCE_MAX is past GitHub's resource limit for one query:
+# its data with a RESOURCE_LIMITS_EXCEEDED error beside it, the shape run
+# 46945237710 was answered with. Every ask is logged as `<cursor> <first>`.
+if [ "$url" = graphql ] && [ -z "$walk" ] && [ -e "$GH_STUB_FIXTURES/graphql_sized" ]; then
+  [[ "$first" =~ ^[0-9]+$ ]] || { printf 'gh: Variable $first of type Int! was provided invalid value (HTTP 200)\n' >&2; exit 1; }
+  printf '%s %s\n' "${cursor:--}" "$first" >>"$GH_STUB_STATE/graphql.sized"
+  from=0
+  case "$cursor" in c[0-9]*) from="${cursor#c}" ;; esac
+  pg="$GH_STUB_STATE/graphql.page.$$"
+  jq -cs --argjson from "$from" --argjson k "$first" --argjson max "${GH_STUB_RESOURCE_MAX:-1000}" '
+    length as $all | .[$from:($from + $k)] as $n | ($from + ($n | length)) as $to
+    | {data: {repository: {pullRequests: {pageInfo: {hasNextPage: ($to < $all), endCursor: "c\($to)"}, nodes: $n}}}}
+      + (if $k > $max then {errors: [range(0; $n | length) | {type: "RESOURCE_LIMITS_EXCEEDED",
+          path: ["repository", "pullRequests", "nodes", ., "commits", "nodes", 0, "commit", "checkSuites", "nodes", 9, "checkRuns", "pageInfo", "hasNextPage"],
+          message: "Resource limits for this query exceeded."}]} else {} end)' \
+    "$GH_STUB_FIXTURES/graphql_sized" | tr -d '\r' >"$pg"
+  if jq -e '(.errors // []) | length > 0' "$pg" >/dev/null 2>&1; then
+    cat "$pg"
+    printf 'gh: %s\n' "$(jq -r '.errors[0].message' "$pg" | tr -d '\r')" >&2
+    exit 1
+  fi
+  cat "$pg"
+  exit 0
+fi
 if [ "$url" = graphql ] && [ -e "$file" ]; then
   [ -z "$paginate" ] || { printf 'gh api graphql --paginate is not how the lane reads\n' >&2; exit 98; }
   # One answer file per call: the open list's pages are asked for at once.
@@ -673,8 +701,14 @@ build_fixtures() {
   done
   fx graphql '{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":true,"endCursor":"p2"},"nodes":['"$list"']}}}}'
   # The cursor walk a concurrent pass makes first: all fourteen on one page.
-  local edges=''
-  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do edges="$edges${edges:+,}{\"cursor\":\"c$n\",\"node\":{\"number\":$n}}"; done
+  # The tenth's cursor is `p2`, where the second page of ten begins
+  # (LANE_SNAP_PAGE), so the two pages are asked at once and the seam meets.
+  local edges='' c
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+    c="c$n"
+    [ "$n" -ne 10 ] || c=p2
+    edges="$edges${edges:+,}{\"cursor\":\"$c\",\"node\":{\"number\":$n}}"
+  done
   fx graphql_walk '{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":"c14"},"edges":['"$edges"']}}}}'
   # 3, 11: settled red. 7: still running. 14: reports nothing at all.
   fx_checks "$(sha_of 3)" completed '"failure"'
@@ -749,7 +783,7 @@ cases_e2e() {
   [ -s "$s/calls.sorted" ] && cmp -s "$s/calls.sorted" <(grep -vx graphql-walk "$c/calls.sorted") \
     && [ "$(grep -cx graphql-walk "$c/calls")" -eq 1 ] && [ "$(grep -cx graphql-walk "$s/calls")" -eq 0 ] \
     && [[ "$sd" =~ ^[0-9]+$ ]] && [ "$cd" = $((sd + 1)) ] \
-    && [ "$(grep -c '^lane: open list read in parallel: 1 page(s) asked at once, at most 8 at a time, after a 1-page cursor walk; 1 taken, 1 read serially after them; 0 duplicate(s) dropped; ' "$c/log")" -eq 1 ]
+    && [ "$(grep -c '^lane: open list read in parallel: 2 page(s) asked at once, at most 8 at a time, after a 1-page cursor walk; 2 taken, 0 read serially after them; 0 duplicate(s) dropped; ' "$c/log")" -eq 1 ]
   say e2e-same-reads $?
   [ "$(grep -c '^WRITE ' "$s/calls")" -eq 0 ] && [ "$(grep -c '^WRITE ' "$c/calls")" -eq 0 ]
   say e2e-no-write-in-a-dry-run $?
@@ -1374,7 +1408,9 @@ cases_par() { # <fetch-file>
     }
     note() { cat "$d/$1/snap/parallel" 2>/dev/null; }
 
-    [[ "$LANE_SNAP_QUERY" == *"first: $(sed -n 's/^LANE_SNAP_PAGE=//p' "$1"), after: \$endCursor"* ]]
+    # The page size is the query's variable, so the walk's stride is the page.
+    [[ "$LANE_SNAP_QUERY" == *'$first: Int!'* ]] && [[ "$LANE_SNAP_QUERY" == *'first: $first, after: $endCursor'* ]] \
+      && [ "$(grep -c -- '-F first="\$size"' "$1")" -eq 2 ]
     say par-page-size-is-the-query-s $?
 
     local c
@@ -1427,6 +1463,85 @@ cases_par() { # <fetch-file>
   )
 }
 
+# ---------------------------------------------------------------------------
+# A PAGE TOO HEAVY FOR ONE QUERY IS ASKED AGAIN IN HALVES (#1770).
+#
+# Six pull requests in pages of four (LANE_SNAP_PAGE=4), on the sized open
+# list the stand-in pages by `first` and cursor. GitHub's resource limit is
+# two (GH_STUB_RESOURCE_MAX=2): a page of four is answered with partial data
+# and RESOURCE_LIMITS_EXCEEDED, the way Apigee-Portal's 25 were on every pass
+# from 2026-11 (run 46945237710), which blinded the lane until this.
+# ---------------------------------------------------------------------------
+heavy_nodes() { # <number>... -> one node a line
+  local n
+  for n in "$@"; do par_node "$n"; printf '\n'; done
+}
+
+# SC2034: the LANE_* globals and R are read by the sourced fetch file.
+# shellcheck disable=SC2034
+cases_heavy() { # <fetch-file>
+  (
+    # shellcheck source=/dev/null
+    source "$1"
+    d="$(mktemp -d "$WORK/heavy.XXXXXX")"
+    # shellcheck disable=SC2317,SC2329  # called indirectly, by lane_snap_ask
+    lane_snap_retry_sleep() { :; }
+    LANE_TMP="$d" LANE_RECORD='' LANE_REPLAY='' LANE_QUOTA="$d/quota" R="$REPO" LANE_BASE=main LANE_SNAP_PAGE=4
+    unset GH_STUB_REMAINING GH_STUB_QUOTA_RESET GH_STUB_RESOURCE GH_STUB_NO_HEADERS
+    # <tag> <resource-max> <concurrency> — the read, into $d/<tag>: out, err, rc,
+    # the pull requests in order, the asks (`<cursor> <first>`).
+    heavy_run() {
+      local r="$d/$1" rc=0
+      mkdir -p "$r/fix" "$r/snap"
+      heavy_nodes 60 59 58 57 56 55 >"$r/fix/graphql_sized"
+      par_walk_page false '"c6"' 60:c1 59:c2 58:c3 57:c4 56:c5 55:c6 >"$r/fix/graphql_walk"
+      : >"$GH_STUB_LOG"
+      : >"$GH_STUB_STATE/graphql.sized"
+      : >"$GH_STUB_STATE/graphql-walk.cursors"
+      GH_STUB_RESOURCE_MAX="$2" FETCH_CONCURRENCY="$3" GH_STUB_FIXTURES="$r/fix" \
+        lane_snapshot "$r/snap" >"$r/out" 2>"$r/err" || rc=$?
+      printf '%s' "$rc" >"$r/rc"
+      awk 'NR % 6 == 1' "$r/out" | tr '\n' ' ' >"$r/numbers"
+      sort "$GH_STUB_STATE/graphql.sized" | tr '\n' '|' >"$r/asks"
+    }
+
+    # Under the limit: one ask a page, nothing halved — the read as it was.
+    heavy_run light 1000 1
+    [ "$(<"$d/light/rc")" = 0 ] && [ "$(<"$d/light/numbers")" = '60 59 58 57 56 55 ' ] \
+      && [ "$(<"$d/light/asks")" = '- 4|c4 4|' ] && ! grep -q 'resource limit' "$d/light/snap/summary"
+    say heavy-a-light-page-is-asked-once $?
+
+    # Past it: each page of four is asked again two at a time, from the same
+    # cursor, and read on until it holds its four; the list is whole, in order.
+    heavy_run serial 2 1
+    [ "$(<"$d/serial/rc")" = 0 ] && [ "$(<"$d/serial/numbers")" = '60 59 58 57 56 55 ' ] \
+      && [ "$(<"$d/serial/asks")" = '- 2|- 4|c2 2|c4 2|c4 4|' ] \
+      && grep -q '^open list read in 2 GraphQL page(s), 6 pull request(s);' "$d/serial/snap/summary" \
+      && grep -q 'server error; 2 time(s) a page was past the resource limit GitHub sets on one query and was asked again in halves$' "$d/serial/snap/summary" \
+      && grep -q 'RESOURCE_LIMITS_EXCEEDED) — asking again 2 pull request(s) at a time' "$d/serial/err" \
+      && cmp -s "$d/light/out" "$d/serial/out"
+    say heavy-a-page-past-the-limit-is-asked-in-halves $?
+
+    # In parallel the joined page ends where the walk said it would: the seam
+    # meets, nothing is read serially after it, and the answer is the same.
+    heavy_run par 2 4
+    [ "$(<"$d/par/rc")" = 0 ] && cmp -s "$d/light/out" "$d/par/out" \
+      && [ "$(<"$d/par/asks")" = '- 2|- 4|c2 2|c4 2|c4 4|' ] \
+      && [[ "$(cat "$d/par/snap/parallel")" == *'2 page(s) asked at once'*'2 taken, 0 read serially after them;'* ]]
+    say heavy-a-halved-page-meets-the-walk-s-seam $?
+
+    # One pull request still past it: halved down to one, then the lane blind,
+    # saying why.
+    heavy_run one 0 1
+    [ "$(<"$d/one/rc")" != 0 ] && [ ! -s "$d/one/out" ] && [ "$(<"$d/one/asks")" = '- 1|- 2|- 4|' ] \
+      && grep -q 'past the resource limit GitHub sets on one query even 1 pull request(s) at a time' "$d/one/err"
+    say heavy-one-pull-request-past-the-limit-fails-closed $?
+
+    [ -z "$(find "$d" -path '*/snap/*' ! -path '*/one/*' \( -name 'par.*' -o -name 'page*' -o -name 'walk*' \) | sed -n 1p)" ]
+    say heavy-leaves-no-part-behind $?
+  )
+}
+
 tally_lines() { # <output> <how-many-expected> <group>
   local line n=0
   while IFS= read -r line; do
@@ -1474,6 +1589,7 @@ tally_lines "$(cases_retry "$FETCH" 2>&1)" 12 retry
 tally_lines "$(cases_quota "$FETCH" 2>&1)" 6 quota
 tally_lines "$(cases_snap "$FETCH" 2>&1)" 15 snap
 tally_lines "$(cases_par "$FETCH" 2>&1)" 8 "parallel open list"
+tally_lines "$(cases_heavy "$FETCH" 2>&1)" 5 "heavy open list page"
 
 mutant "the header block reaches the caller" cases_quota "$FETCH"   's|^    inh { if ([$]0 == "[\]r" [|][|] [$]0 == "") { inh = 0 } else { print > hdr }; next }$|    inh { print; if (length($0) < 2) inh = 0; next }|' quota-headers-never-reach-the-caller
 mutant "a call goes out without its headers" cases_quota "$FETCH"   's|command gh api -i "\${@:2}"|command gh api "${@:2}"|' quota-noted-from-the-answer
@@ -1484,7 +1600,7 @@ mutant "the graphql window is dropped" cases_quota "$FETCH"   's|^    graphql) f
 mutant "the list reads one page" cases_snap "$FETCH" \
   's|^    \[ "\$more" != - \] \|\| break$|    break|' snap-reads-every-page-by-cursor
 mutant "the next page is asked without its cursor" cases_snap "$FETCH" \
-  's| -f endCursor="\$cursor" | |' snap-reads-every-page-by-cursor
+  's| -f endCursor="\$at" | |' snap-reads-every-page-by-cursor
 mutant "a Bot author keeps the GraphQL form" cases_snap "$FETCH" \
   's|then .author.login + "\[bot\]" else|then .author.login else|' snap-bot-login-in-rest-form
 mutant "gh's exit status decides the read again" cases_snap "$FETCH" \
@@ -1535,7 +1651,18 @@ mutant "a missing permission reads as a rate limit" cases_snap "$FETCH" \
   "s/grep -q 'HTTP 403' \"\$err\" \&\& grep -qi 'rate limit' \"\$err\"/grep -q 'HTTP 403' \"\$err\"/" read-cause-names-a-quota-refusal-not-blind
 
 mutant "the page size stops being the query's" cases_par "$FETCH" \
-  's|^LANE_SNAP_PAGE=25$|LANE_SNAP_PAGE=20|' par-page-size-is-the-query-s
+  's|first: \$first, after: \$endCursor|first: 10, after: $endCursor|' par-page-size-is-the-query-s
+
+mutant "a page past the resource limit is not asked in halves" cases_heavy "$FETCH" \
+  's|^      if \[ "\$size" -gt 1 \] \&\& lane_snap_page_too_heavy "\$page"; then$|      if false; then|' heavy-a-page-past-the-limit-is-asked-in-halves
+mutant "a halved page is taken after its first part" cases_heavy "$FETCH" \
+  's|^    if \[ "\$parts" -eq 0 \] \&\& \[ "\$size" -eq "\$LANE_SNAP_PAGE" \]; then$|    if true; then|' heavy-a-halved-page-meets-the-walk-s-seam
+mutant "the next page stays at the halved size" cases_heavy "$FETCH" \
+  's|^  local size="\$LANE_SNAP_PAGE" at="\$2" parts=0 got=0 halved=0 next$|  local size="$LANE_SNAP_PAGE" at="$2" parts=0 got=0 halved=0 next; [ -z "${LANE_SNAP_SIZE:-}" ] \|\| size="$LANE_SNAP_SIZE"|; s|^        size=\$((size / 2))$|        size=$((size / 2)); export LANE_SNAP_SIZE="$size"|' heavy-a-page-past-the-limit-is-asked-in-halves
+mutant "the halving is unbounded below one" cases_heavy "$FETCH" \
+  's|^      if \[ "\$size" -gt 1 \] \&\& lane_snap_page_too_heavy|      if [ "$size" -gt 0 ] \&\& lane_snap_page_too_heavy|' heavy-one-pull-request-past-the-limit-fails-closed
+mutant "the parts are left behind" cases_heavy "$FETCH" \
+  's|^      rm -f "\$page.nodes" "\$page.errors" "\$page.whole"$|      :|' heavy-leaves-no-part-behind
 mutant "the walk's boundaries are off by one" cases_par "$FETCH" \
   's|^    if \[ \$((i % LANE_SNAP_PAGE)) -eq 0 \]; then$|    if [ $((i % LANE_SNAP_PAGE)) -eq 1 ]; then|' par-reads-what-the-serial-read-reads
 mutant "a pull request on two pages is kept twice" cases_par "$FETCH" \
