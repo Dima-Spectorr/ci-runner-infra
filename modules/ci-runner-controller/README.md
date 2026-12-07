@@ -63,6 +63,33 @@ it offline. The single-repository shape renders the metadata it always did, so
 an existing consumer plans no change. A worked example is in
 [docs/onboarding-a-repository.md](../../docs/onboarding-a-repository.md).
 
+## Idle rows read GitHub less often
+
+Every row of one controller spends the same GitHub App installation's hourly
+budget, and a row reads the runner roster and three run lists on every tick
+whether or not anything is happening. On 2026-12-07 twelve rows whose pools all
+sat at zero hosts spent ~2400 of the controller's 3902 requests in half an hour,
+and the installation ran dry before every hourly reset.
+
+So a row is **idle** when, on its last tick, every pool listed zero hosts (a
+listing that failed does not count), and its last full read found no demand,
+skipped no run and saw no pinned job. An idle row skips the roster and the
+demand sweep until `idle_poll_seconds` (default 90, 0 = off, at most 300) has
+passed since its last full read. It still ticks every `poll_interval_seconds`:
+hosts are listed, every series is published, and a pool that lists a host, or a
+read that finds demand, puts the row back on reading every poll.
+
+**The bound:** a job queued on an idle row is seen within
+`idle_poll_seconds` + one poll cycle — under two minutes at the defaults. A busy
+row (any host, any demand) reads every poll exactly as before.
+
+To verify after rollout, compare `ci_github_requests` per pool before and after:
+idle rows should fall to roughly a fifth. `ci_github_idle_skip` is 1 on every
+tick a row skipped; a 1 on a row with `ci_demand` above zero is a bug.
+`ci_github_requests` is a per-row number published under every pool of the row,
+so read it with `max()` across a row's pools, never `sum()` — two pools of one
+repository report the same requests once each.
+
 ## Watch this
 
 `ci_pool_table_rejected`. A pool whose row the controller refused is simply

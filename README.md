@@ -967,6 +967,14 @@ runs still listed); each tick that received one writes a
 One sample proves nothing, because other repositories spend the same budget —
 read the distribution.
 
+**An idle row reads GitHub less often.** A row whose pools all list zero hosts,
+and whose last full read found no demand, skips the runner roster and the demand
+sweep until `idle_poll_seconds` (default 90, 0 = off, at most 300) has passed;
+`ci_github_idle_skip` is 1 on each tick that skipped. A job queued on an idle row
+is seen within `idle_poll_seconds` + one poll cycle — under two minutes at the
+defaults. Details in the
+[`ci-runner-controller` README](modules/ci-runner-controller/README.md#idle-rows-read-github-less-often).
+
 **The work, not the pool.** `ci_jobs_completed{workflow,outcome}` and
 `ci_job_seconds{workflow}` — per-tick deltas on a gauge, so sum them over a
 window rather than averaging, and read them next to `ci_poller_heartbeat`

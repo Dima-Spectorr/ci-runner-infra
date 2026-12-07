@@ -316,6 +316,10 @@ output "metric_names" {
       # after it. ci_tick_seconds is the work alone. Absent on the first tick
       # after a controller start.
       "ci_cycle_seconds",
+      # 1 when the tick skipped the runner roster and the demand sweep because
+      # the row is idle (zero hosts, no demand; see idle_poll_seconds), 0
+      # otherwise. Every tick. A 1 alongside ci_demand > 0 is a bug.
+      "ci_github_idle_skip",
       # --- the merge queue ----------------------------------------------------
       # Published ONLY by a pool whose role is `merge-queue`, and absent on every
       # CI pool. Absence here is normal and carries meaning; do not alert on it.

@@ -604,6 +604,27 @@ variable "poll_interval_seconds" {
   default     = 20
 }
 
+variable "idle_poll_seconds" {
+  description = <<-EOT
+    How often an IDLE controller row reads GitHub: every pool listed zero hosts
+    and the last read found no demand, no pinned job and no skipped run. Inside
+    this window the row skips the runner roster and the demand sweep (it still
+    lists hosts and publishes every series each poll); the first host listed or
+    the first demand found returns it to reading every poll. A job queued on an
+    idle row is seen within idle_poll_seconds + one poll cycle — under two
+    minutes at the defaults. Exists because idle rows spent most of the one
+    shared App installation's hourly budget (measured 2026-12-07). 0 disables
+    the backoff; at most 300.
+  EOT
+  type        = number
+  default     = 90
+
+  validation {
+    condition     = var.idle_poll_seconds >= 0 && var.idle_poll_seconds <= 300 && floor(var.idle_poll_seconds) == var.idle_poll_seconds
+    error_message = "idle_poll_seconds must be a whole number of seconds from 0 (backoff off) to 300 — beyond that a job queued on an idle pool waits longer than a host takes to boot."
+  }
+}
+
 # --- auth ---------------------------------------------------------------------
 
 variable "github_app_id" {

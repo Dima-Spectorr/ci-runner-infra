@@ -188,7 +188,7 @@ fi
 # A skipped count left over from a previous tick reads as "demand is still
 # truncated" forever, so it resets with the other counters, not after the loop.
 if sed -n '/^collect_demand()/,/^}/p' "$CTRL" \
-   | awk '/DEMAND_RUNS_SKIPPED=0/{z=NR} /\[ -n "\$ids" \] \|\| return 0/{e=NR} END{exit !(z && e && z < e)}'; then
+   | awk '/DEMAND_RUNS_SKIPPED=0/{z=NR} /\[ -n "\$ids" \] \|\| (\{ DEMAND_READ_OK=\$lists_ok; )?return 0/{e=NR} END{exit !(z && e && z < e)}'; then
   check "the skipped counter resets before every early return" yes yes
 else
   check "the skipped counter resets before every early return" yes no
@@ -624,6 +624,127 @@ cycle_out=$(
   printf '[%s]' "$CYCLE_SECONDS"
 )
 check "the first tick has no cycle; the second measures start to start" "[][137]" "$cycle_out"
+
+# --- an idle row reads GitHub at a backed-off cadence ------------------------
+#
+# Measured 2026-12-07: twelve rows with ZERO hosts and no work spent ~2400 of
+# the shared installation's requests per 30 minutes, and the installation ran
+# dry every hour. An idle row now skips the roster and the demand sweep until
+# IDLE_POLL has passed since its last full read. Two properties are asserted:
+# the skip happens ONLY when every idle condition holds (each condition below
+# is its own case, so deleting any one line of the rule fails one case), and a
+# skip tick is the blind tick's fail-safe without counting as blind.
+for fn in clamp_idle_poll idle_read_decision; do
+  src=$(sed -n "/^${fn}() {/,/^}/p" "$CTRL")
+  check "extracted a real body for $fn" yes \
+    "$(if [ "$(printf '%s\n' "$src" | grep -c .)" -ge 3 ]; then echo yes; else echo no; fi)"
+  eval "$src"
+done
+check "idle poll: absent is the module default" 90 "$(clamp_idle_poll '')"
+check "idle poll: garbage is the old behaviour, not a longer wait" 0 "$(clamp_idle_poll 'abc')"
+check "idle poll: 0 stays off" 0 "$(clamp_idle_poll 0)"
+check "idle poll: a value in range is kept" 45 "$(clamp_idle_poll 45)"
+check "idle poll: a leading zero is not octal" 90 "$(clamp_idle_poll 090)"
+check "idle poll: clamped to the 300s ceiling" 300 "$(clamp_idle_poll 900)"
+
+check "decision: idle, inside the window -> skip" skip "$(idle_read_decision 90 1000 1089 1)"
+check "decision: idle, window elapsed exactly -> read" read "$(idle_read_decision 90 1000 1090 1)"
+check "decision: not idle -> read" read "$(idle_read_decision 90 1000 1010 0)"
+check "decision: backoff off -> read" read "$(idle_read_decision 0 1000 1010 1)"
+check "decision: never read yet -> read" read "$(idle_read_decision 90 0 1010 1)"
+check "decision: clock stepped back -> read" read "$(idle_read_decision 90 1000 990 1)"
+check "decision: unreadable input -> read" read "$(idle_read_decision 90 x 1010 1)"
+check "decision: no clock -> read" read "$(idle_read_decision 90 1000 '' 1)"
+check "decision: unreadable poll -> read" read "$(idle_read_decision 9x 1000 1010 1)"
+
+# The tick itself, against stubbed phases. Each scenario runs ticks at the
+# given clock readings and prints, per tick, R (read GitHub) or S (skipped),
+# and `!` after an S that broke the skip tick's contract. A scenario breaks one
+# idle condition on tick number <mut-at>.
+# shellcheck disable=SC2317,SC2329,SC2034
+idle_ticks() { # <scenario> <mut-at> <idle-poll> <clock>...
+  (
+    scenario="$1" MUT_AT="$2" IDLE_POLL="$3"; shift 3
+    CLOCK=0 N=0 OUT=""
+    date() { printf '%s\n' "$CLOCK"; }
+    beat() { :; }
+    log() { :; }
+    collect_runners() { OUT="${OUT}R"; RUNNERS_JSON='{"runners":[]}'; RUNNER_ROSTER=complete; return 0; }
+    collect_demand() {
+      D_TOTAL[a]=0; D_TOTAL[b]=0; DEMAND_READ_OK=1; DEMAND_RUNS_SKIPPED=0; PINNED_JOBS=""
+      if [ "$N" -eq "$MUT_AT" ]; then
+        case "$scenario" in
+          demand) D_TOTAL[b]=3 ;;
+          read-failed) DEMAND_READ_OK=0 ;;
+          truncated) DEMAND_RUNS_SKIPPED=2 ;;
+          pinned) PINNED_JOBS="77 1 job" ;;
+        esac
+      fi
+    }
+    collect_outcomes() { :; }
+    collect_parked() { :; }
+    collect_apply_build() { :; }
+    pool_select() { POOL="$1"; }
+    tick_pool() {
+      HOSTS_LISTED=1 HOSTS=""
+      if [ "$N" -eq "$MUT_AT" ] && [ "$POOL" = b ]; then
+        case "$scenario" in
+          host) HOSTS='h1,RUNNING,tpl,uri,' ;;
+          list-failed) HOSTS_LISTED=0 ;;
+        esac
+      fi
+    }
+    queue_controller_series() { :; }
+    queue_outcome_series() { :; }
+    flush_series() { :; }
+    flush_events() { :; }
+    gh_rate_tick_summary() { :; }
+    gh_token_prime() { :; }
+    declare -A D_TOTAL=()
+    BLIND_TICKS=0 POOLS=(a b) LAST_TICK_START=0 ROW_IDLE=0 LAST_FULL_READ=0
+    RUNNERS_JSON="" RUNNER_ROSTER=partial RUNNER_LIST_STATUS=ok
+    eval "$(sed -n '/^tick() {/,/^}/p' "$CTRL")"
+    for CLOCK in "$@"; do
+      N=$((N + 1))
+      before=$OUT
+      tick
+      [ "$OUT" = "$before" ] && OUT="${OUT}S"
+      # The skip tick's contract, checked on every skip.
+      if [ "$IDLE_SKIPPED" = 1 ]; then
+        [ -z "$RUNNERS_JSON" ] && [ "$RUNNER_ROSTER" = partial ] && [ "$BLIND_TICKS" = 0 ] || OUT="${OUT}!"
+      fi
+    done
+    printf '%s' "$OUT"
+  )
+}
+# Ticks at 1000 (first: reads), 1030 and 1060 (idle, inside 90s: skip), 1090
+# (90s since the read: reads), 1120 (skip).
+check "an idle row reads, skips inside the window, reads again at it" "RSSRS" \
+  "$(idle_ticks none 0 90 1000 1030 1060 1090 1120)"
+# The demand side is only ever learned on a READ, so each condition is broken on
+# tick 1 (the read at 1000) and must make tick 2 (1030, inside the window) read
+# as well. The positive control above is the same ticks reading "RS".
+for sc in demand read-failed truncated pinned; do
+  check "demand side: '$sc' on a full read keeps the next tick reading" "RR" \
+    "$(idle_ticks "$sc" 1 90 1000 1030)"
+done
+# The host side is learned on EVERY tick, so a host that appears on a SKIP tick
+# (tick 2) must make tick 3 read, still well inside the window.
+for sc in host list-failed; do
+  check "host side: '$sc' on a skip tick makes the next tick read" "RSR" \
+    "$(idle_ticks "$sc" 2 90 1000 1030 1040)"
+done
+check "host side control: nothing changed, the third tick skips too" "RSS" \
+  "$(idle_ticks none 2 90 1000 1030 1040)"
+# The backoff off is the old behaviour exactly: every tick reads.
+check "idle poll 0: every tick reads" "RRR" "$(idle_ticks none 0 0 1000 1030 1060)"
+check "a skip tick publishes ci_github_idle_skip" yes \
+  "$(if sed -n '/^queue_controller_series() {/,/^}/p' "$CTRL" | grep -qF 'queue_series "ci_github_idle_skip" "$IDLE_SKIPPED"'; then echo yes; else echo no; fi)"
+# shellcheck disable=SC2016
+check "the sweep claims a read only where it finishes (two claims, one reset)" "1 2" \
+  "$(f=$(sed -n '/^collect_demand()/,/^}/p' "$CTRL"); printf '%s %s' \
+     "$(printf '%s\n' "$f" | grep -cx '  DEMAND_READ_OK=0')" \
+     "$(printf '%s\n' "$f" | grep -c 'DEMAND_READ_OK=\$lists_ok')")"
 
 # --- structural: the tested text is wired where it is tested -----------------
 # The pattern is the controller's SOURCE text, where `$demand_since_q` is a

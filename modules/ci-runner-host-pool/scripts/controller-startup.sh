@@ -814,6 +814,80 @@ DEMAND_FETCH_CONCURRENCY=$(clamp_fetch_concurrency "$(md "instance/attributes/ci
 # The demand sweep's per-pool results. One sweep fills all four; pool_select()
 # hands the selected pool's values to the tick as the globals it always used.
 declare -A D_TOTAL=() D_QUEUED=() D_WAIT=() D_RUNNING=() D_EXPIRED=()
+# Whether the last demand sweep READ its three run lists. 0 until a sweep has,
+# and 0 again for a sweep whose lists or job fan-out could not be read: a pool
+# whose demand is unknown is not an idle pool, and the idle backoff below must
+# never be armed by a failure.
+DEMAND_READ_OK=0
+
+# AN IDLE REPOSITORY READS GITHUB AT A BACKED-OFF CADENCE.
+#
+# Every repository row of one controller spends ONE GitHub App installation's
+# hourly budget (5650 requests/h, measured), and every tick of every row reads
+# the runner roster and three run lists whether or not anything is happening.
+# Measured 2026-12-07 10:00-10:30Z on the shared controller: twelve rows whose
+# pools all had ZERO hosts and no work spent ~180-265 requests each per 30
+# minutes, ~2400 together, only ~25% of them free 304s -- most of the 3902 the
+# controller spent in that window, and enough that the installation ran dry at
+# about :15 of every hour and every host in the fleet stopped registering until
+# the :39 reset.
+#
+# So a row that is idle -- every pool listed ZERO hosts (a listing that FAILED
+# is not zero), the last sweep read its lists, found no demand, skipped no run
+# and saw no pinned job -- skips the roster and the demand sweep on ticks that
+# fall inside IDLE_POLL of its last full read. It still ticks every POLL: hosts
+# are still listed (Compute, not GitHub), every series is still published, and
+# the moment a pool lists a host the next tick reads in full again. A full read
+# that finds demand clears the state, so a busy row is never slowed.
+#
+# THE BOUND. A job queued on an idle row is seen by the first tick that starts
+# IDLE_POLL or more after the last full read, so within IDLE_POLL + one cycle
+# (POLL + the tick's own work). At the defaults (90 + 20 + a few seconds of
+# tick) that is under two minutes, and 300 is the ceiling the knob accepts --
+# beyond it a queued job waits longer than a host takes to boot. 0 turns the
+# backoff off and every tick reads, exactly as before.
+#
+# A skip tick is FAIL-SAFE by construction: it hands the pool walk an empty
+# roster, the state collect_runners leaves on a blind tick, so a host that
+# appears between reads reads reg=unknown and nothing is drained on a list
+# that is not this tick's. It is not counted as blind -- nothing failed.
+clamp_idle_poll() { # <raw> -> seconds on stdout; 0 = backoff off
+  local v="$1"
+  # Absent (a template rendered before the key existed) is the module default.
+  # Present but not a number is somebody's mistake, and the safe reading of a
+  # mistake on a latency knob is the old behaviour, not a longer wait.
+  case "$v" in
+    '') printf '90'; return 0 ;;
+    *[!0-9]*) printf '0'; return 0 ;;
+  esac
+  # Strip leading zeros so `[ -le ]` never meets an octal-looking operand.
+  v=$((10#$v))
+  [ "$v" -le 300 ] || { printf '300'; return 0; }
+  printf '%s' "$v"
+}
+# idle_read_decision <idle_poll> <last_full_read_epoch> <now> <row_idle> -> read | skip
+#
+# Pure. `read` unless EVERY condition for a skip holds, so an unreadable input
+# can only ever cost requests, never latency.
+idle_read_decision() {
+  local poll="$1" last="$2" now="$3" idle="$4"
+  case "$poll" in '' | *[!0-9]*) printf 'read'; return 0 ;; esac
+  case "$last" in '' | *[!0-9]*) printf 'read'; return 0 ;; esac
+  case "$now" in '' | *[!0-9]*) printf 'read'; return 0 ;; esac
+  [ "$poll" -gt 0 ] || { printf 'read'; return 0; }
+  [ "$idle" = 1 ] || { printf 'read'; return 0; }
+  [ "$last" -gt 0 ] || { printf 'read'; return 0; }
+  # A clock that stepped backwards is not "recently read".
+  [ "$now" -ge "$last" ] || { printf 'read'; return 0; }
+  [ $((now - last)) -lt "$poll" ] || { printf 'read'; return 0; }
+  printf 'skip'
+}
+IDLE_POLL=$(clamp_idle_poll "$(md "instance/attributes/ci-idle-poll-seconds")")
+# In-memory on purpose, like BLIND_TICKS: a restarted controller reads in full
+# on its first tick, which is the safe direction.
+ROW_IDLE=0
+LAST_FULL_READ=0
+IDLE_SKIPPED=0
 
 # HOW LONG A QUEUED JOB IS ALLOWED TO BE DEMAND.
 #
@@ -1543,6 +1617,9 @@ collect_demand() {
   # not a stale number, it is a set of run ids that classify_pinned would judge
   # against a host list from a later tick — and cancel.
   PINNED_JOBS=""
+  # Same reason again: only a sweep that reaches one of the two `lists_ok`
+  # assignments below may claim it read anything (see the idle backoff).
+  DEMAND_READ_OK=0
 
   # The deadline starts BEFORE the two run-list calls, because they are part of
   # the sweep and each can cost a full curl timeout. Starting it after them let
@@ -1694,7 +1771,16 @@ collect_demand() {
     # LAST, so a stranded run can never push live work past the budget.
     printf '%s' "$st_ids"
   } | awk 'NF && !seen[$0]++')
-  [ -n "$ids" ] || return 0
+  # All three pages answered with a run list. Claimed below only where the sweep
+  # actually finishes: an early return on a failed token or scratch directory
+  # leaves DEMAND_READ_OK at 0 with ids it never examined.
+  local lists_ok=0
+  if printf '%s' "$runs" | jq -e '.workflow_runs | type == "array"' >/dev/null 2>&1 &&
+    printf '%s' "$runs_ip" | jq -e '.workflow_runs | type == "array"' >/dev/null 2>&1 &&
+    printf '%s' "$runs_rr" | jq -e '.workflow_runs | type == "array"' >/dev/null 2>&1; then
+    lists_ok=1
+  fi
+  [ -n "$ids" ] || { DEMAND_READ_OK=$lists_ok; return 0; }
 
   local now
 
@@ -2017,6 +2103,7 @@ collect_demand() {
   rm -rf "$jobs_dir"
 
   DEMAND_RUNS_SKIPPED=$skipped
+  DEMAND_READ_OK=$lists_ok
   [ "$skipped" -gt 0 ] && log "demand budget ${DEMAND_BUDGET}s exhausted after $examined run(s) at fetch concurrency ${DEMAND_FETCH_CONCURRENCY}: $skipped run(s) not examined this tick — demand is a LOWER BOUND, and a skipped in_progress run may still hold queued jobs"
   return 0
 }
@@ -5561,16 +5648,34 @@ tick() {
   # using, while the heartbeat keeps publishing 1 and every dashboard stays
   # green. The counter is what makes the difference visible — it is published on
   # every tick, and an alert on it fires on the run, not on the single blip.
-  if collect_runners; then
-    BLIND_TICKS=0
+  #
+  # Both reads are skipped on an IDLE row inside IDLE_POLL of its last full
+  # read (see clamp_idle_poll). The skip leaves the roster EMPTY -- the blind
+  # tick's fail-safe, without counting as one -- and the demand counters as the
+  # last full read left them, which by the definition of idle are all zero.
+  #
+  # The `:-` defaults are for harnesses that extract tick() alone: the file
+  # scope sets all three, and an unset one must read as "backoff off".
+  if [ "${IDLE_POLL:-0}" != 0 ] &&
+    [ "$(idle_read_decision "${IDLE_POLL:-0}" "${LAST_FULL_READ:-0}" "$tick_start" "${ROW_IDLE:-0}")" = skip ]; then
+    IDLE_SKIPPED=1
+    RUNNERS_JSON=""
+    RUNNER_ROSTER="partial"
+    RUNNER_LIST_STATUS="idle-skip"
   else
-    BLIND_TICKS=$((BLIND_TICKS + 1))
-    log "GitHub runner list unavailable this tick (status=$RUNNER_LIST_STATUS, consecutive=$BLIND_TICKS) — every host reads reg=unknown and nothing will be drained (fail-safe)"
+    IDLE_SKIPPED=0
+    LAST_FULL_READ=$tick_start
+    if collect_runners; then
+      BLIND_TICKS=0
+    else
+      BLIND_TICKS=$((BLIND_TICKS + 1))
+      log "GitHub runner list unavailable this tick (status=$RUNNER_LIST_STATUS, consecutive=$BLIND_TICKS) — every host reads reg=unknown and nothing will be drained (fail-safe)"
+    fi
+
+    beat
+
+    collect_demand
   fi
-
-  beat
-
-  collect_demand
   beat
 
   # Deliberately BEFORE the pool loop, unlike the single-pool controller that
@@ -5597,14 +5702,33 @@ tick() {
   # in the project that can see this.
   collect_apply_build
   beat
-  local p
+  local p row_idle=1 listed
   for p in "${POOLS[@]}"; do
     pool_select "$p"
     tick_pool
+    # IDLE means a SUCCESSFUL listing with no host in it, in every pool. A
+    # failed listing reads as empty too (see collect_hosts), and must not arm
+    # the backoff; a booting, stopping or cordoned host is a host.
+    listed="${HOSTS:-}"
+    if [ "${HOSTS_LISTED:-0}" != 1 ] || [ -n "${listed//[[:space:]]/}" ]; then row_idle=0; fi
     # One pool's walk is minutes of work on its own, so the next pool's turn is
     # a progress point in its own right.
     beat
   done
+  # And the demand side, which a skip tick carries over from the last full read
+  # rather than re-reading: that read must have succeeded, been complete, and
+  # held no pinned job (a pinned job is work for a host that may not exist yet).
+  # Every pool's demand, by value: collect_demand writes one entry per pool. The
+  # `+` form, not `${D_TOTAL[$p]}`, because a subscript of an array that a
+  # harness never declared is evaluated as arithmetic and dies under `set -u`.
+  local d_total
+  for d_total in ${D_TOTAL[@]+"${D_TOTAL[@]}"}; do
+    [ "$d_total" = 0 ] || row_idle=0
+  done
+  [ "${DEMAND_READ_OK:-0}" = 1 ] || row_idle=0
+  [ "${DEMAND_RUNS_SKIPPED:-0}" = 0 ] || row_idle=0
+  [ -z "${PINNED_JOBS:-}" ] || row_idle=0
+  ROW_IDLE=$row_idle
 
   # The controller-wide facts, published under EVERY pool's label. A pool whose
   # series simply stop is indistinguishable from a pool that went idle, so each
@@ -6553,6 +6677,11 @@ queue_controller_series() {
   queue_series "ci_tick_seconds" "$tick_seconds"
   # What the tick spent on GitHub and how long the whole cycle took (#1486).
   queue_github_rate_series
+  # 1 when this tick skipped the roster and the demand sweep because the row is
+  # idle (clamp_idle_poll). Published every tick, 0 included, so a row that
+  # stopped reading GitHub is told apart from a row that stopped publishing --
+  # and a 1 on a row with demand is the bug to look for.
+  queue_series "ci_github_idle_skip" "$IDLE_SKIPPED"
   # >0 means ci_demand is a lower bound this tick, so a pool that looks
   # under-scaled may simply not have been counted. Controller-wide: the sweep is
   # shared, so a run skipped for budget is skipped for every pool.

@@ -73,6 +73,17 @@ and by every per-pool global being reset on selection — a contamination class
 that `scripts/ci/multi-pool.selftest.sh` exists to gate, because it did not
 exist while there was only ever one pool.
 
+**Addendum 2026-12-07 — idle rows back off.** One sweep per repository was not
+the end of it once one controller served fifteen repository rows against one
+installation: rows whose pools all sat at zero hosts still swept every poll,
+spent most of the installation's hourly budget, and it ran dry before every
+reset. A row that is idle (every pool lists zero hosts, the last sweep read
+cleanly and found no demand, no pinned job and no skipped run) now skips the
+roster and the sweep until `idle_poll_seconds` (default 90) has passed. A job
+queued on an idle row is seen within `idle_poll_seconds` + one poll cycle, under
+two minutes at the defaults; a busy row is unchanged. See the
+`ci-runner-controller` README, "Idle rows read GitHub less often".
+
 ### Why the queue's size is read and not configured
 
 `max_parallel_checks` is the number Mergify acts on. It lives in the served
