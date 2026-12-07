@@ -106,11 +106,13 @@ check "a larger threshold allows the doubled low-quota sleep" \
   180 "$(poll_sleep_seconds 40 90 0 10 5650 400)"
 
 CS="$HERE/../../modules/ci-runner-host-pool/scripts/controller-startup.sh"
+# shellcheck disable=SC2016 # literal source text, matched not expanded
 if grep -qF 'nap=$(poll_sleep_seconds "$POLL" "$IDLE_POLL" "$TICK_ACTIVE"' "$CS" && grep -qF 'sleep "$nap"' "$CS" && ! grep -qE '^\s*sleep "\$POLL"$' "$CS"; then
   printf 'ok   the loop sleeps what poll_sleep_seconds decides\n'; PASS=$((PASS + 1))
 else
   printf 'FAIL the controller loop does not sleep via poll_sleep_seconds\n'; FAIL=$((FAIL + 1))
 fi
+# shellcheck disable=SC2016 # literal source text, matched not expanded
 if grep -qF 'IDLE_POLL=$(md "instance/attributes/ci-idle-poll-seconds")' "$CS" && [ "$(grep -c 'TICK_ACTIVE=1' "$CS")" -ge 3 ] && grep -qF 'TICK_ACTIVE=0' "$CS"; then
   printf 'ok   IDLE_POLL is read from metadata and TICK_ACTIVE is reset per tick and raised by a pool\n'; PASS=$((PASS + 1))
 else
