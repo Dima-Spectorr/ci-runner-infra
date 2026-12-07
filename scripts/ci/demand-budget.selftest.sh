@@ -524,7 +524,7 @@ row_out=""
 for POOL in "${POOLS[@]}"; do
   : >"$W/series"
   queue_github_rate_series
-  row_out="$row_out[$POOL:$(tr '\n' ' ' <"$W/series" | sed 's/ $//')]"
+  row_out="${row_out}[${POOL}:$(tr '\n' ' ' <"$W/series" | sed 's/ $//')]"
 done
 check "a two-pool row publishes its spend under the first pool only" \
   "[lin:ci_github_requests=2 ci_github_not_modified=0 ci_github_rate_limit=5000 ci_github_rate_remaining=4990 ci_cycle_seconds=23][win:]" \
