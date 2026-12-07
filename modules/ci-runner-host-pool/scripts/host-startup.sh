@@ -101,7 +101,10 @@ CURL_TIMEOUTS=(--connect-timeout 10 --max-time 30)
 GH_RATE_FILE=/run/ci-gh-rate-limit-until
 
 # rate_limit_note <http_code> <header_dump> [message] -- true when the answer was
-# GitHub's rate limit (and the pause is recorded), false for any other refusal.
+# GitHub's rate limit AND the pause is recorded (or a later one already was),
+# false for any other refusal -- and false when the pause file cannot be
+# written (#1674): a caller that reads true says "pauses registering for Ns",
+# and with nothing recorded that N is 0 and the sentence is false.
 rate_limit_note() {
   local code="$1" hdr="$2" msg="${3:-}" now rem="" reset="" after="" until cur
   case "$code" in 403 | 429) ;; *) return 1 ;; esac
@@ -126,6 +129,7 @@ rate_limit_note() {
   if ! { printf '%s\n' "$until" >"$GH_RATE_FILE.$$" && mv -f "$GH_RATE_FILE.$$" "$GH_RATE_FILE"; }; then
     rm -f "$GH_RATE_FILE.$$"
     log "could not record the GitHub rate-limit pause"
+    return 1
   fi
   return 0
 }
@@ -429,8 +433,10 @@ host_admissible() { # <record> <now> <boot-id>
 # mint. The repository is the one the token is scoped to, ONE bare name; it
 # defaults to ci-github-repo, and a utility host's slot loop names its slot's
 # own (#1635), so a slot never holds a token for a sibling slot's repository.
+# A third argument, `with-expiry`, adds a second line: the epoch GitHub's
+# `expires_at` names, or 0 when it does not parse (gh_token_cached, #1674).
 gh_token() {
-  local key jwt header payload now perms repo="${2:-$REPO}"
+  local key jwt header payload now perms repo="${2:-$REPO}" want_exp="${3:-}"
   case "${1:-register}" in
     register) perms='{"administration":"write"}' ;;
     # The pin sweep asking whether the run that holds this host has finished
@@ -506,6 +512,75 @@ gh_token() {
   fi
   [ "$hdr" = /dev/null ] || rm -f -- "$hdr"
   printf '%s' "${resp%$'\n'*}" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  if [ "$want_exp" = with-expiry ]; then
+    local at exp
+    at=$(printf '%s' "${resp%$'\n'*}" | sed -n 's/.*"expires_at"[[:space:]]*:[[:space:]]*"\([0-9TZ:.+-]*\)".*/\1/p')
+    exp=$( [ -n "$at" ] && date -u -d "$at" +%s 2>/dev/null)
+    case "$exp" in '' | *[!0-9]*) exp=0 ;; esac
+    printf '\n%s' "$exp"
+  fi
+}
+
+# --- the installation token, reused (#1674) ----------------------------------
+#
+# A token lives about an hour. Minting one per generate-jitconfig and per runner
+# DELETE spent one extra call of the installation's hourly budget on each, and
+# the mint is where GitHub's secondary limit bit first. On 2026-12-07 the one
+# installation every pool shares (5650/h) ran out every hour around :15.
+#
+# gh_token_cached <register|run-status> <repo> -- sets GH_TOK, in THIS shell, to
+# a token for that scope and repository: the one already held while more than
+# five minutes of its life remain, a fresh mint otherwise. GH_TOK_FRESH is 1 when
+# it was just minted, 0 when it came from the cache -- a caller handed a 401 on a
+# cached token forgets it and asks again (gh_token_forget); a 401 on a fresh one
+# is a real refusal.
+#
+# MEMORY ONLY. The token is held in shell variables of the root process that
+# asked (the slot loop), never written to a file and never put in an argument
+# (printf -v is a builtin). It is gone when that process exits. A caller must
+# therefore NOT run it in a subshell: the cache would die with the subshell, and
+# every call would be a mint again.
+#
+# ONE ENTRY PER SCOPE, never shared: a `register` token is never handed out for
+# `run-status` or the other way round, and an entry for another repository is a
+# miss. Minting is still gh_token's, so a refused scoped mint stays fatal and is
+# never retried unscoped.
+gh_token_cached() {
+  local scope="${1:-register}" repo="${2:-$REPO}" k now out exp
+  GH_TOK="" GH_TOK_FRESH=0
+  case "$scope" in
+    register) k=REG ;;
+    run-status) k=RUN ;;
+    *) log "refusing to mint: '$(safe_for_log "$scope")' is not a named scope"; return 1 ;;
+  esac
+  local t="GH_TOK_$k" e="GH_TOK_${k}_EXP" r="GH_TOK_${k}_REPO"
+  now=$(date +%s)
+  if [ -n "${!t:-}" ] && [ "${!r:-}" = "$repo" ] && [ "$now" -lt $((${!e:-0} - 300)) ]; then
+    GH_TOK=${!t}
+    return 0
+  fi
+  gh_token_forget "$scope"
+  out=$(gh_token "$scope" "$repo" with-expiry) || return 1
+  GH_TOK=${out%%$'\n'*}
+  [ -n "$GH_TOK" ] || return 1
+  exp=${out#*$'\n'}
+  case "$out" in *$'\n'*) ;; *) exp=0 ;; esac
+  case "$exp" in '' | *[!0-9]*) exp=0 ;; esac
+  printf -v "$t" '%s' "$GH_TOK"
+  printf -v "$e" '%s' "$exp"
+  printf -v "$r" '%s' "$repo"
+  GH_TOK_FRESH=1
+  return 0
+}
+
+# gh_token_forget <register|run-status> -- drop that scope's cached token.
+gh_token_forget() {
+  # shellcheck disable=SC2034  # read indirectly by gh_token_cached (${!t}, ${!e})
+  case "${1:-register}" in
+    register) GH_TOK_REG="" GH_TOK_REG_EXP=0 GH_TOK_REG_REPO="" ;;
+    run-status) GH_TOK_RUN="" GH_TOK_RUN_EXP=0 GH_TOK_RUN_REPO="" ;;
+  esac
+  return 0
 }
 
 # --- just-in-time registration (#1481) ----------------------------------------
@@ -581,7 +656,9 @@ jit_labels_json() { # <idx> [unheld:0|1]
 }
 
 # mint_jit <idx> <envfile> -- register one just-in-time runner for slot <idx>,
-# write its config to <envfile> (root 0600) and print the runner's id.
+# write its config to <envfile> (root 0600) and set JIT_ID to the runner's id.
+# Called in the loop's OWN shell, not in $(...): its token comes from
+# gh_token_cached, whose cache must outlive the call (#1674).
 #
 # The name is UNIQUE per registration: an ephemeral runner's deletion propagates
 # asynchronously, and reusing a name inside that window is a 409. One retry under
@@ -591,14 +668,17 @@ jit_labels_json() { # <idx> [unheld:0|1]
 # registers it is scoped to it alone. A caller that forgot it gets nothing, not
 # a runner in ci-github-repo that the slot's own repository's jobs never reach.
 mint_jit() { # <idx> <envfile> <unheld:0|1> <repo>
-  local idx="$1" envfile="$2" repo="${4:-}" tok group labels name body resp code out id try hdr msg hint
+  local idx="$1" envfile="$2" repo="${4:-}" tok group labels name body resp code out id renamed hdr msg hint
   [ -n "$repo" ] || { log "slot $idx: mint_jit was not told which repository -- not registering"; return 1; }
   group=$(runner_group_id) || return 1
   labels=$(jit_labels_json "$idx" "${3:-0}") || return 1
-  tok=$(gh_token register "$repo") || return 1
-  [ -n "$tok" ] || return 1
+  # shellcheck disable=SC2034  # read by the generated slot-loop.sh (id=$JIT_ID)
+  JIT_ID=""
+  gh_token_cached register "$repo" || return 1
+  tok=$GH_TOK
   hdr=$(mktemp 2>/dev/null) || hdr=/dev/null
-  for try in 1 2; do
+  renamed=0
+  while :; do
     name="$HOSTNAME_SHORT-s$idx-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
     body=$(printf '{"name":"%s","runner_group_id":%s,"labels":%s,"work_folder":"_work"}' "$name" "$group" "$labels")
     # Body and status in one capture, never a file: the body IS the credential.
@@ -609,7 +689,19 @@ mint_jit() { # <idx> <envfile> <unheld:0|1> <repo>
       -d "$body" \
       "https://api.github.com/repos/$OWNER/$repo/actions/runners/generate-jitconfig") || resp=$'\n000'
     code=${resp##*$'\n'}
-    if [ "$code" = 409 ] && [ "$try" = 1 ]; then
+    # A 401 on the CACHED token (#1674): revoked or expired early. Forgotten,
+    # minted afresh, and asked once more; a 401 on a fresh one is a refusal.
+    if [ "$code" = 401 ]; then
+      gh_token_forget register
+      if [ "$GH_TOK_FRESH" = 0 ]; then
+        log "slot $idx: the cached installation token was refused (HTTP 401) -- minting a fresh one"
+        gh_token_cached register "$repo" || { [ "$hdr" = /dev/null ] || rm -f -- "$hdr"; return 1; }
+        tok=$GH_TOK
+        continue
+      fi
+    fi
+    if [ "$code" = 409 ] && [ "$renamed" = 0 ]; then
+      renamed=1
       log "slot $idx: runner name $name is still being released (HTTP 409) -- retrying once under a fresh name"
       continue
     fi
@@ -649,7 +741,8 @@ sys.stdout.write("%d\n%s" % (rid, base64.b64encode(json.dumps(cfg).encode()).dec
     delete_runner "$id" "$repo" || true
     return 1
   fi
-  printf '%s' "$id"
+  # shellcheck disable=SC2034  # read by the generated slot-loop.sh (id=$JIT_ID)
+  JIT_ID=$id
 }
 
 # delete_runner <id> -- remove a runner this host registered. 204 and 404 both
@@ -661,13 +754,21 @@ sys.stdout.write("%d\n%s" % (rid, base64.b64encode(json.dumps(cfg).encode()).dec
 # repository it was minted in, and a delete sent to another one answers 404 --
 # which reads as "gone" and leaves the runner registered for ever.
 delete_runner() { # <id> <repo>
-  local tok code repo="${2:-}"
+  local code repo="${2:-}" again
   [ -n "$repo" ] || { log "runner $1: delete_runner was not told which repository -- not deleting"; return 1; }
-  tok=$(gh_token register "$repo") || return 1
-  code=$(curl "${CURL_TIMEOUTS[@]}" -s -o /dev/null -w '%{http_code}' -X DELETE \
-    -K <(printf 'header = "Authorization: Bearer %s"\n' "$tok") \
-    -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/$OWNER/$repo/actions/runners/$1")
+  gh_token_cached register "$repo" || return 1
+  for again in 0 1; do
+    code=$(curl "${CURL_TIMEOUTS[@]}" -s -o /dev/null -w '%{http_code}' -X DELETE \
+      -K <(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOK") \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/$OWNER/$repo/actions/runners/$1")
+    # A 401 on the cached token (#1674): forgotten, and asked once more on a
+    # fresh one. A 401 on a token minted for this very call is a refusal.
+    [ "$code" = 401 ] || break
+    gh_token_forget register
+    [ "$again" = 0 ] && [ "$GH_TOK_FRESH" = 0 ] || break
+    gh_token_cached register "$repo" || return 1
+  done
   case "$code" in 204 | 404) return 0 ;; esac
   log "runner $1: delete answered HTTP ${code:-none}"
   return 1
@@ -2928,16 +3029,24 @@ esac
 tok=$(gh_token run-status) || exit 1
 [ -n "$tok" ] || { log "pin-run-status: the token mint returned nothing"; exit 1; }
 
-# The token is not an argument, for the reason gh_token's JWT is not one.
-resp=$(curl "${CURL_TIMEOUTS[@]}" -sS -w '\n%{http_code}' \
+# The token is not an argument, for the reason gh_token's JWT is not one. The
+# response headers go to a file so a 403/429 that is GitHub's rate limit records
+# the host-wide pause, exactly as a refused mint does (#1674).
+hdr=$(mktemp 2>/dev/null) || hdr=/dev/null
+resp=$(curl "${CURL_TIMEOUTS[@]}" -sS -D "$hdr" -w '\n%{http_code}' \
   -K <(printf 'header = "Authorization: Bearer %s"\n' "$tok") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/$OWNER/$REPO/actions/runs/$run") || resp=$'\n000'
 code=${resp##*$'\n'}
 if [ "$code" != 200 ]; then
-  log "pin-run-status: run $run: HTTP $code -- cannot tell, the hold is kept"
+  hint=""
+  msg=$(printf '%s' "${resp%$'\n'*}" | sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -c 200)
+  case "$code" in 403 | 429) rate_limit_note "$code" "$hdr" "$msg" && hint=" -- GitHub's rate limit; this host pauses registering for $(rate_limit_left)s" ;; esac
+  [ "$hdr" = /dev/null ] || rm -f -- "$hdr"
+  log "pin-run-status: run $run: HTTP $code$hint -- cannot tell, the hold is kept"
   exit 1
 fi
+[ "$hdr" = /dev/null ] || rm -f -- "$hdr"
 body=${resp%$'\n'*}
 
 # No jq on the host. The run object's own `id` and `status` come before every
@@ -3313,7 +3422,7 @@ install_slot_loop() {
     declare -p OWNER REPO APP_ID INSTALL_ID KEY_SECRET RUNNER_GROUP HOSTNAME_SHORT \
       LABELS BACKGROUND_SLOTS JIT_DIR SLOT_STATE SLOT_USER_PREFIX PIN_DIR CURL_TIMEOUTS \
       SLOT_REPOS SLOT_LABEL_SETS UTILITY SLOT_BINDING_DIR SLOT_ROOT
-    declare -f log safe_for_log md gh_token slot_field slot_repo slot_labels runner_group_id \
+    declare -f log safe_for_log md gh_token gh_token_cached gh_token_forget slot_field slot_repo slot_labels runner_group_id \
       jit_labels_json mint_jit delete_runner host_admissible
     declare -p GH_RATE_FILE
     declare -f rate_limit_note rate_limit_left
@@ -3412,8 +3521,9 @@ unheld_now() {
 }
 
 # withdraw_idle <id> -- delete_runner for a runner that is waiting for a job,
-# tried at most once a minute after a failure (#1605). Each attempt reads the App
-# key and mints a token, and the two withdraw paths below poll every 5s: with
+# tried at most once a minute after a failure (#1605). Each attempt is a call
+# (and, on a 401 or an expiring token, a mint -- #1674), and the two withdraw
+# paths below poll every 5s: with
 # GitHub degraded or answering 403, every idle slot of every host would do that
 # twelve times a minute. A 422 (a job was just assigned) backs off too, harmlessly
 # -- that runner is busy until the agent exits.
@@ -3533,10 +3643,13 @@ while :; do
 
   rm -f -- "$ENVFILE"
   unheld=$(unheld_now)
-  if ! id=$(mint_jit "$idx" "$ENVFILE" "$unheld" "$SLOT_REPO"); then
+  # In THIS shell, never $(...): the registration token mint_jit and every
+  # delete_runner below share is cached in this process's memory (#1674).
+  if ! mint_jit "$idx" "$ENVFILE" "$unheld" "$SLOT_REPO"; then
     sleep 30
     continue
   fi
+  id=$JIT_ID
   # A utility host records which runner this slot holds, so a rebind to another
   # repository can withdraw it from the OLD one (bind_slot, #1635).
   if [ "$UTILITY" = true ]; then

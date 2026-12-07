@@ -2098,7 +2098,7 @@ host_admissible_behaves() { # <file>
   matches "$code" 'jit_labels_json mint_jit delete_runner host_admissible$' || return 1
   # every mint carries the answer
   matches "$code" '^  unheld=\$\(unheld_now\)$' || return 1
-  matches "$code" 'id=\$\(mint_jit "\$idx" "\$ENVFILE" "\$unheld" "\$SLOT_REPO"\)' || return 1
+  matches "$code" '^  if ! mint_jit "\$idx" "\$ENVFILE" "\$unheld" "\$SLOT_REPO"; then$' || return 1
   # a stale answer on an idle runner is withdrawn, never one with a job
   matches "$code" 'if \[ "\$\(unheld_now\)" != "\$unheld" \] && ! job_running && withdraw_idle "\$id"; then' || return 1
   # a relabel skips the reset only while the clean marker stands
@@ -2493,7 +2493,7 @@ mutate "expiry compared inclusively"         's@  \[ "\$expiry" -gt "\$2" \] && 
 mutate "no record reads as held"             's@  \[ -f "\$1" \] || return 0@  [ -f "$1" ] || return 1@'           host_admissible_behaves
 mutate "a record without a ttl is held"      '/^host_admissible() {/,/^}/{s@"\$run:\$slot:\$ttl:\$expiry:\$reserve"@"$run:$slot:$expiry:$reserve"@;s@?\*:\[0-9\]\*:\[0-9\]\*:\[0-9\]\*:\[01\])@?*:[0-9]*:[0-9]*:[01])@;}' host_admissible_behaves
 mutate "the loop never ships the predicate"  's@jit_labels_json mint_jit delete_runner host_admissible$@jit_labels_json mint_jit delete_runner@' host_admissible_behaves
-mutate "the mint ignores the answer"         's@id=\$(mint_jit "\$idx" "\$ENVFILE" "\$unheld" "\$SLOT_REPO")@id=$(mint_jit "$idx" "$ENVFILE" 0 "$SLOT_REPO")@' host_admissible_behaves
+mutate "the mint ignores the answer"         's@if ! mint_jit "\$idx" "\$ENVFILE" "\$unheld" "\$SLOT_REPO"; then@if ! mint_jit "$idx" "$ENVFILE" 0 "$SLOT_REPO"; then@' host_admissible_behaves
 mutate "a stale label is never withdrawn"    '/if \[ "\$(unheld_now)" != "\$unheld" \] && ! job_running && withdraw_idle "\$id"; then/d' host_admissible_behaves
 mutate "a relabel withdraws a busy runner"   's@\] && ! job_running && withdraw_idle "\$id"; then@] \&\& withdraw_idle "$id"; then@' host_admissible_behaves
 mutate "a failed withdraw never backs off"     '/^withdraw_idle() {/,/^}/s@^  retry_at=\$((\$(date +%s) + 60))$@  :@' withdraw_backs_off
@@ -2660,7 +2660,7 @@ mutate "the loop cleans its own way"      's@timeout 900 /opt/ci/job-hooks/slot-
 # actually asks for -- never prose that names them.
 slot_repo_binding_behaves() { # <file>
   local f="$1" fns code root got lbl
-  fns=$(for n in slot_field slot_field_count slot_repo slot_labels mint_jit delete_runner; do extract_fn "$f" "$n"; done)
+  fns=$(for n in slot_field slot_field_count slot_repo slot_labels gh_token_cached gh_token_forget mint_jit delete_runner; do extract_fn "$f" "$n"; done)
   case "$fns" in *'slot_repo() {'*'mint_jit() {'*'delete_runner() {'*) : ;; *) return 1 ;; esac
   root=$(mktemp -d) || return 1
   # run <cmd...> -- in a subshell, with every network call recorded, never made
@@ -2694,8 +2694,8 @@ slot_repo_binding_behaves() { # <file>
     T_REPOS=alpha,beta run delete_runner 7"$i" "$got" >/dev/null 2>&1
   done
   got=$(cat "$root/calls")
-  [ "$(printf '%s\n' "$got" | grep -c '^token register alpha$')" -eq 2 ] || okk=1
-  [ "$(printf '%s\n' "$got" | grep -c '^token register beta$')" -eq 2 ] || okk=1
+  [ "$(printf '%s\n' "$got" | grep -c '^token register alpha with-expiry$')" -eq 2 ] || okk=1
+  [ "$(printf '%s\n' "$got" | grep -c '^token register beta with-expiry$')" -eq 2 ] || okk=1
   matches "$got" '^url https://api\.github\.com/repos/own/alpha/actions/runners/generate-jitconfig$' || okk=1
   matches "$got" '^url https://api\.github\.com/repos/own/beta/actions/runners/generate-jitconfig$' || okk=1
   matches "$got" '^url https://api\.github\.com/repos/own/alpha/actions/runners/71$' || okk=1
@@ -2892,8 +2892,8 @@ mutate "the private /dev/shm not slot-writable" 's@TemporaryFileSystem=/dev/shm:
 mutate "only the runner gets a private /dev/shm" "s@^    printf 'TemporaryFileSystem=@    [ \"\$2\" = runner ] \\&\\& printf 'TemporaryFileSystem=@" has_utility_isolation
 
 mutate "a mint falls back to the host repo"  's@^  \[ -n "\$repo" \] || { log "slot \$idx: mint_jit was not told@  repo=${repo:-$REPO}; [ -n "$repo" ] || { log "slot $idx: mint_jit was not told@' slot_repo_binding_behaves
-mutate "a delete falls back to the host repo" 's@local tok code repo="\${2:-}"@local tok code repo="${2:-$REPO}"@' slot_repo_binding_behaves
-mutate "the token ignores the slot repo"     's@tok=\$(gh_token register "\$repo") || return 1@tok=$(gh_token register) || return 1@' slot_repo_binding_behaves
+mutate "a delete falls back to the host repo" 's@local code repo="\${2:-}" again@local code repo="${2:-$REPO}" again@' slot_repo_binding_behaves
+mutate "the token ignores the slot repo"     's@^  gh_token_cached register "\$repo" || return 1$@  gh_token_cached register || return 1@' slot_repo_binding_behaves
 mutate "the JIT url ignores the slot repo"   's@repos/\$OWNER/\$repo/actions/runners/generate-jitconfig@repos/$OWNER/$REPO/actions/runners/generate-jitconfig@' slot_repo_binding_behaves
 mutate "the loop withdraws in the host repo" 's@delete_runner "\$id" "\$SLOT_REPO" || true$@delete_runner "$id" "$REPO" || true@' slot_repo_binding_behaves
 mutate "every slot one repo"                 '/^slot_repo() {/,/^}/s@^  if \[ -n "\${SLOT_REPOS:-}" \]; then$@  if false; then@' slot_repo_binding_behaves
@@ -3247,7 +3247,7 @@ rate_limit_pause_behaves() { # <file>
   # shellcheck disable=SC2329  # stubs are called by the eval'd bodies
   run() (
     # shellcheck disable=SC2034  # read by the eval'd bodies
-    GH_RATE_FILE="$root/until"
+    GH_RATE_FILE="${T_RATE:-$root/until}"
     log() { :; }
     date() { printf '%s\n' "${T_NOW:-1000000}"; }
     eval "$fns"
@@ -3293,13 +3293,17 @@ rate_limit_pause_behaves() { # <file>
   [ "$(left)" = 0 ] || okk=1
   printf 'garbage\n' >"$root/until"
   [ "$(left)" = 0 ] || okk=1
+  # A PAUSE THAT CANNOT BE WRITTEN IS NOT A PAUSE (#1674): false, so no caller
+  # logs "pauses registering for 0s" over a pause that was never recorded.
+  T_RATE="$root/missing/until" run rate_limit_note 403 "$root/primary" "API rate limit exceeded" 2>/dev/null && okk=1
   rm -rf -- "$root"
   [ "$okk" = 0 ] || return 1
 
   code=$(code_of "$f")
   # both mints dump the headers and hand a 403/429 to the note
   counts "$code" 'curl "\$\{CURL_TIMEOUTS\[@\]\}" -sS -X POST -D "\$hdr" -w' 2 || return 1
-  counts "$code" '403 \| 429\) rate_limit_note "\$code" "\$hdr" "\$msg"' 2 || return 1
+  # ...and so does the installed pin-run-status GET (#1674)
+  counts "$code" '403 \| 429\) rate_limit_note "\$code" "\$hdr" "\$msg"' 3 || return 1
   # both generated scripts carry the helpers and the file they share
   matches "$code" '^    declare -f rate_limit_note rate_limit_left$' || return 1
   matches "$code" 'declare -f log safe_for_log gh_token rate_limit_note rate_limit_left$' || return 1
@@ -3309,7 +3313,7 @@ rate_limit_pause_behaves() { # <file>
   matches "$code" '^  if \[ "\$rl" -gt 0 \]; then$' || return 1
   matches "$code" 'if \[ "\$rl" -gt 15 \]; then sleep 15; else sleep \$\(\(rl \+ RANDOM % 60\)\); fi' || return 1
   [ "$(printf '%s\n' "$code" | grep -nE '^  rl=\$\(rate_limit_left\)$' | cut -d: -f1)" -lt \
-    "$(printf '%s\n' "$code" | grep -nE 'id=\$\(mint_jit "\$idx"' | cut -d: -f1)" ] || return 1
+    "$(printf '%s\n' "$code" | grep -nE '^  if ! mint_jit "\$idx"' | cut -d: -f1)" ] || return 1
   # an idle withdraw does not spend the budget while paused
   matches "$code" '^  \[ "\$\(rate_limit_left\)" = 0 \] \|\| return 1$' || return 1
   return 0
@@ -3334,6 +3338,218 @@ mutate "a mint records nothing"          '0,/403 | 429) rate_limit_note/s@403 | 
 mutate "the slot loop lacks the helpers" 's@^    declare -f rate_limit_note rate_limit_left$@    :@' rate_limit_pause_behaves
 mutate "an idle withdraw ignores the pause" 's@^  \[ "\$(rate_limit_left)" = 0 \] || return 1$@  :@' rate_limit_pause_behaves
 mutate "the loop is not told where the pause lives" 's@^    declare -p GH_RATE_FILE$@    :@' rate_limit_pause_behaves
+mutate "an unwritten pause reads as recorded" '/log "could not record the GitHub rate-limit pause"/{n;s@^    return 1$@    :@}' rate_limit_pause_behaves
+
+# --- the run-status GET records a pause too (#1674) ----------------------------
+#
+# The body of the installed pin-run-status.sh is extracted from its heredoc and
+# RUN with the mint and curl stubbed: a 403/429 hands the status, the header dump
+# curl wrote and the message to rate_limit_note; any other refusal does not.
+pin_run_status_pauses() { # <file>
+  local body root
+  body=$(awk '/^install_pin_run_status\(\) \{/ { f = 1 } f && /^    cat <<.EOF.$/ { on = 1; next } on && /^EOF$/ { exit } on { print }' "$1")
+  case "$body" in *'actions/runs/'*) : ;; *) return 1 ;; esac
+  root=$(mktemp -d) || return 1
+  prs() { # <http code> -- the installed script, asked about run 123
+    T_CODE="$1" T_ROOT="$root" bash -c '
+      set -uo pipefail
+      OWNER=own REPO=r CURL_TIMEOUTS=()
+      log() { :; }
+      safe_for_log() { printf %s "$1"; }
+      gh_token() { printf tok; }
+      rate_limit_left() { printf 42; }
+      rate_limit_note() { printf "%s|%s|%s\n" "$1" "$(tr -d "\r\n" <"$2" 2>/dev/null)" "$3" >>"$T_ROOT/notes"; return 0; }
+      curl() {
+        local a prev=""
+        for a; do [ "$prev" = -D ] && printf "x-ratelimit-remaining: 0\r\n" >"$a"; prev=$a; done
+        printf "{\"message\":\"API rate limit exceeded\"}\n%s" "$T_CODE"
+      }
+      '"$body" _ 123 >/dev/null 2>&1
+  }
+  local okk=0
+  : >"$root/notes"
+  prs 403 && okk=1
+  [ "$(cat "$root/notes")" = '403|x-ratelimit-remaining: 0|API rate limit exceeded' ] || okk=1
+  prs 429 && okk=1
+  [ "$(wc -l <"$root/notes" | tr -d ' ')" = 2 ] || okk=1
+  # not a rate limit: a 404 or a 500 records nothing
+  prs 404 && okk=1
+  prs 500 && okk=1
+  [ "$(wc -l <"$root/notes" | tr -d ' ')" = 2 ] || okk=1
+  rm -rf -- "$root"
+  [ "$okk" = 0 ]
+}
+
+if pin_run_status_pauses "$SCRIPT"; then
+  ok
+else
+  bad "the pin sweep's run-status GET does not record GitHub's rate limit -- the host keeps calling a spent installation (#1674)"
+fi
+
+mutate "the run-status GET records no pause"  's@^  case "\$code" in 403 | 429) rate_limit_note@  case "$code" in 403 | 429) false@' pin_run_status_pauses
+mutate "the run-status GET dumps no headers"  's@-sS -D "\$hdr" -w@-sS -w@' pin_run_status_pauses
+mutate "the run-status GET notes every code"  's@^  case "\$code" in 403 | 429) rate_limit_note@  case "$code" in *) rate_limit_note@' pin_run_status_pauses
+
+# --- the installation token, reused (#1674) -----------------------------------
+#
+# gh_token_cached and gh_token_forget are extracted and RUN in ONE shell -- the
+# cache is that shell's memory -- with gh_token stubbed to log each mint and the
+# clock pinned. Then mint_jit and delete_runner are run against a curl that
+# answers from a script of status codes: a 401 on a CACHED token is forgotten and
+# re-minted once, a 401 on a fresh one is a refusal.
+token_cache_behaves() { # <file>
+  local f="$1" fns more code root
+  fns=$(for n in gh_token_cached gh_token_forget; do extract_fn "$f" "$n"; done)
+  case "$fns" in *'gh_token_cached() {'*'gh_token_forget() {'*) : ;; *) return 1 ;; esac
+  # memory only: neither body redirects anything into a file
+  case "$fns" in *'>'*) return 1 ;; esac
+  more=$(for n in mint_jit delete_runner; do extract_fn "$f" "$n"; done)
+  case "$more" in *'mint_jit() {'*'delete_runner() {'*) : ;; *) return 1 ;; esac
+  root=$(mktemp -d) || return 1
+  (
+    # shellcheck disable=SC2034  # read by the eval'd bodies
+    REPO=global-repo OWNER=own HOSTNAME_SHORT=h CURL_TIMEOUTS=() JIT_DIR="$root/jit" T=1000000
+    # shellcheck disable=SC2317,SC2329  # the stubs are called by the eval'd bodies
+    log() { :; }
+    # shellcheck disable=SC2317,SC2329
+    safe_for_log() { printf %s "$1"; }
+    # shellcheck disable=SC2317,SC2329
+    date() { printf '%s\n' "$T"; }
+    # shellcheck disable=SC2317,SC2329
+    runner_group_id() { printf 1; }
+    # shellcheck disable=SC2317,SC2329
+    jit_labels_json() { printf '[]'; }
+    # shellcheck disable=SC2317,SC2329
+    rate_limit_note() { return 1; }
+    # shellcheck disable=SC2317,SC2329
+    rate_limit_left() { printf 0; }
+    # shellcheck disable=SC2317,SC2329  # one line per mint; the token names its mint
+    gh_token() {
+      [ -z "${FAILMINT:-}" ] || return 1
+      printf '%s\n' "$*" >>"$root/mints"
+      printf 'tok-%s\n%s' "$(wc -l <"$root/mints" | tr -d ' ')" "${EXPOUT:-$((T + 3600))}"
+    }
+    # shellcheck disable=SC2317,SC2329  # records the token each call was handed
+    curl() {
+      local a prev="" k="" del=0 n c
+      for a; do
+        [ "$prev" = -K ] && k=$(cat "$a")
+        [ "$a" = DELETE ] && del=1
+        prev=$a
+      done
+      k=${k##*Bearer }
+      printf '%s\n' "${k%\"}" >>"$root/curl"
+      n=$(wc -l <"$root/curl" | tr -d ' ')
+      c=$(sed -n "${n}p" "$root/codes")
+      [ -n "$c" ] || c=$(tail -n 1 "$root/codes")
+      if [ "$del" = 1 ]; then printf '%s' "$c"; else printf '{"message":"m"}\n%s' "$c"; fi
+    }
+    mints() { wc -l <"$root/mints" | tr -d ' '; }
+    calls() { paste -sd ' ' - <"$root/curl"; }
+    answer() { : >"$root/curl"; printf '%s\n' "$@" >"$root/codes"; }
+    eval "$fns"
+    eval "$more"
+    : >"$root/mints"
+
+    # THE CACHE. The first call mints, with the expiry asked for.
+    gh_token_cached register alpha || exit 1
+    [ "$GH_TOK" = tok-1 ] && [ "$GH_TOK_FRESH" = 1 ] || exit 1
+    [ "$(cat "$root/mints")" = 'register alpha with-expiry' ] || exit 1
+    # 3000s on, ten minutes of life left: reused, no mint.
+    T=1003000; gh_token_cached register alpha || exit 1
+    [ "$GH_TOK" = tok-1 ] && [ "$GH_TOK_FRESH" = 0 ] && [ "$(mints)" = 1 ] || exit 1
+    # SCOPES NOT MIXED: run-status mints its own, and register is never handed it.
+    gh_token_cached run-status alpha || exit 1
+    [ "$GH_TOK" = tok-2 ] && [ "$(mints)" = 2 ] || exit 1
+    gh_token_cached register alpha || exit 1
+    [ "$GH_TOK" = tok-1 ] && [ "$(mints)" = 2 ] || exit 1
+    # NEAR EXPIRY: under five minutes left is a fresh mint, before it expires.
+    T=1003301; gh_token_cached register alpha || exit 1
+    [ "$GH_TOK" = tok-3 ] && [ "$GH_TOK_FRESH" = 1 ] && [ "$(mints)" = 3 ] || exit 1
+    # ANOTHER REPOSITORY is a miss, never the cached token.
+    gh_token_cached register beta || exit 1
+    [ "$GH_TOK" = tok-4 ] && [ "$(mints)" = 4 ] || exit 1
+    gh_token_cached register beta || exit 1
+    [ "$GH_TOK" = tok-4 ] && [ "$(mints)" = 4 ] || exit 1
+    # FORGET drops one scope only.
+    gh_token_forget register
+    gh_token_cached run-status alpha || exit 1
+    [ "$GH_TOK" = tok-2 ] && [ "$(mints)" = 4 ] || exit 1
+    gh_token_cached register beta || exit 1
+    [ "$GH_TOK" = tok-5 ] && [ "$(mints)" = 5 ] || exit 1
+    # An expiry that did not parse is not reused.
+    gh_token_forget register
+    EXPOUT=garbage gh_token_cached register beta || exit 1
+    EXPOUT=garbage gh_token_cached register beta || exit 1
+    [ "$(mints)" = 7 ] || exit 1
+    # A refused mint is a failure with no token, not a stale one.
+    FAILMINT=1 gh_token_cached register gamma && exit 1
+    [ -z "$GH_TOK" ] || exit 1
+
+    # DELETES REUSE IT: two deletes, one mint.
+    gh_token_forget register; : >"$root/mints"
+    answer 204
+    delete_runner 1 alpha || exit 1
+    delete_runner 2 alpha || exit 1
+    [ "$(mints)" = 1 ] && [ "$(calls)" = 'tok-1 tok-1' ] || exit 1
+    # A 401 ON THE CACHED TOKEN: re-minted, asked again on the new one.
+    answer 401 204
+    delete_runner 3 alpha || exit 1
+    [ "$(mints)" = 2 ] && [ "$(calls)" = 'tok-1 tok-2' ] || exit 1
+    # A 401 ON A FRESH TOKEN is a refusal, and the token is forgotten.
+    gh_token_forget register
+    answer 401 204
+    delete_runner 4 alpha && exit 1
+    [ "$(mints)" = 3 ] && [ "$(calls)" = 'tok-3' ] && [ -z "$GH_TOK_REG" ] || exit 1
+
+    # REGISTRATIONS REUSE IT, and share it with the deletes.
+    answer 500
+    mint_jit 1 "$root/env" 0 alpha && exit 1
+    mint_jit 1 "$root/env" 0 alpha && exit 1
+    delete_runner 5 alpha || true
+    [ "$(mints)" = 4 ] && [ "$(calls)" = 'tok-4 tok-4 tok-4' ] || exit 1
+    # A 401 ON THE CACHED TOKEN: re-minted once, asked again on the new one.
+    answer 401 500
+    mint_jit 1 "$root/env" 0 alpha && exit 1
+    [ "$(mints)" = 5 ] && [ "$(calls)" = 'tok-4 tok-5' ] || exit 1
+    # A 401 ON A FRESH TOKEN is a refusal: one call, one mint.
+    gh_token_forget register
+    answer 401 500
+    mint_jit 1 "$root/env" 0 alpha && exit 1
+    [ "$(mints)" = 6 ] && [ "$(calls)" = 'tok-6' ] || exit 1
+    exit 0
+  ) || { rm -rf -- "$root"; return 1; }
+  rm -rf -- "$root"
+
+  # The loop mints in its OWN shell (a subshell would take the cache with it),
+  # ships the cache into its script, and no uncached registration mint remains.
+  code=$(code_of "$f")
+  matches "$code" '^  if ! mint_jit "\$idx" "\$ENVFILE" "\$unheld" "\$SLOT_REPO"; then$' || return 1
+  matches "$code" '^  id=\$JIT_ID$' || return 1
+  ! matches "$code" '\$\(mint_jit ' || return 1
+  matches "$code" 'declare -f log safe_for_log md gh_token gh_token_cached gh_token_forget slot_field' || return 1
+  ! matches "$code" 'gh_token register' || return 1
+  return 0
+}
+
+if token_cache_behaves "$SCRIPT"; then
+  ok
+else
+  bad "the slot loop does not reuse its down-scoped token -- every registration and every delete mints one, an extra call of the one installation's hourly budget each (#1674)"
+fi
+
+mutate "the cache ignores the repository"     's@ && \[ "\${!r:-}" = "\$repo" \]@@' token_cache_behaves
+mutate "no margin before expiry"              's@-lt \$((\${!e:-0} - 300))@-lt "${!e:-0}"@' token_cache_behaves
+mutate "the scopes share one entry"           's@^    run-status) k=RUN ;;$@    run-status) k=REG ;;@' token_cache_behaves
+mutate "the cache is never read"              's@if \[ -n "\${!t:-}" \] &&@if false \&\&@' token_cache_behaves
+mutate "every caller forgets first"           's@^  gh_token_cached register "\$repo" || return 1$@  gh_token_forget register; gh_token_cached register "$repo" || return 1@' token_cache_behaves
+mutate "a cached 401 kept (registration)"     's@^    if \[ "\$code" = 401 \]; then$@    if false; then@' token_cache_behaves
+mutate "a cached 401 kept (delete)"           's@\[ "\$code" = 401 \] || break@break@' token_cache_behaves
+mutate "a fresh 401 re-minted (registration)" 's@^      if \[ "\$GH_TOK_FRESH" = 0 \]; then$@      if true; then@' token_cache_behaves
+mutate "a fresh 401 re-minted (delete)"       's@\[ "\$again" = 0 \] && \[ "\$GH_TOK_FRESH" = 0 \] || break@[ "$again" = 0 ] || break@' token_cache_behaves
+mutate "an unparsed expiry is trusted"        's@^  case "\$exp" in .. | \*\[!0-9\]\*) exp=0 ;; esac$@  case "$exp" in "") exp=9999999 ;; *[!0-9]*) exp=9999999 ;; esac@' token_cache_behaves
+mutate "the loop mints in a subshell"         's@^  if ! mint_jit "\$idx" "\$ENVFILE" "\$unheld" "\$SLOT_REPO"; then$@  if ! id=$(mint_jit "$idx" "$ENVFILE" "$unheld" "$SLOT_REPO"); then@' token_cache_behaves
+mutate "the loop lacks the cache"             's@md gh_token gh_token_cached gh_token_forget slot_field@md gh_token slot_field@' token_cache_behaves
 
 printf 'host-startup self-test: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
