@@ -153,7 +153,7 @@ Terraform `github_repo` sets) and exactly the permissions its call path uses
 
 | Token | Minted by | `repositories` | `permissions` | Calls made with it |
 |---|---|---|---|---|
-| host registration | `host-startup.sh` `gh_token`, at boot | `[<pool repo>]` | `administration: write` | `POST .../actions/runners/registration-token` — nothing else |
+| host registration | `host-startup.sh` `gh_token register <slot repo>`, through `gh_token_cached` in each slot loop: reused for its ~1h life, re-minted under 5 min before `expires_at` or on a 401 (#1674) | `[<slot repo>]` | `administration: write` | `POST .../actions/runners/generate-jitconfig` and the runner `DELETE` — nothing else |
 | host run status | `host-startup.sh` `gh_token run-status`, from `pin-run-status.sh` (root, called by the pin sweep while a hold is live, at most every 2 min) | `[<pool repo>]` | `actions: read` | `GET .../actions/runs/{run_id}` — whether the run holding a slot has completed; refused or failed keeps the hold to its TTL |
 | controller general | `controller-startup.sh` `gh_token` | `[<pool repo>]` | `actions: read`, `administration: write`, `checks: read`, `pull_requests: read` | runs, run jobs, runner list + `DELETE`, registration-token, `pulls`, `check-runs` |
 | controller general, narrowed | same, after a 422 on the set above | `[<pool repo>]` | `actions: read`, `administration: write` | the same, minus the parked sweep (which reports `DENIED`) |
@@ -164,10 +164,11 @@ The Windows pool mints nothing on the host: the controller writes the
 registration token into the host's metadata (`ci-registration-token`).
 
 **Why the host token matters most.** A pool host runs untrusted job code. The
-installation token lives only in a local variable of root's boot script, is
+installation token lives only in shell variables of root's slot loop (one cache
+entry per scope, never a file), is
 passed to curl through a process-substitution config (never argv, never a file
-a slot user could open), and dies with that script. No slot user ever sees it; the registration token it
-buys reaches each slot's `config.sh` through the environment, never argv. Scoping it caps the damage of a leak anyway: without
+a slot user could open), and dies with that process. No slot user ever sees it; the just-in-time config it
+buys reaches the agent through a root-only `EnvironmentFile`, never argv. Scoping it caps the damage of a leak anyway: without
 a scope it would carry everything the App holds on every repository of the
 installation — including `Actions: write` once that is granted.
 
@@ -192,6 +193,40 @@ Adding a call to either script means adding its permission to that mint's
 body and to this table; `scripts/ci/app-token-scope.selftest.sh` fails any mint
 that sends no `repositories` + `permissions` body or asks for `actions: write`
 outside `gh_actions_token`.
+
+## One hourly budget, shared by every pool — size `max_hosts` against it
+
+Every pool host and every controller of every repository calls GitHub through
+the SAME App installation, and an installation has ONE hourly REST budget. CPU
+quota is not the only ceiling on `max_hosts`: the pools' combined call rate
+must fit that budget too, or every host pauses registering until the window
+resets (#1672) and queued jobs wait for runners that cannot register.
+
+The sizing rule, summed over every row (pool) on the installation:
+
+    sum over pools of (jobs per hour × calls per job) + controller calls per hour  <  installation budget per hour
+
+A job costs about four calls today: one `generate-jitconfig`, one runner
+`DELETE`, and the withdraw / re-register traffic around it; before #1674 each
+of the first two also paid a token mint. The controller's polling is the
+other term, and it grows with the number of repositories, not with jobs.
+
+**Measured on 2026-12-07** (installation 134564044):
+
+| Quantity | Value |
+|---|---|
+| Installation budget | 5,650 requests / hour |
+| When it ran out | every hour, around :15 — all hosts then paused registering ~20 min per hour |
+| Controller calls, before #1776 | ~3,465 per 30 min (idle repositories polled every 20 s) |
+| Host registrations | ~430–620 per 30 min, each paying a mint before #1674 |
+
+The controller term dominated. #1776
+(idle repositories poll every 90 s) cut the controller term; #1674 (one cached
+token per scope per slot loop) removed the host-side mints. Neither raises the
+budget, so a `max_hosts` increase is still a budget decision: estimate the
+pool's peak jobs per hour × ~4, add it to the other pools' share, and keep the
+total well under 5,650. The structural fix for a heavy pool is its own App
+installation (its own budget), which only the App owner can create.
 
 ## Who grants it
 
