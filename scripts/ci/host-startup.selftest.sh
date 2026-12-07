@@ -3295,7 +3295,7 @@ rate_limit_pause_behaves() { # <file>
   [ "$(left)" = 0 ] || okk=1
   # A PAUSE THAT CANNOT BE WRITTEN IS NOT A PAUSE (#1674): false, so no caller
   # logs "pauses registering for 0s" over a pause that was never recorded.
-  T_RATE="$root/missing/until" run rate_limit_note 403 "$root/primary" "API rate limit exceeded" && okk=1
+  T_RATE="$root/missing/until" run rate_limit_note 403 "$root/primary" "API rate limit exceeded" 2>/dev/null && okk=1
   rm -rf -- "$root"
   [ "$okk" = 0 ] || return 1
 

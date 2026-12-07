@@ -545,7 +545,7 @@ gh_token() {
 # `run-status` or the other way round, and an entry for another repository is a
 # miss. Minting is still gh_token's, so a refused scoped mint stays fatal and is
 # never retried unscoped.
-gh_token_cached() { # <register|run-status> <repo>
+gh_token_cached() {
   local scope="${1:-register}" repo="${2:-$REPO}" k now out exp
   GH_TOK="" GH_TOK_FRESH=0
   case "$scope" in
