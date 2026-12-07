@@ -407,6 +407,9 @@ APP_ID="${CI_APP_ID:-$(md "instance/attributes/ci-app-id")}"
 INSTALL_ID="${CI_APP_INSTALLATION_ID:-$(md "instance/attributes/ci-app-installation-id")}"
 KEY_SECRET="${CI_APP_KEY_SECRET:-$(md "instance/attributes/ci-app-key-secret")}"
 POLL=$(md "instance/attributes/ci-poll-seconds")
+# Empty on a controller rendered before the key existed: poll_sleep_seconds then
+# sleeps POLL, the old behaviour.
+IDLE_POLL=$(md "instance/attributes/ci-idle-poll-seconds")
 METRIC_PREFIX=$(md "instance/attributes/ci-metric-prefix")
 # The branch the merge queue admits. Read here rather than assumed, because the
 # parking sweep compares every open pull request's base against it and a wrong
@@ -5546,6 +5549,8 @@ release_consolidation() {
 tick() {
   local tick_start
   tick_start=$(date +%s)
+  # Set by tick_pool when any pool has a host or demand; read by run_loop.
+  TICK_ACTIVE=0
   # Start to start, so it covers the previous tick's work AND the sleep after
   # it. Empty on a process's first tick: nothing to measure from.
   CYCLE_SECONDS=""
@@ -6385,6 +6390,10 @@ tick_pool() {
     pool_size=0
   fi
   queue_series "ci_hosts_running" "$pool_size"
+  # Anything here keeps the whole repository on the fast poll (poll_sleep_seconds).
+  if [ "$pool_size" -gt 0 ] || [ "${MIG_TARGET:-0}" != "0" ] || [ "${DEMAND_TOTAL:-0}" != "0" ]; then
+    TICK_ACTIVE=1
+  fi
   # Published so saturation is expressible as a ratio in one alert policy that
   # works for every pool, rather than a per-pool threshold copied by hand.
   queue_series "ci_hosts_max" "$MAX_HOSTS"
@@ -7181,6 +7190,11 @@ run_loop() {
   mkdir -p "$STATE_DIR"
   [ -z "$REPO_SLUG" ] || mkdir -p "$REPOS_LOG_DIR"
   log "controller loop starting"
+  # Same formula as the watchdog unit's threshold, which install_self renders.
+  local wd_threshold=$((POLL * 10)) nap
+  [ "$wd_threshold" -lt 300 ] && wd_threshold=300
+  # A process starts on the fast poll until its first tick has looked.
+  TICK_ACTIVE=1
   # A ledger left by a process killed mid-tick would be billed to the first
   # tick of this one.
   rm -f "$STATE_DIR/gh-rate.ledger" "$STATE_DIR/gh-rate.ledger.tick" 2>/dev/null || true
@@ -7194,11 +7208,12 @@ run_loop() {
     # two stay because they cover what the tick itself cannot: the sleep
     # between ticks, and a tick that fails before its first phase.
     beat
-    tick || log "tick failed"
+    tick || { log "tick failed"; TICK_ACTIVE=1; }
     # After it too, so an ordinary tick keeps the file at most one tick old
     # rather than one tick plus its own duration.
     beat
-    sleep "$POLL"
+    nap=$(poll_sleep_seconds "$POLL" "$IDLE_POLL" "$TICK_ACTIVE" "$GH_RATE_REMAINING" "$GH_RATE_LIMIT" "$wd_threshold")
+    sleep "$nap"
   done
 }
 
