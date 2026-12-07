@@ -955,8 +955,14 @@ tick made, `ci_github_not_modified` how many of them were answered
 `304 Not Modified`, and `ci_cycle_seconds` is one full cycle, tick start to tick
 start (`ci_tick_seconds` is the work alone, without the sleep). The limit and
 the remainder belong to the App **installation** — every repository it covers
-draws on one hourly budget — and all five are published under every pool's
-label, so read them with `max()` across pools, never `sum()`. The two rate
+draws on one hourly budget. All five describe the controller's **row** (one
+repository, however many pools it has), so they are published **once per row**,
+under the row's first pool only; the row's other pools carry none of them, by
+design. Sum `ci_github_requests` and `ci_github_not_modified` across pools (or
+group by the `repo` label) for the fleet's spend — before this, a two-pool row
+was counted twice. Read `ci_github_rate_limit` and `ci_github_rate_remaining`
+with `max()`, never `sum()`: every row of one installation reports the same
+shared budget. The two rate
 gauges are **absent, not zero**, on a tick whose responses carried no rate
 headers. The two status run-list calls of the demand sweep send `If-None-Match`
 and reuse the stored body on a 304, and so does each run's jobs list (one
