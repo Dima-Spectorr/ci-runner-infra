@@ -958,8 +958,10 @@ the remainder belong to the App **installation** — every repository it covers
 draws on one hourly budget — and all five are published under every pool's
 label, so read them with `max()` across pools, never `sum()`. The two rate
 gauges are **absent, not zero**, on a tick whose responses carried no rate
-headers. The two status run-list calls of the demand sweep send `If-None-Match`
-and reuse the stored body on a 304, and so does each run's jobs list (one
+headers. The three run-list calls of the demand sweep (the queued and
+in-progress lists and the unfiltered re-run page, each under its own cache
+name) send `If-None-Match` and reuse the stored body on a 304, and so does each
+run's jobs list (one
 validator-and-body pair per run under `etag-jobs/`, pruned every tick to the
 runs still listed); each tick that received one writes a
 `github-rate` event (log `ci-controller`) saying across how many of them

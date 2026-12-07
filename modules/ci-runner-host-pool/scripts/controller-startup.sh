@@ -1610,8 +1610,14 @@ collect_demand() {
   # on this page costs a jq row, never a job fetch, which is the property the
   # window exists to protect. Its own spelling (`per_page` first) so the budget
   # self-test's literal keeps meaning the windowed call.
+  #
+  # CONDITIONAL too (#1779), under its OWN name: the cache name is the key of
+  # the stored validator-and-body pair, so sharing `runs-queued` would hand the
+  # windowed list's body back on this call's 304 (and vice versa). The three
+  # calls run one after another in this shell, never concurrently, so gh_api's
+  # fixed api.body/api.hdr paths are safe for all of them.
   local runs_rr rr_ids="" rr_id rr_attempt rr_created rr_started
-  runs_rr=$(gh_api "repos/$REPO_FULL/actions/runs?per_page=100&status=queued" 2>/dev/null)
+  runs_rr=$(gh_api "repos/$REPO_FULL/actions/runs?per_page=100&status=queued" runs-rerun 2>/dev/null)
   while IFS=$'\t' read -r rr_id rr_attempt rr_created rr_started; do
     case "$rr_id" in "" | *[!0-9]*) continue ;; esac
     case "$(rerun_run_decision "$rr_attempt" "$rr_created" "$rr_started" "$sweep_start" "$DEMAND_MAX_AGE")" in
