@@ -294,8 +294,13 @@ output "metric_names" {
       # Read off the rate-limit headers of the controller's own responses, never
       # estimated. `limit` and `remaining` are INSTALLATION facts — every
       # repository of one App installation draws on the same hourly budget — and
-      # the other three are controller facts; all five are published under every
-      # pool's label, so read them with max() across pools and never sum().
+      # the other three are controller facts. All five describe the controller's
+      # ROW (one repository), so they are published ONCE per row, under the
+      # row's FIRST pool only (#1780) — a two-pool row used to be counted twice
+      # by any sum across pools. So sum `requests` / `not_modified` across pools
+      # (or group by the `repo` label) for spend; read `limit` / `remaining`
+      # with max(), because every row of an installation reports the same
+      # shared budget. The row's other pools carry none of these five, by design.
       #
       # `limit` and `remaining` are ABSENT, not zero, on a tick whose responses
       # carried no rate headers: zero remaining is the alarm, and a missing

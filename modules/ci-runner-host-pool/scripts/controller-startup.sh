@@ -1049,14 +1049,25 @@ gh_rate_tick_summary() {
   return 0
 }
 
-# queue_github_rate_series — the tick's GitHub spend, under the selected pool.
+# queue_github_rate_series — the tick's GitHub spend, ONCE per row (#1780).
 #
 # INSTALLATION facts (limit, remaining) and CONTROLLER facts (requests, 304s,
-# cycle) published under every pool's label, exactly like the heartbeat: read
-# them with max() across pools, never sum(). An empty value queues NOTHING — a
-# response without the headers, or a ledger that could not be read, must not
-# reach a dashboard as "0 remaining".
+# cycle) describe the whole row — one controller process, one repository —
+# not any one pool. They used to be published under every pool's label like the
+# heartbeat, so a row with two pools (IntegrateIT: a Linux and a Windows pool)
+# was counted twice by any sum across pools: measured 2026-12-07 10:00-10:30Z,
+# 3902 summed against ~3465 spent. Now they go out under the row's FIRST pool
+# only (POOLS[0], the first row of its pool table), so sum() across pools is
+# the fleet's spend and max() across pools still reads the installation's
+# remaining budget. Every other pool of the row carries none of the five: their
+# absence there is by design and nothing alerts on it. The heartbeat and the
+# other controller counters stay on every pool, because THEIR absence is a
+# signal.
+#
+# An empty value queues NOTHING — a response without the headers, or a ledger
+# that could not be read, must not reach a dashboard as "0 remaining".
 queue_github_rate_series() {
+  [ "${POOL:-}" = "${POOLS[0]:-}" ] || return 0
   if [ -n "$GH_RATE_REQUESTS" ]; then queue_series "ci_github_requests" "$GH_RATE_REQUESTS"; fi
   if [ -n "$GH_RATE_NOT_MODIFIED" ]; then queue_series "ci_github_not_modified" "$GH_RATE_NOT_MODIFIED"; fi
   if [ -n "$GH_RATE_LIMIT" ]; then queue_series "ci_github_rate_limit" "$GH_RATE_LIMIT"; fi
@@ -5617,7 +5628,8 @@ tick() {
     beat
   done
 
-  # The controller-wide facts, published under EVERY pool's label. A pool whose
+  # The controller-wide facts, published under EVERY pool's label (the GitHub
+  # spend excepted: once per row, see queue_github_rate_series). A pool whose
   # series simply stop is indistinguishable from a pool that went idle, so each
   # one carries its own copy of the heartbeat and of the two counters that say
   # whether this tick could see GitHub at all.
@@ -6567,6 +6579,8 @@ queue_controller_series() {
   # none of which can be alerted on.
   queue_series "ci_tick_seconds" "$tick_seconds"
   # What the tick spent on GitHub and how long the whole cycle took (#1486).
+  # The one exception to "every pool": queued only under the row's first pool
+  # (#1780), so a sum across pools does not count a two-pool row twice.
   queue_github_rate_series
   # >0 means ci_demand is a lower bound this tick, so a pool that looks
   # under-scaled may simply not have been counted. Controller-wide: the sweep is

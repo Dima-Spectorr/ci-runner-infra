@@ -510,6 +510,35 @@ check "present headers publish limit, remaining, both counts and the cycle" \
 check "the summary consumes the ledger, so a tick is not counted twice" no \
   "$(yn test -e "$STATE_DIR/gh-rate.ledger")"
 
+# --- the spend is the ROW's, published once per row (#1780) -----------------
+# A two-pool row (IntegrateIT: Linux + Windows) published it under both pools,
+# so a sum across pools counted that row twice. Only the row's first pool
+# carries it now; max() across pools still sees the one copy.
+fresh
+gh_api "repos/o/r/a" >/dev/null
+gh_api "repos/o/r/b" >/dev/null
+gh_rate_tick_summary
+# shellcheck disable=SC2034
+POOLS=(lin win) CYCLE_SECONDS=23
+row_out=""
+for POOL in "${POOLS[@]}"; do
+  : >"$W/series"
+  queue_github_rate_series
+  row_out="${row_out}[${POOL}:$(tr '\n' ' ' <"$W/series" | sed 's/ $//')]"
+done
+check "a two-pool row publishes its spend under the first pool only" \
+  "[lin:ci_github_requests=2 ci_github_not_modified=0 ci_github_rate_limit=5000 ci_github_rate_remaining=4990 ci_cycle_seconds=23][win:]" \
+  "$row_out"
+# A one-pool row is unchanged: its only pool is its first.
+: >"$W/series"
+POOLS=(solo) POOL=solo
+queue_github_rate_series
+check "a one-pool row still publishes its spend" \
+  "ci_github_requests=2 ci_github_not_modified=0 ci_github_rate_limit=5000 ci_github_rate_remaining=4990 ci_cycle_seconds=23" \
+  "$(tr '\n' ' ' <"$W/series" | sed 's/ $//')"
+unset POOL POOLS
+CYCLE_SECONDS=""
+
 # No ledger at all is "not measured", which is not the same as zero requests.
 fresh
 gh_rate_tick_summary
