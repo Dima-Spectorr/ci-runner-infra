@@ -575,6 +575,7 @@ gh_token_cached() {
 
 # gh_token_forget <register|run-status> -- drop that scope's cached token.
 gh_token_forget() {
+  # shellcheck disable=SC2034  # read indirectly by gh_token_cached (${!t}, ${!e})
   case "${1:-register}" in
     register) GH_TOK_REG="" GH_TOK_REG_EXP=0 GH_TOK_REG_REPO="" ;;
     run-status) GH_TOK_RUN="" GH_TOK_RUN_EXP=0 GH_TOK_RUN_REPO="" ;;
@@ -671,6 +672,7 @@ mint_jit() { # <idx> <envfile> <unheld:0|1> <repo>
   [ -n "$repo" ] || { log "slot $idx: mint_jit was not told which repository -- not registering"; return 1; }
   group=$(runner_group_id) || return 1
   labels=$(jit_labels_json "$idx" "${3:-0}") || return 1
+  # shellcheck disable=SC2034  # read by the generated slot-loop.sh (id=$JIT_ID)
   JIT_ID=""
   gh_token_cached register "$repo" || return 1
   tok=$GH_TOK
@@ -739,6 +741,7 @@ sys.stdout.write("%d\n%s" % (rid, base64.b64encode(json.dumps(cfg).encode()).dec
     delete_runner "$id" "$repo" || true
     return 1
   fi
+  # shellcheck disable=SC2034  # read by the generated slot-loop.sh (id=$JIT_ID)
   JIT_ID=$id
 }
 
