@@ -308,8 +308,8 @@ output "metric_names" {
       # and compare with ci_github_rate_limit to see the share one repository
       # takes of a budget it shares.
       "ci_github_requests",
-      # How many of those were answered 304 Not Modified. The two status
-      # run-list calls of the demand sweep are conditional; whether a 304 is
+      # How many of those were answered 304 Not Modified. The three run-list
+      # calls of the demand sweep are conditional; whether a 304 is
       # billed is in the controller's `github-rate` event, not in this number.
       "ci_github_not_modified",
       # One full cycle, tick start to tick start: the tick's work plus the sleep

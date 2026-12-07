@@ -532,10 +532,22 @@ check "a 304 succeeds" 0 "$second_rc"
 check "a 304 returns exactly the body the 200 returned" "$first" "$second"
 check "…and that body is the real one" '{"workflow_runs":[{"id":7}]}' "$second"
 
-gh_api "repos/o/r/actions/runs?per_page=100&status=queued" >/dev/null
+gh_api "repos/o/r/actions/runners" >/dev/null
 check "an unnamed call is never conditional, whatever is stored" "" "$(sed -n 3p "$W/calls" | cut -f2)"
 gh_api "repos/o/r/actions/runs?status=in_progress" runs-in-progress >/dev/null
 check "one call's validator is not sent on another's" "" "$(sed -n 4p "$W/calls" | cut -f2)"
+
+# The re-run page (#1779): its own pair, so the windowed list's stored body is
+# never what its 304 hands back, and its own body is.
+STUB_BODY='{"workflow_runs":[{"id":9,"run_attempt":2}]}'
+rr_first=$(gh_api "repos/o/r/actions/runs?per_page=100&status=queued" runs-rerun)
+check "the re-run page's first call sends no validator" "" "$(sed -n 5p "$W/calls" | cut -f2)"
+STUB_BODY='{"workflow_runs":[]}'
+rr_second=$(gh_api "repos/o/r/actions/runs?per_page=100&status=queued" runs-rerun)
+check "the re-run page's repeat is conditional" 'W/"abc123"' "$(sed -n 6p "$W/calls" | cut -f2)"
+check "…and its 304 returns the re-run page's own body, not the windowed list's" \
+  '{"workflow_runs":[{"id":9,"run_attempt":2}]}' "$rr_second"
+check "…which is what its 200 returned" "$rr_first" "$rr_second"
 
 # The list changed: a new validator, a new body, and the store follows.
 STUB_ETAG='W/"def456"' STUB_BODY='{"workflow_runs":[{"id":8}]}'
@@ -633,11 +645,21 @@ check "the queued run list is conditional" yes \
   "$(case "$qline" in *'$demand_since_q" runs-queued '*) echo yes ;; *) echo no ;; esac)"
 check "the in-progress run list is conditional" yes \
   "$(case "$ipline" in *'per_page=50" runs-in-progress '*) echo yes ;; *) echo no ;; esac)"
-# The re-run page is deliberately NOT conditional in this change: the task is
-# the two status lists, and the third call has its own spelling for that reason.
+# The re-run page is conditional too (#1779), under a name of its own.
 rrline=$(sed -n '/^collect_demand()/,/^}/p' "$CTRL" | grep -F 'actions/runs?per_page=100&status=queued')
-check "the re-run page is found, and left unconditional" yes \
-  "$(case "$rrline" in *'status=queued" 2>/dev/null)'*) echo yes ;; *) echo no ;; esac)"
+check "the re-run page is found, and conditional under runs-rerun" yes \
+  "$(case "$rrline" in *'status=queued" runs-rerun 2>/dev/null)'*) echo yes ;; *) echo no ;; esac)"
+# The cache name is the key of the stored pair: two calls sharing one would
+# hand each other's body back on a 304. Every gh_api cache name in the sweep is
+# distinct, and there are exactly three of them (a call that lost its name
+# drops the count, a copy-pasted name drops the distinct count).
+sweep_names=$(sed -n '/^collect_demand()/,/^}/p' "$CTRL" \
+  | grep -E '^[^#]*\$\(gh_api "[^"]*" [a-z-]+ ' \
+  | sed -E 's/.*\$\(gh_api "[^"]*" ([a-z-]+) .*/\1/')
+check "the sweep's three run-list calls each carry a cache name" 3 \
+  "$(printf '%s\n' "$sweep_names" | grep -c .)"
+check "…and no two of them share one" 3 \
+  "$(printf '%s\n' "$sweep_names" | grep . | sort -u | grep -c .)"
 
 # EVERY call path: a function that talks to api.github.com and notes nothing is
 # a path whose requests are spent and never counted.
