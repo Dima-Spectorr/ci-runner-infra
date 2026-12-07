@@ -321,6 +321,22 @@ Limits:
   the run completes, would read as lost. The cap bounds it to two extra
   attempts.
 
+## A blind controller drains nothing: keep the GitHub quota (2026-12-07)
+
+Every repository controller on a box shares one GitHub App installation, and so
+one hourly quota, with the runner hosts' own per-job calls. When that quota hits
+0, every runner list answers 403, every host reads `reg=unknown`, and no pool
+drains or consolidates anything until the hourly reset. The demand read is blind
+too, so `ci_demand` and `ci_slots_busy` publish 0: an exhausted hour looks like
+an idle fleet that refuses to shrink. On 2026-12-07 one fleet spent 17-25 minutes of
+every busy hour like that, holding 36-40 hosts.
+
+The tell is the controller journal (`GitHub runner list unavailable this tick
+(status=403 ...)`) or `ci_github_rate_remaining` at 0, never the drain metrics.
+The guard is `idle_poll_seconds`: a repository with no host and no job ticks
+every 90 seconds rather than every 20, and every 150 while the quota is below a
+tenth. A repository with a host or demand keeps `poll_interval_seconds`.
+
 ## Changing this contract
 
 * A new call that deletes, resizes, abandons or rolls a host is a change to the

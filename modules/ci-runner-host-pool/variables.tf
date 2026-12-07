@@ -604,6 +604,26 @@ variable "poll_interval_seconds" {
   default     = 20
 }
 
+variable "idle_poll_seconds" {
+  description = <<-EOT
+    Seconds between ticks while the repository has no host and no queued or
+    running job; doubled while the GitHub App's hourly quota is below a tenth,
+    and capped at half the watchdog threshold (150s at the default poll). Every
+    repository controller shares one App installation's quota with the hosts'
+    per-job calls; on 2026-12-07 one fleet's idle repositories polling every 20s spent
+    most of it, the quota hit 0 for 17-25 minutes of every busy hour, and no
+    pool drained a host meanwhile. Set it equal to poll_interval_seconds to turn
+    the back-off off. Costs up to this many seconds before an idle repository's
+    first host is bought.
+  EOT
+  type        = number
+  default     = 90
+  validation {
+    condition     = var.idle_poll_seconds >= 1 && floor(var.idle_poll_seconds) == var.idle_poll_seconds
+    error_message = "idle_poll_seconds must be a whole number of seconds, at least 1."
+  }
+}
+
 # --- auth ---------------------------------------------------------------------
 
 variable "github_app_id" {

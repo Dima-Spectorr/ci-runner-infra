@@ -1015,6 +1015,7 @@ resource "google_compute_instance_template" "controller" {
     # above.
     "ci-spot"                  = tostring(var.spot)
     "ci-poll-seconds"          = tostring(var.poll_interval_seconds)
+    "ci-idle-poll-seconds"     = tostring(var.idle_poll_seconds)
     "ci-demand-budget-seconds" = tostring(var.demand_budget_seconds)
     # How much of that budget's work fits in it. See demand_fetch_concurrency.
     "ci-demand-fetch-concurrency" = tostring(var.demand_fetch_concurrency)

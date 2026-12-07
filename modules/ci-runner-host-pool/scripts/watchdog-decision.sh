@@ -52,3 +52,43 @@ watchdog_verdict() {
   [ "$age" -ge "$threshold" ] && { echo restart; return; }
   echo "hold:fresh-${age}s"
 }
+
+# poll_sleep_seconds <poll> <idle_poll> <active> <rate_remaining> <rate_limit> <threshold>
+#   -> seconds the loop sleeps before its next tick.
+#
+# WHY AN IDLE REPOSITORY SLEEPS LONGER (2026-12-07)
+#
+# Every repository controller on a box shares ONE GitHub App installation, and
+# so one hourly quota (5,650 for one fleet's fifteen repositories) with the runner
+# hosts' own per-job calls. Measured 07:40-08:22Z: the controllers spent 3,710
+# requests and the quota hit 0 at 08:22. From there until the hourly reset every
+# runner list answered 403, every host read reg=unknown, and NOTHING drained or
+# consolidated in any pool for 17-25 minutes of every busy hour — while the
+# blind demand read published 0, so the dashboards showed an idle fleet holding
+# 36-40 hosts. Most of the spend was repositories with no host and no job,
+# re-asking the same questions every 20 seconds.
+#
+# So a repository with nothing running and nothing queued (active=0) sleeps
+# `idle_poll` instead of `poll`, and longer again while the quota is below a
+# tenth. A repository with any host or any demand keeps `poll`: its reaction
+# time is the queue wait. The cost is up to idle_poll more seconds before an idle
+# repository's FIRST host is bought, against a boot that takes minutes anyway.
+#
+# Never below `poll`, and never above half the watchdog threshold: the heartbeat
+# is written after each tick, so a sleep near the threshold would have a healthy
+# loop restarted. An empty or non-numeric idle_poll turns the feature off.
+poll_sleep_seconds() {
+  local poll="$1" idle="$2" active="$3" rem="$4" lim="$5" threshold="$6"
+  case "$poll" in '' | *[!0-9]*) poll=20 ;; esac
+  case "$idle" in '' | *[!0-9]*) echo "$poll"; return ;; esac
+  [ "$active" = "0" ] || { echo "$poll"; return; }
+  local s="$idle"
+  case "$rem$lim" in
+    *[!0-9]*) ;;
+    *) [ -n "$rem" ] && [ -n "$lim" ] && [ "$lim" -gt 0 ] && [ $((rem * 10)) -lt "$lim" ] && s=$((idle * 2)) ;;
+  esac
+  case "$threshold" in '' | *[!0-9]*) threshold=300 ;; esac
+  [ "$s" -gt $((threshold / 2)) ] && s=$((threshold / 2))
+  [ "$s" -lt "$poll" ] && s=$poll
+  echo "$s"
+}

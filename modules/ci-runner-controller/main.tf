@@ -246,6 +246,7 @@ resource "google_compute_instance_template" "controller" {
     "ci-app-installation-id"   = var.github_app_installation_id
     "ci-app-key-secret"        = var.github_app_private_key_secret
     "ci-poll-seconds"          = tostring(var.poll_interval_seconds)
+    "ci-idle-poll-seconds"     = tostring(var.idle_poll_seconds)
     "ci-demand-budget-seconds" = tostring(var.demand_budget_seconds)
     # How much of that budget's work fits in it. This module sweeps once for the
     # WHOLE repository rather than once per pool, so it has the most runs to get

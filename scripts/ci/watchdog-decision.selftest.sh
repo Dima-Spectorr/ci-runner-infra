@@ -85,5 +85,47 @@ else
   printf 'FAIL watchdog-decision.sh is not in the controller startup concatenation — watchdog_verdict would be undefined on the box\n'; FAIL=$((FAIL + 1))
 fi
 
+# --- poll_sleep_seconds: an idle repository backs off (2026-12-07) -------------
+check "a repository with a host or demand keeps the fast poll" \
+  20 "$(poll_sleep_seconds 20 90 1 5000 5650 300)"
+check "an idle repository sleeps idle_poll" \
+  90 "$(poll_sleep_seconds 20 90 0 5000 5650 300)"
+check "an idle repository with the quota below a tenth sleeps longer, capped at half the threshold" \
+  150 "$(poll_sleep_seconds 20 90 0 400 5650 300)"
+check "the quota at exactly a tenth is not low" \
+  90 "$(poll_sleep_seconds 20 90 0 565 5650 300)"
+check "an unknown quota reads as not low" \
+  90 "$(poll_sleep_seconds 20 90 0 '' '' 300)"
+check "a controller rendered before the key (empty idle_poll) sleeps POLL" \
+  20 "$(poll_sleep_seconds 20 '' 0 0 5650 300)"
+check "idle_poll below POLL never polls faster than POLL" \
+  20 "$(poll_sleep_seconds 20 5 0 5000 5650 300)"
+check "idle_poll is capped at half the watchdog threshold" \
+  150 "$(poll_sleep_seconds 20 600 0 5000 5650 300)"
+check "a larger threshold allows the doubled low-quota sleep" \
+  180 "$(poll_sleep_seconds 40 90 0 10 5650 400)"
+
+CS="$HERE/../../modules/ci-runner-host-pool/scripts/controller-startup.sh"
+# shellcheck disable=SC2016 # literal source text, matched not expanded
+if grep -qF 'nap=$(poll_sleep_seconds "$POLL" "$IDLE_POLL" "$TICK_ACTIVE"' "$CS" && grep -qF 'sleep "$nap"' "$CS" && ! grep -qE '^\s*sleep "\$POLL"$' "$CS"; then
+  printf 'ok   the loop sleeps what poll_sleep_seconds decides\n'; PASS=$((PASS + 1))
+else
+  printf 'FAIL the controller loop does not sleep via poll_sleep_seconds\n'; FAIL=$((FAIL + 1))
+fi
+# shellcheck disable=SC2016 # literal source text, matched not expanded
+if grep -qF 'IDLE_POLL=$(md "instance/attributes/ci-idle-poll-seconds")' "$CS" && [ "$(grep -c 'TICK_ACTIVE=1' "$CS")" -ge 3 ] && grep -qF 'TICK_ACTIVE=0' "$CS"; then
+  printf 'ok   IDLE_POLL is read from metadata and TICK_ACTIVE is reset per tick and raised by a pool\n'; PASS=$((PASS + 1))
+else
+  printf 'FAIL IDLE_POLL or TICK_ACTIVE wiring is missing in controller-startup.sh\n'; FAIL=$((FAIL + 1))
+fi
+for m in ci-runner-controller ci-runner-host-pool; do
+  if grep -qE '"ci-idle-poll-seconds"[[:space:]]*=[[:space:]]*tostring\(var\.idle_poll_seconds\)' "$HERE/../../modules/$m/main.tf" &&
+    grep -q 'variable "idle_poll_seconds"' "$HERE/../../modules/$m/variables.tf"; then
+    printf 'ok   %s renders ci-idle-poll-seconds from var.idle_poll_seconds\n' "$m"; PASS=$((PASS + 1))
+  else
+    printf 'FAIL %s does not render ci-idle-poll-seconds\n' "$m"; FAIL=$((FAIL + 1))
+  fi
+done
+
 printf 'watchdog-decision selftest: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
