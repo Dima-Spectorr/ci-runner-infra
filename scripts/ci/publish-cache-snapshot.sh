@@ -126,7 +126,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)" || exit 1
 # entry that is not on ITS list, so a name added here without being added there
 # is shipped, downloaded and discarded — bytes against the size bound for
 # nothing. Kept in the same order as the host's for diffing by eye.
-CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer)
+CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer terraform-plugins)
 
 die() { printf 'publish-cache-snapshot: %s\n' "$*" >&2; exit 1; }
 log() { printf 'publish-cache-snapshot: %s\n' "$*"; }
@@ -155,7 +155,7 @@ CACHE_MAX_BYTES="${CACHE_MAX_BYTES:-4294967296}"
 #
 # The floor is what stops the ratio from refusing a valid archive. Tar's default
 # blocking factor is 20 512-byte records, so nothing it writes is shorter than
-# 10240 bytes, and the nine cache directories alone cost 4608 bytes of headers
+# 10240 bytes, and the ten cache directories alone cost 5120 bytes of headers
 # before one file goes in. Scaled all the way down the bound lands below that: a
 # staging tree that gzips to 400 bytes gets a 3200-byte bound and `head` cuts the
 # stream mid-archive. The result is not the refusal it looks like: measured on GNU
@@ -502,6 +502,12 @@ if [ "$BUILDING" = 1 ]; then
   export MAVEN_ARGS="-Dmaven.repo.local=$STAGE/m2"
   export NUGET_PACKAGES="$STAGE/nuget"
   export COMPOSER_CACHE_DIR="$STAGE/composer"
+  # TF_PLUGIN_CACHE_DIR is the one host variable NOT pointed at the stage, so
+  # `terraform-plugins` ships empty. A prepare command that runs `terraform init`
+  # would put provider binaries of 100 MB and more into a snapshot sized for
+  # package caches, and nothing has measured them against the size bound or
+  # the credential scan. A host warms this cache from its own jobs, which is
+  # where the repeat downloads were.
 
   # Not logged with its value: a prepare command for a private registry routinely
   # carries a token in its arguments, repository VARIABLES are not masked, and

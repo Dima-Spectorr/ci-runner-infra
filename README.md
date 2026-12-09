@@ -16,7 +16,7 @@ Consumers now reference this module by tag:
 
 ```hcl
 module "ci" {
-  source = "git::https://github.com/<org>/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.171.1"
+  source = "git::https://github.com/<org>/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.172.0"
   # ...
 }
 ```
@@ -720,8 +720,9 @@ that image a real answer is separate work, not a line in this one.
   workspace as their normal mode of operation. pnpm degrades to a silent full
   copy, uv can fail outright. Each slot owning its own copy removes the question.
 
-  **Which caches are wired is a shorter list than it looks.** Nine are:
-  npm, Yarn, pnpm's store, Go's *module* cache, pip, uv, Maven, NuGet, Composer.
+  **Which caches are wired is a shorter list than it looks.** Ten are:
+  npm, Yarn, pnpm's store, Go's *module* cache, pip, uv, Maven, NuGet, Composer,
+  and Terraform's provider plugin cache (`TF_PLUGIN_CACHE_DIR`, Linux hosts only).
   Two are deliberately left alone. `GOCACHE`, Go's build cache, is not safe for
   concurrent builds (golang/go#43645) and is a different directory from
   `GOMODCACHE`. Gradle's `GRADLE_RO_DEP_CACHE` requires that nothing writes to it
@@ -732,6 +733,30 @@ that image a real answer is separate work, not a line in this one.
   prune it as though they own it — and it is now wired, because the reason applies
   to *sharing one directory between slots* and not to seeding a per-slot one. See
   the next bullet.
+
+  **The Terraform plugin cache only hits for a repository whose lock file has
+  this fleet's `h1:` hash.** Terraform uses a cached provider only if it matches
+  an `h1:` checksum in `.terraform.lock.hcl`. A lock file holding only `zh:`
+  hashes (the registry's zip checksums) does not *fail*. On Terraform 1.15.2,
+  tested 2026-12-09, `terraform init` skips the cache entry, downloads the
+  provider as before and exits 0, with or without `-lockfile=readonly`. It just
+  gets no benefit. To get the hit, lock the platform the fleet runs and commit
+  the result:
+
+  ```bash
+  terraform providers lock -platform=linux_amd64   # add -platform=... for any other platform you use
+  ```
+
+  `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE` is deliberately not set. In
+  the same test it turned the `zh:`-only case from a cache miss into a failed
+  init ("doesn't match any of the checksums recorded in the dependency lock
+  file"). For a provider with no lock entry it would record only the cached
+  package's hash, which other platforms can't use. The `h1:` check is also
+  what makes a slot-writable cache of executables safe: a provider in it runs
+  only if it matches the hash the repository committed. The cache is per-slot
+  because Terraform says it "is not guaranteed to be concurrency safe". A job
+  that runs several `terraform init`s *in parallel* should unset
+  `TF_PLUGIN_CACHE_DIR` for them.
 
   Go gets no `GOFLAGS=-modcacherw`. Go writes its module cache read-only by
   design, because `go.sum` authenticates the module *zip* at download and the

@@ -165,9 +165,55 @@ has_cache_env() { # <file>
   matches "$code" '^Environment=MAVEN_ARGS=-Dmaven\.repo\.local=\$c/m2$' || return 1
   matches "$code" '^Environment=NUGET_PACKAGES=\$c/nuget$'              || return 1
   matches "$code" '^Environment=COMPOSER_CACHE_DIR=\$c/composer$'       || return 1
+  matches "$code" '^Environment=TF_PLUGIN_CACHE_DIR=\$c/terraform-plugins$' || return 1
+  # The plugin cache is safe because Terraform runs a cached provider only when
+  # it matches an h1: hash in the repository's lock file. This switch turns that
+  # check off, and with a zh:-only lock it turns a cache miss into a FAILED
+  # `terraform init` (measured, Terraform 1.15.2). Code only, so the comment
+  # explaining the rejection cannot trip it.
+  ! matches "$code" 'TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE'      || return 1
+  ! matches "$code" 'plugin_cache_may_break_dependency_lock_file'         || return 1
   # Emitting the block is not enough — it has to reach the unit, per slot.
   matches "$code" 'CACHE_ENV=\$\(cache_env "\$idx"\)'                   || return 1
   matches "$code" '^\$CACHE_ENV$'                                       || return 1
+}
+
+# Every directory cache_env points a tool at is one seed_slot_cache creates, and
+# that list is CACHE_DIRS. A variable naming a directory that is not on it points
+# its tool at a path the host never made: none of the ownership, the 0700 or the
+# `.ready` guarantee applies to it, and each tool reacts in its own way — the
+# Terraform 1.15.2 tested prints `Error: The specified plugin cache dir ...
+# cannot be opened` into the job log, then creates the directory itself and
+# exits 0. Derived from the text, not restated, so a new variable is covered the
+# day it is added.
+has_seeded_env_dirs() { # <file>
+  local code body dirs d n=0
+  code=$(code_of "$1")
+  body=$(printf '%s\n' "$code" | sed -n '/^cache_env()/,/^}/p')
+  dirs=" $(printf '%s\n' "$code" | sed -nE 's/^CACHE_DIRS=\((.*)\)$/\1/p' | head -n 1) "
+  [ "$dirs" != "  " ] || return 1
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    n=$((n + 1))
+    case "$dirs" in *" $d "*) ;; *) return 1 ;; esac
+  done < <(printf '%s\n' "$body" | sed -nE 's@^Environment=[^=]+=(-D[^=]+=)?\$c/([^/[:space:]]+)$@\2@p')
+  # Eleven variables over ten directories. A count of zero would mean the
+  # pattern above stopped matching, and the loop would pass on nothing.
+  [ "$n" -ge 10 ]
+}
+
+# cache_env's block is an UNQUOTED heredoc (it has to be: `$c` must expand), and
+# it carries `#` comment lines that become comments in the unit file. In that
+# heredoc a comment is not inert: a backtick or `$(` in it is a command
+# substitution, run as root at boot. The first draft of the Terraform plugin
+# cache comment quoted `terraform init` in backticks inside the block and would
+# have run it. RAW text on purpose: code_of strips exactly the lines at risk.
+has_inert_cache_env_heredoc() { # <file>
+  local body
+  body=$(sed -n '/^cache_env() {/,/^}/p' "$1" | sed -n '/cat <<EOF$/,/^EOF$/p')
+  [ -n "$body" ] || return 1
+  ! matches "$body" '`'      || return 1
+  ! matches "$body" '\$\('   || return 1
 }
 
 # The rejected design must not come back. Each of these is individually
@@ -1725,6 +1771,8 @@ run() { # <name> <fn> <file>
 }
 
 run 'cache variables point every tool at the slot cache' has_cache_env             "$SCRIPT"
+run 'every cache variable names a directory the seed creates' has_seeded_env_dirs "$SCRIPT"
+run 'no command substitution inside the cache env heredoc' has_inert_cache_env_heredoc "$SCRIPT"
 run 'no shared group-writable cache tree'                has_no_shared_writable_tree "$SCRIPT"
 run 'master read-only, slot copy slot-owned'             has_ownership_split       "$SCRIPT"
 run 'root only ever works in a root-owned directory'     has_root_owned_namespace  "$SCRIPT"
@@ -1807,6 +1855,20 @@ mutate 'the env block stops reaching the unit' has_cache_env \
   's|^\$CACHE_ENV$||'
 mutate 'cache_env stops being per-slot' has_cache_env \
   's|CACHE_ENV=\$\(cache_env "\$idx"\)|CACHE_ENV=$(cache_env)|'
+mutate 'the Terraform plugin cache is dropped' has_cache_env \
+  's|^Environment=TF_PLUGIN_CACHE_DIR=.*$||'
+mutate 'the Terraform plugin cache points at the shared master' has_cache_env \
+  's|^Environment=TF_PLUGIN_CACHE_DIR=\$c/|Environment=TF_PLUGIN_CACHE_DIR=$CACHE_MASTER/|'
+mutate 'the plugin cache stops checking the lock file' has_cache_env \
+  's|^(Environment=TF_PLUGIN_CACHE_DIR=.*)$|\1\nEnvironment=TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=1|'
+mutate 'the plugin cache directory is never seeded' has_seeded_env_dirs \
+  's@^CACHE_DIRS=\((.*) terraform-plugins\)$@CACHE_DIRS=(\1)@'
+mutate 'a variable names a directory the seed never creates' has_seeded_env_dirs \
+  's@^Environment=COMPOSER_CACHE_DIR=\$c/composer$@Environment=COMPOSER_CACHE_DIR=$c/php@'
+mutate 'a backticked command lands in a cache env comment' has_inert_cache_env_heredoc \
+  's@^# npm reads any config key from a matching npm_config_\* variable\.$@# npm reads any key, see `npm config ls`.@'
+mutate 'a $( substitution lands in a cache env comment' has_inert_cache_env_heredoc \
+  's@^# npm reads any config key from a matching npm_config_\* variable\.$@# npm reads any key, see $(npm config ls).@'
 
 # The repair, mutated four ways — each one an edit that reads like a small
 # improvement and turns the hostility scan into a laundering step.
@@ -2943,7 +3005,7 @@ fi
 # new case that has to reach the packing stage, and the archive bound there is
 # `8x the compressed size` — measured, a staging tree whose only content is
 # repetitive padding compresses to ~345 bytes, which puts the bound at ~2760
-# while the nine cache directories alone need 4608 bytes of tar headers. The
+# while the ten cache directories alone need 5120 bytes of tar headers. The
 # case then fails on the bound and never reports on the confirmation stage at
 # all. That floor is a real defect and it has its own issue (#191); random
 # padding routes around it here rather than quietly depending on it.
@@ -3186,8 +3248,8 @@ fi
 # The smallest tree anyone could stage, and it must PUBLISH.
 #
 # Nothing here trips a scan: one file of repeated 'q'. What it exercises is the
-# expansion bound's floor. Tar writes 20 512-byte records minimum and the nine
-# cache directories cost 4608 bytes of headers before a file goes in, so a tree
+# expansion bound's floor. Tar writes 20 512-byte records minimum and the ten
+# cache directories cost 5120 bytes of headers before a file goes in, so a tree
 # this compressible packs to a few hundred bytes — and eight times a few hundred
 # bytes is LESS than the archive itself. Unfloored, `head` cuts the stream, tar
 # reports an unexpected EOF, and the run refuses a perfectly good snapshot while
