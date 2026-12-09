@@ -927,8 +927,9 @@ SYSTEM and Administrators with read-and-execute for `Users`, writable by no
 slot. `C:\ci\cache\<idx>\<tool>` is one private cache per slot and tool, copied
 from the master at boot, granted `Modify` to that slot's account, and named by
 ten environment variables on the slot's service. The nine tool subdirectories
-are byte-for-byte the Linux list — `npm`, `yarn`, `pnpm-store`, `go-mod`, `pip`,
-`uv`, `m2`, `nuget`, `composer` — so a tree lifted off either host is
+are byte-for-byte the first nine of the Linux list — `npm`, `yarn`, `pnpm-store`,
+`go-mod`, `pip`, `uv`, `m2`, `nuget`, `composer`. Linux adds a tenth,
+`terraform-plugins` (v5.172.0), which Windows does not have yet. A tree lifted off either host is
 self-describing and the two boot scripts can be diffed.
 
 **Why a real copy, when the Linux side agonised over the same question.** K

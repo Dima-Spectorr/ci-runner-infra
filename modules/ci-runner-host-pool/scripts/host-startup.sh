@@ -4535,7 +4535,7 @@ CACHE_STAGE="/opt/.ci-cache-incoming"
 
 # One subdirectory per tool, named for the tool rather than for the language, so
 # a tree lifted off a host is self-describing.
-CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer)
+CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer terraform-plugins)
 
 # How far a snapshot is allowed to expand, and why it has a floor.
 #
@@ -4544,8 +4544,8 @@ CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer)
 # on this disk at once, and a dependency cache compresses about threefold.
 #
 # But tar's default blocking factor is 20 512-byte records, so no archive is
-# shorter than 10240 bytes however little it holds, and the nine directories
-# above already cost 4608 bytes of headers before one file goes in. Scaled all
+# shorter than 10240 bytes however little it holds, and the ten directories
+# above already cost 5120 bytes of headers before one file goes in. Scaled all
 # the way down, the bound lands BELOW what a valid, nearly-empty archive weighs:
 # a tree that gzips to 400 bytes gets a 3200-byte bound and `head` cuts the stream
 # mid-archive. What happens next is worse than a wrong refusal. Measured on GNU
@@ -5880,9 +5880,41 @@ cache_env() {
   local idx="$1" c="$CACHE_SLOTS/$1"
   # The marker, not the directory. $c is created by the FIRST line of
   # seed_slot_cache and the marker by its last, so testing the directory would
-  # emit all ten variables for a seeding run that failed half way — pointing a
+  # emit all eleven variables for a seeding run that failed half way — pointing a
   # tool at a directory that is absent, or present with the wrong owner, which is
   # a hard per-job failure rather than the cache miss this layer promises.
+  #
+  # TF_PLUGIN_CACHE_DIR, the last line of the block below. Explained HERE, in
+  # shell comments, and not beside it: the block is an UNQUOTED heredoc, so a
+  # backtick or $( in a comment inside it is a command substitution run as
+  # root at boot.
+  #
+  # Terraform's provider plugin cache. Without it every `terraform init` fetches
+  # each provider from releases.hashicorp.com, and on the egress side that was
+  # about a quarter of all non-Google ingress through the runners' Cloud NAT
+  # (VPC flow logs, 2026-12-08/09). Hosts serve many jobs each, so a cache that
+  # lives as long as the host makes repeat inits hit it. Per-slot like everything
+  # else here: Terraform says outright that the cache "is not guaranteed to be
+  # concurrency safe", and a slot runs one job at a time. A job that runs several
+  # `terraform init`s in PARALLEL inside itself is the one case this does not
+  # cover; such a job should unset the variable for those inits.
+  #
+  # A cache entry is used only if it matches an h1: hash in the configuration's
+  # .terraform.lock.hcl. A lock holding only zh: hashes does NOT fail: measured on
+  # Terraform 1.15.2, 2026-12-09, init skips the cache entry, downloads the
+  # provider as it would without a cache, and exits 0, in normal and
+  # -lockfile=readonly modes alike. Such a repository gets no hit, and no harm.
+  # The fix for the missing hit is on the consumer's side: lock the platform this
+  # fleet runs, `terraform providers lock -platform=linux_amd64`, which adds the h1:
+  # hash the cache is checked against.
+  #
+  # TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE is deliberately NOT set. It does
+  # not rescue the zh:-only case, it BREAKS it: the same test with it set fails
+  # init with "doesn't match any of the checksums recorded in the dependency lock
+  # file". And for a lock with no entry at all it would record only the cached
+  # package's hash, which is a lock file other platforms then cannot use. The
+  # h1: check is also what makes this cache safe to keep: a provider binary in it
+  # runs only if it matches the hash the repository committed.
   [ -f "$c/.ready" ] || return 0
   cat <<EOF
 # npm reads any config key from a matching npm_config_* variable.
@@ -5908,6 +5940,7 @@ Environment=UV_CACHE_DIR=$c/uv
 Environment=MAVEN_ARGS=-Dmaven.repo.local=$c/m2
 Environment=NUGET_PACKAGES=$c/nuget
 Environment=COMPOSER_CACHE_DIR=$c/composer
+Environment=TF_PLUGIN_CACHE_DIR=$c/terraform-plugins
 EOF
 }
 
