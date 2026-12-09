@@ -713,5 +713,88 @@ for _ in range(5):
     call("PUT", "/v8/artifacts/gg77", headers=bearer(token(kid="forged")), body=b"x")
 check("unknown kids refresh the key set at most once a minute", len(JWKS_CALLS) - calls_before <= 1)
 
+# 29. KEEP-ALIVE: one handler instance serves every request on a connection.
+#     Driven through the REAL stdlib request loop (handle -> handle_one_request
+#     -> parse_request), not FakeHandler, because the bug is in how the stdlib
+#     reuses the instance: a verdict cached on it would let the first request's
+#     token authorise every later request on the same connection — past its
+#     `exp`, and over a different (or absent) bearer.
+
+
+class _FakeSocket:
+    """Enough of a socket for StreamRequestHandler: rfile from bytes, wfile to a sink."""
+
+    def __init__(self, data):
+        self._data = data
+        self.sent = bytearray()
+
+    def makefile(self, mode, *a, **k):
+        assert "r" in mode
+        return io.BytesIO(self._data)
+
+    def sendall(self, b):
+        self.sent += b
+
+
+def _raw_put(hash_, tok, body):
+    head = "PUT /v8/artifacts/%s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n" % (hash_, len(body))
+    if tok:
+        head += "Authorization: Bearer %s\r\n" % tok
+    return head.encode() + b"\r\n" + body
+
+
+def keepalive(*requests):
+    """Run the requests on ONE connection through ONE real handler instance."""
+    sock = _FakeSocket(b"".join(requests))
+    handlers = []
+    real_init = turbo.Handler.__init__
+
+    class Counting(turbo.Handler):
+        def __init__(self, *a, **k):
+            handlers.append(self)
+            real_init(self, *a, **k)
+
+        def log_message(self, *a):
+            pass
+
+    Counting(sock, ("127.0.0.1", 0), None)
+    return sock, handlers
+
+
+expired_on_conn = token("444", "1", exp=NOW - 61)
+sock, handlers = keepalive(
+    _raw_put("ka01", token("444", "1"), b"FIRST"),
+    _raw_put("ka02", expired_on_conn, b"SECOND-EXPIRED"),
+    _raw_put("ka03", "", b"THIRD-NO-TOKEN"),
+    _raw_put("ka04", "host-token", b"FOURTH-HOST-TOKEN"),
+)
+check("the keep-alive requests ran on ONE handler instance", len(handlers) == 1, len(handlers))
+check(
+    "keep-alive: all four requests were answered 202",
+    bytes(sock.sent).count(b"HTTP/1.1 202") == 4,
+    bytes(sock.sent)[:400],
+)
+check("keep-alive: the first (valid) request is stored", STORE.get("turbo-run/acme/widgets/444-1/ka01") == b"FIRST")
+check(
+    "keep-alive: a later expired / absent / host bearer on the same connection stores nothing",
+    not any(k.endswith(("/ka02", "/ka03", "/ka04")) for k in STORE),
+    sorted(k for k in STORE if "/ka0" in k),
+)
+
+# A DIFFERENT valid bearer on the same connection is honoured as itself, not as
+# the first one: run 555's upload lands under 555, never under 444.
+sock, handlers = keepalive(
+    _raw_put("kb01", token("444", "1"), b"RUN-444"),
+    _raw_put("kb02", token("555", "1"), b"RUN-555"),
+)
+check(
+    "keep-alive: a second, different token is verified on its own and names its own run",
+    len(handlers) == 1
+    and STORE.get("turbo-run/acme/widgets/444-1/kb01") == b"RUN-444"
+    and STORE.get("turbo-run/acme/widgets/555-1/kb02") == b"RUN-555"
+    and "turbo-run/acme/widgets/444-1/kb02" not in STORE,
+    sorted(k for k in STORE if "/kb0" in k),
+)
+
 shutil.rmtree(DISK, ignore_errors=True)
 sys.exit(1 if failures else 0)

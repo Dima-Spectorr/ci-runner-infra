@@ -776,15 +776,37 @@ class Handler(BaseHTTPRequestHandler):
     def _caller(self):
         """("host", None) | ("run", run_key) | ("unverified-run", reason) | ("refused", reason).
 
-        Computed once per request. "unverified-run" is an OIDC-shaped token that
-        did not verify (expired, JWKS unreachable, wrong repo, event not allowed):
-        it reads the trusted prefix like any slot — a 401 would make turbo turn
-        the cache off for the whole run — and it reaches no run prefix.
+        Computed once per REQUEST, never per connection. With HTTP/1.1
+        keep-alive the stdlib serves every request on a connection with the SAME
+        handler instance, so a memo on the instance alone would verify the first
+        token and then honour it for the life of the connection — past its `exp`
+        and over any different bearer a later request carries. The memo is
+        therefore cleared at the start of every request (parse_request) AND only
+        reused for the very same parsed headers and bearer, so neither half
+        alone can carry a verdict from one request to the next. Within one
+        request the verdict is microseconds old, so `exp` needs no re-check.
+
+        "unverified-run" is an OIDC-shaped token that did not verify (expired,
+        JWKS unreachable, wrong repo, event not allowed): it reads the trusted
+        prefix like any slot — a 401 would make turbo turn the cache off for the
+        whole run — and it reaches no run prefix.
         """
-        cached = getattr(self, "_caller_memo", None)
-        if cached is not None:
-            return cached
         bearer = self._bearer()
+        cached = getattr(self, "_caller_memo", None)
+        if cached is not None and cached[0] is self.headers and cached[1] == bearer:
+            return cached[2]
+        out = self._verify_caller(bearer)
+        # The headers object is held by the memo, so its identity cannot be
+        # recycled for a later request's headers while the memo exists.
+        self._caller_memo = (self.headers, bearer, out)
+        return out
+
+    def parse_request(self):
+        # A new request on a (possibly reused) handler: forget the last verdict.
+        self._caller_memo = None
+        return super().parse_request()
+
+    def _verify_caller(self, bearer):
         if TOKEN and bearer == TOKEN:
             out = ("host", None)
         elif RUN_ENABLED and looks_like_jwt(bearer):
@@ -794,7 +816,6 @@ class Handler(BaseHTTPRequestHandler):
             out = ("host", None)
         else:
             out = ("refused", "unknown-token")
-        self._caller_memo = out
         return out
 
     def _hash_from(self, path):
