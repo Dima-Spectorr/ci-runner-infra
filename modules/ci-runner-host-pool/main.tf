@@ -120,6 +120,17 @@ locals {
   # the path guarantee and what the IAM condition below enforces.
   turbo_prefix = "turbo/${var.github_owner}/${var.github_repo}/"
 
+  # THE RUN OVERLAY (turbo-cache-server.py, header): one workflow run's shards
+  # share what they build, in a namespace no other run reads and the trusted
+  # prefix above never sees. A write is stored only for a GitHub Actions OIDC
+  # token minted for THIS audience and THIS repository, under
+  # `<run prefix><run_id>-<run_attempt>/` taken from its signed claims. The
+  # audience is fixed rather than a variable: it names this capability, not a
+  # deployment, and a consumer's workflow requests a token for exactly it.
+  turbo_run_prefix     = "turbo-run/${var.github_owner}/${var.github_repo}/"
+  turbo_run_audience   = "ci-turbo-cache"
+  turbo_run_repository = "${var.github_owner}/${var.github_repo}"
+
   # Controller and hosts are different identities: the controller may delete
   # instances, a host executes build input. There is no fallback — the fallback
   # that used to be here silently chose the weak side of that split for every
@@ -451,6 +462,53 @@ resource "google_storage_bucket_iam_member" "host_reads_turbo_cache" {
   }
 }
 
+# --- the run overlay this pool may create and read --------------------------------
+
+# The one write a host holds, and it is shaped so that what it writes can never
+# become a trusted entry:
+#
+#   * `turbo-run/<owner>/<repo>/` only — the condition below. The trusted
+#     `turbo/` prefix stays viewer-only (the binding above); nothing here
+#     reaches it.
+#   * CREATE only. `objectCreator` has `storage.objects.create` and no
+#     `storage.objects.delete`, which GCS requires to replace an existing
+#     object — so the storage service refuses an overwrite even if the server's
+#     ifGenerationMatch=0 were dropped.
+#   * Read back by the same host only through the server, which names the run
+#     from the caller's verified OIDC token (turbo-cache-server.py).
+#   * Gone after two days: the cache bucket's lifecycle rule on `turbo-run/`.
+#
+# Two bindings rather than a role with both permissions: `objectCreator` and
+# `objectViewer` are predefined roles, and a custom role is one more resource
+# every consumer project has to be allowed to create.
+resource "google_storage_bucket_iam_member" "host_creates_turbo_run" {
+  count = local.turbo_bucket == "" ? 0 : 1
+
+  bucket = local.turbo_bucket
+  role   = "roles/storage.objectCreator"
+  member = "serviceAccount:${var.service_account_email}"
+
+  condition {
+    title       = "only-this-repositorys-run-overlay"
+    description = "Creates are confined to ${local.turbo_run_prefix}; the trusted ${local.turbo_prefix} stays read-only."
+    expression  = "resource.name.startsWith(\"projects/_/buckets/${local.turbo_bucket}/objects/${local.turbo_run_prefix}\")"
+  }
+}
+
+resource "google_storage_bucket_iam_member" "host_reads_turbo_run" {
+  count = local.turbo_bucket == "" ? 0 : 1
+
+  bucket = local.turbo_bucket
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${var.service_account_email}"
+
+  condition {
+    title       = "only-this-repositorys-run-overlay-read"
+    description = "Reads of run artifacts are confined to ${local.turbo_run_prefix}."
+    expression  = "resource.name.startsWith(\"projects/_/buckets/${local.turbo_bucket}/objects/${local.turbo_run_prefix}\")"
+  }
+}
+
 # --- host template ------------------------------------------------------------
 
 resource "google_compute_instance_template" "host" {
@@ -598,6 +656,12 @@ resource "google_compute_instance_template" "host" {
     "ci-turbo-disk-budget-bytes"  = tostring(var.turbo_cache_disk_budget_bytes)
     "ci-turbo-max-artifact-bytes" = tostring(var.turbo_cache_max_artifact_bytes)
     "ci-turbo-cache-py"           = local.turbo_bucket == "" ? "" : file("${path.module}/scripts/turbo-cache-server.py")
+
+    # The run overlay's three settings; all empty when the layer is off, and a
+    # host booted from an older template reads them empty and stays read-only.
+    "ci-turbo-run-prefix"     = local.turbo_bucket == "" ? "" : local.turbo_run_prefix
+    "ci-turbo-run-audience"   = local.turbo_bucket == "" ? "" : local.turbo_run_audience
+    "ci-turbo-run-repository" = local.turbo_bucket == "" ? "" : local.turbo_run_repository
 
     # Registry hosts a job container may be pulled from as the JOB identity, on
     # TOP of this host's own region and the Container Registry hosts, which the

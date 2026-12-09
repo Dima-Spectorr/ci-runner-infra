@@ -39,7 +39,8 @@ branch on a schedule and publishes the artifacts. This host reads what the
 warmer wrote and nothing else.
 
 A PUT from a job is therefore accepted and discarded — 202, body drained, stored
-nowhere. Not refused: `turbo` reports an upload failure as a warning per
+nowhere in the trusted store (the run overlay below keeps a verified run's own
+uploads in a separate, run-scoped namespace no other run reads). Not refused: `turbo` reports an upload failure as a warning per
 artifact, and a build that produces two hundred of them turns a working cache
 into a log that reads like a broken one. That was the observable which hid the
 IntegrateIT fault for weeks, and reproducing it here would be a poor trade for
@@ -56,9 +57,44 @@ owned, and served from there next time.
 It holds only what came OUT of the trusted store, keyed by the hash the store
 served it under. Nothing a job PUT reaches it, so the local copy can never be
 the difference between what one pull request built and what the next one runs.
+
+THE RUN OVERLAY: ONE RUN'S SHARDS SHARE, AND NOBODY ELSE SEES IT
+
+The test shards of one workflow run all build the same packages, and the
+trusted store only holds what the warmer built from the default branch — so a
+pull request's own changed packages were rebuilt by every shard. The overlay
+lets shard 1's output reach shard 2 of the SAME run without touching the trusted
+store (IntegrateIT #30339):
+
+  * A PUT is STORED only when its bearer is a GitHub Actions OIDC token that
+    verifies — RS256 against GitHub's published keys, the issuer, the audience
+    this host was configured with, the time window, and `repository` equal to
+    the repository this host serves. The object name is
+    `<run prefix><run_id>-<run_attempt>/<hash>`, built from the token's signed
+    claims and nothing the client chose, and it is created with
+    ifGenerationMatch=0 so an existing entry is never replaced.
+  * Every other PUT is exactly what it was: drained, 202, stored nowhere.
+    Never a 4xx — the reasons in the read-only section above still hold.
+  * A read tries the trusted prefix FIRST, and only on a miss — and only for a
+    caller whose token verifies — that caller's OWN run prefix. A token names
+    exactly one run, so no request can reach another run's entries.
+  * A run artifact is never kept on the shared disk copy: it is spooled to an
+    anonymous temporary file that is unlinked as soon as it is open, so the
+    hash-keyed disk cache above still holds only trusted bytes.
+
+The storage service enforces the same split: the host's write grant is
+create-only and conditioned on the run prefix, the trusted prefix stays
+read-only, and the bucket deletes run objects after two days.
+
+The overlay is on only where all three of CI_TURBO_RUN_PREFIX,
+CI_TURBO_RUN_AUDIENCE and CI_TURBO_RUN_REPOSITORY are set — the host pool sets
+them, the cache warmer does not, so the warmer's server stays write-free.
 """
 
+import base64
 import errno
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -99,6 +135,32 @@ MAX_ARTIFACT = int(os.environ.get("CI_TURBO_MAX_ARTIFACT_BYTES", str(512 * 1024*
 # percent-encoded one can reach the object name or the disk path.
 HASH_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
+# --- the run overlay's configuration (see the header) ---------------------------
+OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+OIDC_JWKS_URL = OIDC_ISSUER + "/.well-known/jwks"
+# `turbo-run/<owner>/<repo>/`, trailing slash included — the same string the IAM
+# condition on the host's create grant names.
+RUN_PREFIX = os.environ.get("CI_TURBO_RUN_PREFIX", "").strip()
+RUN_AUDIENCE = os.environ.get("CI_TURBO_RUN_AUDIENCE", "").strip()
+RUN_REPOSITORY = os.environ.get("CI_TURBO_RUN_REPOSITORY", "").strip().lower()
+# How long after `exp` a token is still honoured. A GitHub OIDC token lives for
+# minutes, but turbo reads TURBO_TOKEN once at start and cannot re-mint it, so
+# a strict `exp` would stop sharing a few minutes into every shard. What a late
+# token can do is bounded by the token itself: it names one run, it can only
+# create (never replace) entries under that run's prefix, and those entries are
+# deleted after two days. The default is GitHub's maximum job duration.
+RUN_TOKEN_LEEWAY = int(os.environ.get("CI_TURBO_RUN_TOKEN_LEEWAY_SECONDS", "21600"))
+# Clock skew allowed on `nbf`/`iat` in the future direction.
+CLOCK_SKEW = 60
+RUN_PREFIX_RE = re.compile(r"^turbo-run/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/$")
+RUN_ENABLED = bool(
+    RUN_PREFIX_RE.match(RUN_PREFIX) and RUN_AUDIENCE and "/" in RUN_REPOSITORY
+)
+# run_id and run_attempt are decimal numbers in GitHub's claims; anything else is
+# refused before it can become part of an object name.
+RUN_NUM_RE = re.compile(r"^[0-9]{1,20}$")
+MAX_JWT_BYTES = 16 * 1024
+
 _token_lock = threading.Lock()
 _token = {"value": None, "expires_at": 0.0}
 _disk_lock = threading.Lock()
@@ -133,8 +195,180 @@ def _host_token():
     return out["access_token"]
 
 
+# --- GitHub Actions OIDC verification (stdlib only) ------------------------------
+#
+# No `cryptography` / `jwt` package: this file runs on every host image and in
+# the warmer's build image, and neither ships one. RS256 verification is a
+# modular exponentiation and a byte comparison, which the stdlib does.
+
+# DER prefix of a SHA-256 DigestInfo (RFC 8017, 9.2 note 1).
+_SHA256_DIGESTINFO = bytes.fromhex("3031300d060960864801650304020105000420")
+_jwks_lock = threading.Lock()
+_jwks = {"keys": {}, "fetched_at": 0.0}
+# A token naming an unknown kid triggers a refresh, but at most this often: a
+# stream of forged kids must not turn into a stream of requests to GitHub.
+JWKS_MIN_REFRESH = 60
+JWKS_MAX_AGE = 3600
+
+
+def _b64url(data):
+    if isinstance(data, str):
+        data = data.encode("ascii")
+    return base64.urlsafe_b64decode(data + b"=" * (-len(data) % 4))
+
+
+def _fetch_jwks():
+    """{kid: (n, e)} from GitHub's published keys. Replaced in the self-test."""
+    req = urllib.request.Request(OIDC_JWKS_URL, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context()) as resp:
+        doc = json.loads(resp.read(1024 * 1024))
+    keys = {}
+    for k in doc.get("keys", []):
+        if k.get("kty") != "RSA" or not isinstance(k.get("kid"), str):
+            continue
+        try:
+            keys[k["kid"]] = (
+                int.from_bytes(_b64url(k["n"]), "big"),
+                int.from_bytes(_b64url(k["e"]), "big"),
+            )
+        except (KeyError, ValueError, TypeError):
+            continue
+    return keys
+
+
+def _jwk(kid):
+    """The (n, e) for kid, refreshing the cached set when it is stale or lacks kid."""
+    now = time.time()
+    with _jwks_lock:
+        keys, fetched_at = _jwks["keys"], _jwks["fetched_at"]
+    fresh = now - fetched_at < JWKS_MAX_AGE
+    if kid in keys and fresh:
+        return keys[kid]
+    if now - fetched_at < JWKS_MIN_REFRESH:
+        return keys.get(kid)
+    try:
+        new = _fetch_jwks()
+    except Exception as exc:  # noqa: BLE001 - an unverifiable token, never a crash
+        sys.stderr.write("[ci-turbo-cache] jwks fetch failed: %s\n" % exc.__class__.__name__)
+        with _jwks_lock:
+            _jwks["fetched_at"] = now  # rate-limit the retry too
+        return keys.get(kid)
+    with _jwks_lock:
+        _jwks["keys"], _jwks["fetched_at"] = new, now
+    return new.get(kid)
+
+
+def _rs256_ok(signing_input, signature, n, e):
+    """RSASSA-PKCS1-v1_5 / SHA-256 verification (RFC 8017, 8.2.2)."""
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k or k < 256:  # under 2048 bits is not a key we accept
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    em = pow(s, e, n).to_bytes(k, "big")
+    t = _SHA256_DIGESTINFO + hashlib.sha256(signing_input).digest()
+    if k < len(t) + 11:
+        return False
+    expected = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+    return hmac.compare_digest(em, expected)
+
+
+def looks_like_jwt(token):
+    return token.count(".") == 2 and token.startswith("eyJ")
+
+
+def verify_run_token(token, now=None):
+    """(run_key, None) for a token that may use the run overlay, else (None, reason).
+
+    The reason is a short fixed word for the log; nothing from the token itself
+    is ever logged.
+    """
+    if not RUN_ENABLED:
+        return None, "run-overlay-off"
+    if not token:
+        return None, "no-token"
+    if len(token) > MAX_JWT_BYTES or not looks_like_jwt(token):
+        return None, "not-a-jwt"
+    now = time.time() if now is None else now
+    head_b64, body_b64, sig_b64 = token.split(".")
+    try:
+        header = json.loads(_b64url(head_b64))
+        claims = json.loads(_b64url(body_b64))
+        signature = _b64url(sig_b64)
+    except (ValueError, TypeError):
+        return None, "malformed"
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        return None, "malformed"
+    if header.get("alg") != "RS256":
+        return None, "bad-alg"
+    kid = header.get("kid")
+    if not isinstance(kid, str):
+        return None, "no-kid"
+    key = _jwk(kid)
+    if key is None:
+        return None, "unknown-kid"
+    if not _rs256_ok((head_b64 + "." + body_b64).encode("ascii"), signature, *key):
+        return None, "bad-signature"
+    if claims.get("iss") != OIDC_ISSUER:
+        return None, "bad-issuer"
+    aud = claims.get("aud")
+    if not (aud == RUN_AUDIENCE or (isinstance(aud, list) and RUN_AUDIENCE in aud)):
+        return None, "bad-audience"
+    exp, nbf = claims.get("exp"), claims.get("nbf", claims.get("iat"))
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        return None, "no-exp"
+    if now > exp + RUN_TOKEN_LEEWAY:
+        return None, "expired"
+    if isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and now + CLOCK_SKEW < nbf:
+        return None, "not-yet-valid"
+    repo = claims.get("repository")
+    if not isinstance(repo, str) or repo.lower() != RUN_REPOSITORY:
+        return None, "wrong-repository"
+    run_id, attempt = claims.get("run_id"), claims.get("run_attempt")
+    if not isinstance(run_id, str) or not RUN_NUM_RE.match(run_id):
+        return None, "bad-run-id"
+    if not isinstance(attempt, str) or not RUN_NUM_RE.match(attempt):
+        return None, "bad-run-attempt"
+    return "%s-%s" % (run_id, attempt), None
+
+
+# --- counters ------------------------------------------------------------------
+#
+# Global totals plus a per-run breakdown, so a consumer can prove sharing works:
+# every event is also one log line tagged with the run key, and a caller holding
+# a valid token can read ITS OWN run's counters at /v8/ci/run-stats.
+_stats_lock = threading.Lock()
+STATS = {}
+RUN_STATS = {}
+MAX_RUNS_TRACKED = 512
+
+
+def _count(event, run_key=None, hash_=None, reason=None):
+    name = event if reason is None else "%s:%s" % (event, reason)
+    with _stats_lock:
+        STATS[name] = STATS.get(name, 0) + 1
+        if run_key is not None:
+            per = RUN_STATS.get(run_key)
+            if per is None:
+                if len(RUN_STATS) >= MAX_RUNS_TRACKED:
+                    RUN_STATS.pop(next(iter(RUN_STATS)))
+                per = RUN_STATS[run_key] = {}
+            per[name] = per.get(name, 0) + 1
+    sys.stderr.write(
+        "[ci-turbo-cache] event=%s run=%s hash=%s%s\n"
+        % (event, run_key or "-", hash_ or "-", "" if reason is None else " reason=" + reason)
+    )
+
+
 def _object_name(hash_):
     return PREFIX + hash_
+
+
+def _run_object_name(run_key, hash_):
+    # Both halves are validated (RUN_NUM_RE, HASH_RE) before they get here, and
+    # the prefix is configuration: nothing a client sent shapes this name.
+    return RUN_PREFIX + run_key + "/" + hash_
 
 
 def _disk_path(hash_):
@@ -257,13 +491,13 @@ _pool = _StorePool(16)
 _STALE = (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError)
 
 
-def _store_get(hash_):
+def _store_get(name):
     """GET the object; returns (connection, response), the status not yet acted on."""
     url = (
         STORE_PATH
         + urllib.parse.quote(BUCKET, safe="")
         + "/o/"
-        + urllib.parse.quote(_object_name(hash_), safe="")
+        + urllib.parse.quote(name, safe="")
         + "?alt=media"
     )
     headers = {
@@ -288,8 +522,12 @@ def _store_get(hash_):
             raise
 
 
-def _spool(hash_, resp):
+def _spool(hash_, resp, keep=True):
     """Copy the body to the disk cache in chunks; True only if it is complete.
+
+    keep=False is the run overlay's path: the complete body is returned as an
+    open handle on an already-unlinked file instead of being renamed into the
+    hash-keyed cache, so a run's artifact is never served to anybody else.
 
     The body lands under a temporary name and is renamed into place only once
     every declared byte has arrived, so the disk never holds — and this server
@@ -308,7 +546,9 @@ def _spool(hash_, resp):
 
     # A unique name per download, not per process: request threads share one
     # pid, and two slots missing on the same hash at once is the normal case.
-    fd, tmp = tempfile.mkstemp(dir=DISK_DIR, prefix=hash_ + ".", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(
+        dir=DISK_DIR, prefix=(hash_ if keep else "run") + ".", suffix=".tmp"
+    )
     try:
         written = 0
         with os.fdopen(fd, "wb") as fh:
@@ -324,6 +564,10 @@ def _spool(hash_, resp):
                 fh.write(chunk)
         if declared is not None and written != declared:
             raise ValueError("body ended at %d of %d bytes" % (written, declared))
+        if not keep:
+            fh = open(tmp, "rb")
+            os.unlink(tmp)
+            return fh
         os.replace(tmp, _disk_path(hash_))
     except BaseException:
         try:
@@ -347,15 +591,30 @@ def _fetch(hash_):
     fh = _open_disk(hash_)
     if fh is not None:
         return fh
+    ok = _fetch_from_store(_object_name(hash_), hash_, keep=True)
+    if not ok:
+        return None
+    _evict_if_over_budget()
+    return _open_disk(hash_)
 
+
+def _fetch_run(run_key, hash_):
+    """An open handle on run_key's own artifact, or None. Never touches the disk cache."""
+    fh = _fetch_from_store(_run_object_name(run_key, hash_), hash_, keep=False)
+    return fh or None
+
+
+def _fetch_from_store(name, hash_, keep):
+    """Fetch one object. keep=True: into the disk cache, returns True/False.
+    keep=False: returns an open anonymous handle, or False."""
     conn = None
     try:
-        conn, resp = _store_get(hash_)
+        conn, resp = _store_get(name)
         if resp.status == 200:
-            ok = _spool(hash_, resp)
+            ok = _spool(hash_, resp, keep=keep)
             # An oversize object was refused unread; only a body read to its
             # end leaves the connection fit to lend again.
-            reusable = ok
+            reusable = bool(ok)
         else:
             resp.read()
             if resp.status not in (403, 404):
@@ -365,17 +624,72 @@ def _fetch(hash_):
         sys.stderr.write("[ci-turbo-cache] fetch %s: %s\n" % (hash_, exc))
         if conn is not None:
             conn.close()
-        return None
+        return False
 
     if reusable and not resp.will_close:
         _pool.give_back(conn)
     else:
         conn.close()
+    return ok
 
-    if not ok:
-        return None
-    _evict_if_over_budget()
-    return _open_disk(hash_)
+
+def _store_put(run_key, hash_, rfile, length):
+    """Create the run object from the request body; returns (stored, reason).
+
+    Always consumes exactly `length` bytes of rfile, whatever happens to the
+    upload, so the client's keep-alive connection stays framed.
+    ifGenerationMatch=0 makes the create conditional on the object not existing:
+    an entry, once written, is never replaced — not by a retry, and not by a
+    second job of the same run racing with different bytes.
+    """
+    name = _run_object_name(run_key, hash_)
+    url = (
+        "/upload" + STORE_PATH
+        + urllib.parse.quote(BUCKET, safe="")
+        + "/o?uploadType=media&ifGenerationMatch=0&name="
+        + urllib.parse.quote(name, safe="")
+    )
+    left = [length]
+
+    def body():
+        while left[0] > 0:
+            chunk = rfile.read(min(left[0], CHUNK))
+            if not chunk:
+                left[0] = 0
+                raise ValueError("request body ended early")
+            left[0] -= len(chunk)
+            yield chunk
+
+    conn = None
+    try:
+        headers = {
+            "Authorization": "Bearer " + _host_token(),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(length),
+        }
+        conn = _new_store_connection()
+        conn.request("POST", url, body=body(), headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        status = resp.status
+    except Exception as exc:  # noqa: BLE001 - a lost upload, never a failed build
+        status, reason = None, "store-error:" + exc.__class__.__name__
+    finally:
+        if conn is not None:
+            conn.close()
+        # Whatever was not sent is still the client's framed body: drain it.
+        while left[0] > 0:
+            chunk = rfile.read(min(left[0], CHUNK))
+            if not chunk:
+                break
+            left[0] -= len(chunk)
+    if status is None:
+        return False, reason
+    if status == 200:
+        return True, None
+    if status == 412:
+        return False, "exists"
+    return False, "store-http-%d" % status
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -436,10 +750,35 @@ class Handler(BaseHTTPRequestHandler):
         otherwise silently read this repository's artifacts under a team name
         that means nothing here.
         """
-        if not TOKEN:
-            return True
+        return self._caller()[0] != "refused"
+
+    def _bearer(self):
         got = self.headers.get("Authorization", "")
-        return got.startswith("Bearer ") and got[7:].strip() == TOKEN
+        return got[7:].strip() if got.startswith("Bearer ") else ""
+
+    def _caller(self):
+        """("host", None) | ("run", run_key) | ("unverified-run", reason) | ("refused", reason).
+
+        Computed once per request. "unverified-run" is an OIDC-shaped token that
+        did not verify (expired past the leeway, JWKS unreachable, wrong repo):
+        it reads the trusted prefix like any slot — a 401 would make turbo turn
+        the cache off for the whole run — and it reaches no run prefix.
+        """
+        cached = getattr(self, "_caller_memo", None)
+        if cached is not None:
+            return cached
+        bearer = self._bearer()
+        if TOKEN and bearer == TOKEN:
+            out = ("host", None)
+        elif RUN_ENABLED and looks_like_jwt(bearer):
+            run_key, reason = verify_run_token(bearer)
+            out = ("run", run_key) if run_key else ("unverified-run", reason)
+        elif not TOKEN:
+            out = ("host", None)
+        else:
+            out = ("refused", "unknown-token")
+        self._caller_memo = out
+        return out
 
     def _hash_from(self, path):
         # /v8/artifacts/<hash>
@@ -471,30 +810,97 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"error": "unknown cache token"})
             return
 
+        kind, detail = self._caller()
+        run_key = detail if kind == "run" else None
+
+        # A run's own counters, for the run itself: the one way a consumer can
+        # prove from inside its job that shards shared. Scoped by the token, so
+        # no run learns anything about another.
+        if path == "/v8/ci/run-stats":
+            if run_key is None:
+                self._json(404, {"error": "a verified run token is required"})
+                return
+            with _stats_lock:
+                per = dict(RUN_STATS.get(run_key, {}))
+            self._json(200, {"run": run_key, "counters": per})
+            return
+
         if path.startswith("/v8/artifacts/"):
             hash_ = self._hash_from(path)
             if hash_ is None:
                 self._json(400, {"error": "bad artifact hash"})
                 return
+            # Trusted first, always: a run entry can only ever fill a gap the
+            # warmer left, never shadow what it published.
             fh = _fetch(hash_)
-            if fh is None:
-                self._json(404, {"error": "artifact not found"})
+            if fh is not None:
+                _count("trusted-hit", run_key, hash_)
+                self._send_file(fh, head_only=head_only)
                 return
-            self._send_file(fh, head_only=head_only)
+            if run_key is not None:
+                fh = _fetch_run(run_key, hash_)
+                if fh is not None:
+                    _count("run-hit", run_key, hash_)
+                    self._send_file(fh, head_only=head_only)
+                    return
+            if kind == "unverified-run":
+                _count("run-read-refused", None, hash_, reason=detail)
+            self._json(404, {"error": "artifact not found"})
             return
 
         self._json(404, {"error": "not a turbo cache path"})
 
     def do_PUT(self):  # noqa: N802 - stdlib signature
-        """Accepted, drained, discarded. See the header for why it is not a 4xx.
+        """Stored under the caller's run prefix if its OIDC token verifies; else
+        accepted, drained, discarded. See the header for why it is never a 4xx.
 
-        The body is read to the end even though nothing keeps it: with
+        The body is read to the end even when nothing keeps it: with
         HTTP/1.1 keep-alive, replying without consuming the request leaves the
         unread bytes at the head of the next request on that connection, and
         turbo then reports a protocol error for an artifact it never uploaded.
         """
-        self._drain()
+        path = urllib.parse.urlsplit(self.path).path
+        hash_ = self._hash_from(path) if path.startswith("/v8/artifacts/") else None
+        reason = self._refuse_write_reason(hash_)
+        if reason is not None:
+            self._drain()
+            run_key = self._caller()[1] if self._caller()[0] == "run" else None
+            if reason != "run-overlay-off":
+                _count("write-refused", run_key, hash_, reason=reason)
+            self._json(202, {"urls": []})
+            return
+
+        run_key = self._caller()[1]
+        length = int(self.headers.get("Content-Length"))
+        stored, why = _store_put(run_key, hash_, self.rfile, length)
+        if stored:
+            _count("run-write-stored", run_key, hash_)
+        else:
+            _count("write-refused", run_key, hash_, reason=why)
         self._json(202, {"urls": []})
+
+    def _refuse_write_reason(self, hash_):
+        """None when this PUT may be stored, else the fixed word explaining why not."""
+        if not RUN_ENABLED:
+            return "run-overlay-off"
+        if hash_ is None:
+            return "bad-hash"
+        kind, detail = self._caller()
+        if kind == "host":
+            return "host-token"  # the shared slot token: never a write credential
+        if kind != "run":
+            return detail or "no-token"
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            return "chunked"
+        try:
+            length = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return "no-length"
+        if length <= 0:
+            return "empty"
+        if length > MAX_ARTIFACT:
+            return "too-large"
+        return None
 
     def _drain(self):
         """Consume the request body, or give up on the connection instead.
@@ -564,6 +970,18 @@ def main():
         "[ci-turbo-cache] serving gs://%s/%s read-only on %s:%d\n"
         % (BUCKET, PREFIX, BIND_HOST, BIND_PORT)
     )
+    if RUN_ENABLED:
+        sys.stderr.write(
+            "[ci-turbo-cache] run overlay ON: OIDC-verified writes for %s go to gs://%s/%s<run>/\n"
+            % (RUN_REPOSITORY, BUCKET, RUN_PREFIX)
+        )
+    elif RUN_PREFIX or RUN_AUDIENCE or RUN_REPOSITORY:
+        # Half-configured is a mistake, not a choice: say so rather than
+        # silently serving read-only.
+        sys.stderr.write(
+            "[ci-turbo-cache] run overlay OFF: CI_TURBO_RUN_PREFIX/AUDIENCE/REPOSITORY "
+            "are partly set or malformed\n"
+        )
     server.serve_forever()
     return 0
 

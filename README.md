@@ -16,7 +16,7 @@ Consumers now reference this module by tag:
 
 ```hcl
 module "ci" {
-  source = "git::https://github.com/<org>/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.170.0"
+  source = "git::https://github.com/<org>/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.171.0"
   # ...
 }
 ```
@@ -559,6 +559,19 @@ that image a real answer is separate work, not a line in this one.
   and a log full of those is the exact noise that hid the original fault. What
   fills the store is the default branch, published by an identity that never
   runs pull-request code.
+
+  **One run's shards may share, in a namespace only that run reads.** A job
+  whose `TURBO_TOKEN` is a GitHub Actions OIDC token for the audience
+  `ci-turbo-cache` has its uploads stored under
+  `turbo-run/<owner>/<repo>/<run_id>-<run_attempt>/`, named from the token's
+  signed claims after the host verifies it (RS256 against GitHub's keys, issuer,
+  audience, time, `repository`), create-only, and reads them back on a trusted
+  miss. The trusted prefix is always read first and stays viewer-only; the
+  host's write grant is `roles/storage.objectCreator` conditioned on
+  `turbo-run/<owner>/<repo>/`; the bucket deletes `turbo-run/` after two days;
+  a run artifact never enters the host's hash-keyed disk copy. Any other upload
+  is discarded exactly as before. How to opt in:
+  [onboarding](docs/onboarding-a-repository.md).
 
   The whole layer fails open — a server that will not start, an unreadable
   bucket or an oversized artifact is a cache miss and a task that builds

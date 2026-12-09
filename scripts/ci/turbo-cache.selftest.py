@@ -29,6 +29,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import urllib.parse
 
 DISK = tempfile.mkdtemp(prefix="turbo-selftest-")
 
@@ -37,6 +38,10 @@ os.environ["CI_TURBO_PREFIX"] = "turbo/acme/widgets/"
 os.environ["CI_TURBO_TOKEN"] = "host-token"
 os.environ["CI_TURBO_DISK_DIR"] = DISK
 os.environ["CI_TURBO_MAX_ARTIFACT_BYTES"] = "1024"
+# The run overlay is configured exactly as the host pool configures it.
+os.environ["CI_TURBO_RUN_PREFIX"] = "turbo-run/acme/widgets/"
+os.environ["CI_TURBO_RUN_AUDIENCE"] = "ci-turbo-cache"
+os.environ["CI_TURBO_RUN_REPOSITORY"] = "Acme/Widgets"
 
 SERVER = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -56,6 +61,7 @@ spec.loader.exec_module(turbo)
 # assert one keep-alive connection served many artifacts.
 STORE = {"turbo/acme/widgets/deadbeef": b"ARTIFACT-BYTES"}
 ASKED = []
+UPLOADS = []  # (object name, ifGenerationMatch) of every upload the server made
 OPENED = []  # every FakeConn ever created
 # Per-object faults, keyed by object name:
 #   "cut"       the body stops short of its Content-Length (http.client raises)
@@ -93,9 +99,11 @@ class FakeConn:
         self.used = 0
         OPENED.append(self)
 
-    def request(self, method, url, headers=None):
+    def request(self, method, url, body=None, headers=None):
         if self.closed:
             raise AssertionError("a closed connection was lent again")
+        if method == "POST":
+            return self._upload(url, body, headers or {})
         if method != "GET":
             raise AssertionError("the server used %s against the store" % method)
         if not url.startswith(turbo.STORE_PATH):
@@ -108,7 +116,26 @@ class FakeConn:
             raise turbo.http.client.RemoteDisconnected("closed by peer")
         self._url = url
 
+    def _upload(self, url, body, headers):
+        """The store's media upload: create-only when ifGenerationMatch=0."""
+        if not url.startswith("/upload" + turbo.STORE_PATH):
+            raise AssertionError("an upload to something other than the store: %s" % url)
+        if headers.get("Authorization") != "Bearer HOST-TOKEN":
+            raise AssertionError("an upload without the host token: %r" % headers)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        name = query["name"][0]
+        data = b"".join(body) if body is not None else b""
+        UPLOADS.append((name, query.get("ifGenerationMatch", [""])[0]))
+        if query.get("ifGenerationMatch") == ["0"] and name in STORE:
+            self._resp = FakeResp(412, b"precondition", 12)
+        else:
+            STORE[name] = data
+            self._resp = FakeResp(200, b"{}", 2)
+        self._url = None
+
     def getresponse(self):
+        if self._url is None:
+            return self._resp
         name = self._url.split("/o/")[1].split("?")[0].replace("%2F", "/")
         ASKED.append(name)
         fault = FAULTS.get(name, "")
@@ -393,6 +420,269 @@ check(
     "the pool holds only open connections, within its bound",
     all(not c.closed for c in turbo._pool._idle) and len(turbo._pool._idle) <= 16,
 )
+
+# --- THE RUN OVERLAY -------------------------------------------------------------
+#
+# A job holding a valid GitHub OIDC token for run X stores and re-reads under run
+# X's prefix; nothing else writes anything. Keys are generated here and the JWKS
+# is stubbed, so this needs no network.
+
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import random  # noqa: E402
+import time  # noqa: E402
+
+_rng = random.Random(30339)
+
+
+def _probable_prime(bits):
+    small = [p for p in range(3, 2000, 2) if all(p % q for q in range(3, int(p**0.5) + 1, 2))]
+    while True:
+        c = _rng.getrandbits(bits) | (1 << (bits - 1)) | (1 << (bits - 2)) | 1
+        if any(c % p == 0 for p in small):
+            continue
+        d, r = c - 1, 0
+        while d % 2 == 0:
+            d //= 2
+            r += 1
+        for _ in range(20):
+            a = _rng.randrange(2, c - 2)
+            x = pow(a, d, c)
+            if x in (1, c - 1):
+                continue
+            for _ in range(r - 1):
+                x = pow(x, 2, c)
+                if x == c - 1:
+                    break
+            else:
+                break
+        else:
+            return c
+
+
+def _keypair():
+    e = 65537
+    while True:
+        p, q = _probable_prime(1024), _probable_prime(1024)
+        phi = (p - 1) * (q - 1)
+        if p != q and phi % e and (p * q).bit_length() == 2048:
+            return p * q, e, pow(e, -1, phi)
+
+
+N, E, D = _keypair()
+N2, E2, D2 = _keypair()  # a key GitHub never published
+
+
+def _b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sign(signing_input, n, d):
+    k = (n.bit_length() + 7) // 8
+    t = turbo._SHA256_DIGESTINFO + hashlib.sha256(signing_input).digest()
+    em = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+    return pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
+
+
+NOW = int(time.time())
+
+
+def token(run_id="111", attempt="1", key=(N, D), alg="RS256", kid="k1", **over):
+    claims = {
+        "iss": "https://token.actions.githubusercontent.com",
+        "aud": "ci-turbo-cache",
+        "repository": "acme/widgets",
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "iat": NOW - 10,
+        "nbf": NOW - 10,
+        "exp": NOW + 300,
+    }
+    claims.update(over)
+    head = _b64(json.dumps({"alg": alg, "kid": kid, "typ": "JWT"}).encode())
+    body = _b64(json.dumps(claims).encode())
+    signing_input = (head + "." + body).encode()
+    return head + "." + body + "." + _b64(_sign(signing_input, *key))
+
+
+JWKS_CALLS = []
+
+
+def _fake_jwks():
+    JWKS_CALLS.append(1)
+    return {"k1": (N, E)}
+
+
+turbo._fetch_jwks = _fake_jwks
+turbo._jwks["fetched_at"] = 0.0
+
+
+def bearer(tok):
+    return {"Authorization": "Bearer " + tok}
+
+
+def disk_names():
+    return sorted(os.listdir(DISK))
+
+
+RUN_X = token("111", "1")
+RUN_Y = token("222", "1")
+RUN_X_RETRY = token("111", "2")
+
+# 18. A valid token's upload is STORED, under its own run prefix, create-only.
+disk_before = disk_names()
+status, _ = call("PUT", "/v8/artifacts/aa11", headers=bearer(RUN_X), body=b"RUN-X-OUTPUT")
+check(
+    "a verified run upload is stored under turbo-run/<repo>/<run_id>-<attempt>/ create-only",
+    status == 202
+    and STORE.get("turbo-run/acme/widgets/111-1/aa11") == b"RUN-X-OUTPUT"
+    and UPLOADS[-1] == ("turbo-run/acme/widgets/111-1/aa11", "0"),
+    "status=%s uploads=%r" % (status, UPLOADS[-1:]),
+)
+check("the upload left nothing on disk", disk_names() == disk_before, disk_names())
+
+# 19. The same run reads it back; the shared disk cache never holds it.
+status, body = call("GET", "/v8/artifacts/aa11", headers=bearer(RUN_X))
+check("run X reads its own artifact", status == 200 and body == b"RUN-X-OUTPUT", (status, body))
+check(
+    "a run artifact never lands in the hash-keyed disk cache, nor leaves a temp file",
+    not os.path.exists(os.path.join(DISK, "aa11")) and disk_names() == disk_before,
+    disk_names(),
+)
+h = FakeHandler("/v8/artifacts/aa11", headers=bearer(RUN_X))
+h.do_HEAD()
+check("HEAD on a run artifact answers its length", h.status == 200 and h.sent.get("Content-Length") == "12")
+
+# 20. Run Y, a retry of X (another attempt), the host token and no token all miss it.
+for label, hdrs in [
+    ("run Y", bearer(RUN_Y)),
+    ("run X attempt 2", bearer(RUN_X_RETRY)),
+    ("the shared host token", {"Authorization": "Bearer host-token"}),
+]:
+    status, _ = call("GET", "/v8/artifacts/aa11", headers=hdrs)
+    check("%s cannot read run X's artifact" % label, status == 404, status)
+
+# 21. Tokens that must store NOTHING — and still get a 202, never a 4xx.
+uploads_before, store_before = len(UPLOADS), dict(STORE)
+tampered = RUN_X.split(".")
+tampered[1] = _b64(json.dumps({**json.loads(turbo._b64url(tampered[1])), "run_id": "222"}).encode())
+bad_tokens = {
+    "expired past the leeway": token(exp=NOW - turbo.RUN_TOKEN_LEEWAY - 60),
+    "not yet valid": token(nbf=NOW + 3600),
+    "wrong audience": token(aud="sts.amazonaws.com"),
+    "wrong repository": token(repository="acme/other"),
+    "wrong issuer": token(iss="https://evil.example"),
+    "unpublished key": token(key=(N2, D2)),
+    "unknown kid": token(kid="k9"),
+    "alg none": token(alg="none"),
+    "claims tampered after signing": ".".join(tampered),
+    "non-numeric run id": token(run_id="../222"),
+    "garbage": "eyJ.not.a-token",
+}
+for label, tok in bad_tokens.items():
+    status, _ = call("PUT", "/v8/artifacts/dd44", headers=bearer(tok), body=b"POISON")
+    check("%s: 202 and nothing stored" % label, status == 202, status)
+check(
+    "no rejected token reached the store",
+    len(UPLOADS) == uploads_before and STORE == store_before,
+    UPLOADS[uploads_before:],
+)
+reasons = {k for k in turbo.STATS if k.startswith("write-refused:")}
+check(
+    "every refusal is counted with its reason",
+    {"write-refused:expired", "write-refused:bad-audience", "write-refused:wrong-repository",
+     "write-refused:bad-signature", "write-refused:bad-issuer", "write-refused:bad-alg",
+     "write-refused:unknown-kid", "write-refused:not-yet-valid", "write-refused:bad-run-id"} <= reasons,
+    sorted(reasons),
+)
+
+# 22. Nothing the client sends can steer the object name: not the path, not the
+#     query, not a header. The name comes from the signed claims alone.
+uploads_before = len(UPLOADS)
+for path in ("/v8/artifacts/../222-1/ee55", "/v8/artifacts/turbo-run%2Facme%2Fwidgets%2F222-1%2Fee55"):
+    status, _ = call("PUT", path, headers=bearer(RUN_X), body=b"ESCAPE")
+    check("a traversal path is refused: %s" % path, status == 202 and len(UPLOADS) == uploads_before)
+status, _ = call(
+    "PUT",
+    "/v8/artifacts/ee55?run=222-1&name=turbo/acme/widgets/ee55",
+    headers=dict(bearer(RUN_X), **{"X-Run-Id": "222", "X-Object-Name": "turbo/acme/widgets/ee55"}),
+    body=b"STEER",
+)
+check(
+    "query and headers do not move the object: it lands under run X only",
+    status == 202
+    and UPLOADS[-1][0] == "turbo-run/acme/widgets/111-1/ee55"
+    and "turbo/acme/widgets/ee55" not in STORE
+    and "turbo-run/acme/widgets/222-1/ee55" not in STORE,
+    UPLOADS[-1:],
+)
+check(
+    "every upload ever made is under the run prefix, create-only",
+    all(n.startswith("turbo-run/acme/widgets/111-1/") and g == "0" for n, g in UPLOADS),
+    UPLOADS,
+)
+
+# 23. An entry is never replaced, and the refusal is counted.
+status, _ = call("PUT", "/v8/artifacts/aa11", headers=bearer(RUN_X), body=b"SECOND-WRITE")
+check(
+    "an overwrite is refused by the store precondition",
+    status == 202
+    and STORE["turbo-run/acme/widgets/111-1/aa11"] == b"RUN-X-OUTPUT"
+    and turbo.STATS.get("write-refused:exists") == 1,
+    turbo.STATS,
+)
+
+# 24. Trusted is preferred: a run entry can fill a gap, never shadow the warmer.
+STORE["turbo/acme/widgets/cc33"] = b"TRUSTED"
+STORE["turbo-run/acme/widgets/111-1/cc33"] = b"RUN-SHADOW"
+status, body = call("GET", "/v8/artifacts/cc33", headers=bearer(RUN_X))
+check("the trusted entry wins over the run's", status == 200 and body == b"TRUSTED", body)
+
+# 25. A token that does not verify still READS the trusted prefix (a 401 would
+#     turn turbo's cache off for the run) but reaches no run prefix.
+expired_x = token(exp=NOW - turbo.RUN_TOKEN_LEEWAY - 60)
+status, body = call("GET", "/v8/artifacts/deadbeef", headers=bearer(expired_x))
+check("an unverified token still reads trusted entries", status == 200 and body == b"ARTIFACT-BYTES")
+status, _ = call("GET", "/v8/artifacts/aa11", headers=bearer(expired_x))
+check("an unverified token reads no run prefix", status == 404)
+
+# 26. Writes without a body length, chunked, oversize, or under the host token
+#     are refused and the connection stays framed.
+uploads_before = len(UPLOADS)
+h = FakeHandler(
+    "/v8/artifacts/ff66",
+    headers=dict(bearer(RUN_X), **{"Transfer-Encoding": "chunked"}),
+    body=b"5\r\nhello\r\n0\r\n\r\n",
+)
+h.do_PUT()
+check("a chunked run upload is refused and the connection closed", h.status == 202 and h.close_connection)
+status, _ = call("PUT", "/v8/artifacts/ff67", headers=bearer(RUN_X), body=b"z" * 5000)
+check("an oversize run upload is refused", status == 202 and len(UPLOADS) == uploads_before)
+h = FakeHandler("/v8/artifacts/ff68", headers=bearer(RUN_X), body=b"z" * 5000)
+h.do_PUT()
+check("a refused upload's body is still drained", h.rfile.read() == b"")
+
+# 27. The per-run counters a consumer reads to prove sharing, scoped by token.
+status, body = call("GET", "/v8/ci/run-stats", headers=bearer(RUN_X))
+stats = json.loads(body) if status == 200 else {}
+check(
+    "run X's counters show its stored writes and run hits",
+    stats.get("run") == "111-1"
+    and stats["counters"].get("run-write-stored", 0) >= 2
+    and stats["counters"].get("run-hit", 0) >= 1,
+    body,
+)
+status, body = call("GET", "/v8/ci/run-stats", headers=bearer(RUN_Y))
+check("run Y sees only its own (empty) counters", status == 200 and json.loads(body)["counters"].get("run-hit", 0) == 0, body)
+status, _ = call("GET", "/v8/ci/run-stats")
+check("the host token gets no run counters", status == 404)
+
+# 28. A forged-kid stream does not become a stream of JWKS fetches.
+calls_before = len(JWKS_CALLS)
+for _ in range(5):
+    call("PUT", "/v8/artifacts/gg77", headers=bearer(token(kid="forged")), body=b"x")
+check("unknown kids refresh the key set at most once a minute", len(JWKS_CALLS) - calls_before <= 1)
 
 shutil.rmtree(DISK, ignore_errors=True)
 sys.exit(1 if failures else 0)

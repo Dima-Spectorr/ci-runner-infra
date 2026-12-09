@@ -632,6 +632,9 @@ locals {
   # Trust: identical to a pull request's read. Same server file (digest-checked
   # like every staged script), same prefix, same write-once store that only this
   # identity can create objects in. The server discards every PUT, so it adds no
+  # write path: its run overlay is on only where CI_TURBO_RUN_PREFIX/_AUDIENCE/
+  # _REPOSITORY are set, and this step sets none of them — keep it that way, a
+  # warm is not a pull-request run and has no run namespace to share. So no
   # write path — the build step's only one is the metadata-server token the
   # header above already accepts. Bound to 127.0.0.1, so nothing else on the
   # Cloud Build network can reach it. Replaying means one bad stored artifact can

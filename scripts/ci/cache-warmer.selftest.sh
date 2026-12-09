@@ -397,6 +397,9 @@ has_config_under_the_cliff() { # <file>
   matches "$code" 'server_sha  = filesha256\(' || return 1
   matches "$code" '\$\{local\.server_sha\}  \$\{local\.staged_dir\}/turbo-cache-server\.py. \| sha256sum -c - >/dev/null \|\| exit 1' || return 1
   [ "$(printf '%s\n' "$code" | grep -c 'sha256sum -c -')" -eq 4 ] || return 1
+  # The server's run overlay stays OFF in the warm: none of its settings is
+  # passed, so the warm's server writes nothing anywhere.
+  ! matches "$code" 'CI_TURBO_RUN_' || return 1
   matches "$code" 'condition     = local\.build_config_bytes < [0-9]+' || return 1
   # And the big script reaches the config exactly once. Twice is the 199 KB
   # config that never ran.

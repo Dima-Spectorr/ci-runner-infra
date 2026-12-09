@@ -68,6 +68,22 @@ resource "google_storage_bucket" "cache" {
     }
   }
 
+  # THE RUN OVERLAY'S BOUND. `turbo-run/<owner>/<repo>/<run>-<attempt>/` holds
+  # what one workflow run's shards shared with each other (host-pool
+  # turbo-cache-server.py). Nothing reads a run's entries after the run ends (a
+  # re-run is a new attempt with its own prefix), so two days is the longest run
+  # with a wide margin, and everything older is deleted — pull-request output never outlives that, whatever the
+  # snapshot age above is set to.
+  lifecycle_rule {
+    condition {
+      age            = 2
+      matches_prefix = ["turbo-run/"]
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
   # OFF, and NOT the default. Soft delete retains every deleted object for its
   # retention window, which would keep a snapshot readable — and billable —
   # past the age bound above, defeating the one control this bucket has. It is
