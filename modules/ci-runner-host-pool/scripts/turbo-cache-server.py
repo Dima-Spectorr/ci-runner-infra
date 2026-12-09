@@ -68,8 +68,9 @@ store (IntegrateIT #30339):
 
   * A PUT is STORED only when its bearer is a GitHub Actions OIDC token that
     verifies — RS256 against GitHub's published keys, the issuer, the audience
-    this host was configured with, the time window, and `repository` equal to
-    the repository this host serves. The object name is
+    this host was configured with, the time window (60 s clock skew, no more),
+    `repository` equal to the repository this host serves, and `event_name` in
+    the configured allow-list (never pull_request_target or workflow_run). The object name is
     `<run prefix><run_id>-<run_attempt>/<hash>`, built from the token's signed
     claims and nothing the client chose, and it is created with
     ifGenerationMatch=0 so an existing entry is never replaced.
@@ -143,15 +144,28 @@ OIDC_JWKS_URL = OIDC_ISSUER + "/.well-known/jwks"
 RUN_PREFIX = os.environ.get("CI_TURBO_RUN_PREFIX", "").strip()
 RUN_AUDIENCE = os.environ.get("CI_TURBO_RUN_AUDIENCE", "").strip()
 RUN_REPOSITORY = os.environ.get("CI_TURBO_RUN_REPOSITORY", "").strip().lower()
-# How long after `exp` a token is still honoured. A GitHub OIDC token lives for
-# minutes, but turbo reads TURBO_TOKEN once at start and cannot re-mint it, so
-# a strict `exp` would stop sharing a few minutes into every shard. What a late
-# token can do is bounded by the token itself: it names one run, it can only
-# create (never replace) entries under that run's prefix, and those entries are
-# deleted after two days. The default is GitHub's maximum job duration.
-RUN_TOKEN_LEEWAY = int(os.environ.get("CI_TURBO_RUN_TOKEN_LEEWAY_SECONDS", "21600"))
-# Clock skew allowed on `nbf`/`iat` in the future direction.
+# `exp` is honoured with clock-skew leeway only, and that is not configurable:
+# a longer window is a leaked token replayable for that long. A consumer mints a
+# FRESH token immediately before each step that uses it. A step that outlives
+# the token simply stops getting stored writes for its tail — its reads of the
+# trusted prefix still work (an unverified token reads like any slot) — and the
+# expiry is never extended to cover it.
 CLOCK_SKEW = 60
+RUN_TOKEN_LEEWAY = CLOCK_SKEW
+# The workflow events whose runs may use the overlay. A token's `event_name`
+# must be in this list or the request is read-only ("event-not-allowed").
+# `pull_request_target` and `workflow_run` are excluded by design: both run with
+# the BASE repository's privileges while commonly executing untrusted code, so a
+# write there could poison that privileged run's own later jobs through its run
+# prefix. The host pool passes this list from a module variable that refuses
+# those two; an empty or absent setting means this safe default, never "any".
+DEFAULT_RUN_EVENTS = "pull_request,push,merge_group,workflow_dispatch,schedule"
+_NEVER_EVENTS = {"pull_request_target", "workflow_run"}
+RUN_EVENTS = frozenset(
+    e.strip()
+    for e in (os.environ.get("CI_TURBO_RUN_EVENTS", "").strip() or DEFAULT_RUN_EVENTS).split(",")
+    if e.strip() and e.strip() not in _NEVER_EVENTS
+)
 RUN_PREFIX_RE = re.compile(r"^turbo-run/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/$")
 RUN_ENABLED = bool(
     RUN_PREFIX_RE.match(RUN_PREFIX) and RUN_AUDIENCE and "/" in RUN_REPOSITORY
@@ -325,6 +339,9 @@ def verify_run_token(token, now=None):
     repo = claims.get("repository")
     if not isinstance(repo, str) or repo.lower() != RUN_REPOSITORY:
         return None, "wrong-repository"
+    event = claims.get("event_name")
+    if not isinstance(event, str) or event not in RUN_EVENTS:
+        return None, "event-not-allowed"
     run_id, attempt = claims.get("run_id"), claims.get("run_attempt")
     if not isinstance(run_id, str) or not RUN_NUM_RE.match(run_id):
         return None, "bad-run-id"
@@ -760,7 +777,7 @@ class Handler(BaseHTTPRequestHandler):
         """("host", None) | ("run", run_key) | ("unverified-run", reason) | ("refused", reason).
 
         Computed once per request. "unverified-run" is an OIDC-shaped token that
-        did not verify (expired past the leeway, JWKS unreachable, wrong repo):
+        did not verify (expired, JWKS unreachable, wrong repo, event not allowed):
         it reads the trusted prefix like any slot — a 401 would make turbo turn
         the cache off for the whole run — and it reaches no run prefix.
         """
@@ -972,8 +989,8 @@ def main():
     )
     if RUN_ENABLED:
         sys.stderr.write(
-            "[ci-turbo-cache] run overlay ON: OIDC-verified writes for %s go to gs://%s/%s<run>/\n"
-            % (RUN_REPOSITORY, BUCKET, RUN_PREFIX)
+            "[ci-turbo-cache] run overlay ON: OIDC-verified writes for %s (events %s) go to gs://%s/%s<run>/\n"
+            % (RUN_REPOSITORY, ",".join(sorted(RUN_EVENTS)), BUCKET, RUN_PREFIX)
         )
     elif RUN_PREFIX or RUN_AUDIENCE or RUN_REPOSITORY:
         # Half-configured is a mistake, not a choice: say so rather than

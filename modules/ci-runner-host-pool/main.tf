@@ -662,6 +662,7 @@ resource "google_compute_instance_template" "host" {
     "ci-turbo-run-prefix"     = local.turbo_bucket == "" ? "" : local.turbo_run_prefix
     "ci-turbo-run-audience"   = local.turbo_bucket == "" ? "" : local.turbo_run_audience
     "ci-turbo-run-repository" = local.turbo_bucket == "" ? "" : local.turbo_run_repository
+    "ci-turbo-run-events"     = local.turbo_bucket == "" ? "" : join(",", var.turbo_run_allowed_events)
 
     # Registry hosts a job container may be pulled from as the JOB identity, on
     # TOP of this host's own region and the Container Registry hosts, which the

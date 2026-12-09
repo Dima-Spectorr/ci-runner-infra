@@ -177,6 +177,8 @@ TURBO_MAX_ARTIFACT=$(md "instance/attributes/ci-turbo-max-artifact-bytes")
 TURBO_RUN_PREFIX=$(md "instance/attributes/ci-turbo-run-prefix")
 TURBO_RUN_AUDIENCE=$(md "instance/attributes/ci-turbo-run-audience")
 TURBO_RUN_REPOSITORY=$(md "instance/attributes/ci-turbo-run-repository")
+# Workflow events allowed to use the overlay; empty = the server's safe default.
+TURBO_RUN_EVENTS=$(md "instance/attributes/ci-turbo-run-events")
 HOSTNAME_SHORT=$(md "instance/name")
 # A UTILITY host (#1635, docs/adr-utility-host.md): one always-on host whose
 # slots serve DIFFERENT repositories, one repository per slot. All four keys are
@@ -976,6 +978,7 @@ Environment=CI_TURBO_MAX_ARTIFACT_BYTES=$TURBO_MAX_ARTIFACT
 Environment=CI_TURBO_RUN_PREFIX=$TURBO_RUN_PREFIX
 Environment=CI_TURBO_RUN_AUDIENCE=$TURBO_RUN_AUDIENCE
 Environment=CI_TURBO_RUN_REPOSITORY=$TURBO_RUN_REPOSITORY
+Environment=CI_TURBO_RUN_EVENTS=$TURBO_RUN_EVENTS
 # Every slot has its own network namespace and therefore its own loopback, so a
 # server bound to 127.0.0.1 in the host namespace is reachable from none of
 # them. It binds every address — including each slot's gateway — and

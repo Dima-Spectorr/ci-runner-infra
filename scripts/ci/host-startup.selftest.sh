@@ -1978,6 +1978,7 @@ has_turbo_cache() { # <file>
   matches "$code" '^Environment=CI_TURBO_RUN_PREFIX=\$TURBO_RUN_PREFIX$' || return 1
   matches "$code" '^Environment=CI_TURBO_RUN_AUDIENCE=\$TURBO_RUN_AUDIENCE$' || return 1
   matches "$code" '^Environment=CI_TURBO_RUN_REPOSITORY=\$TURBO_RUN_REPOSITORY$' || return 1
+  matches "$code" '^Environment=CI_TURBO_RUN_EVENTS=\$TURBO_RUN_EVENTS$' || return 1
   matches "$code" 'TURBO_RUN_PREFIX=\$\(md "instance/attributes/ci-turbo-run-prefix"\)' || return 1
 
   # 4. Nothing off this host reaches it.

@@ -495,6 +495,7 @@ def token(run_id="111", attempt="1", key=(N, D), alg="RS256", kid="k1", **over):
         "repository": "acme/widgets",
         "run_id": run_id,
         "run_attempt": attempt,
+        "event_name": "pull_request",
         "iat": NOW - 10,
         "nbf": NOW - 10,
         "exp": NOW + 300,
@@ -567,8 +568,19 @@ for label, hdrs in [
 uploads_before, store_before = len(UPLOADS), dict(STORE)
 tampered = RUN_X.split(".")
 tampered[1] = _b64(json.dumps({**json.loads(turbo._b64url(tampered[1])), "run_id": "222"}).encode())
+no_event = token()
+_parts = no_event.split(".")
+_claims = json.loads(turbo._b64url(_parts[1]))
+del _claims["event_name"]
+_body = _b64(json.dumps(_claims).encode())
+no_event = _parts[0] + "." + _body + "." + _b64(_sign((_parts[0] + "." + _body).encode(), N, D))
 bad_tokens = {
-    "expired past the leeway": token(exp=NOW - turbo.RUN_TOKEN_LEEWAY - 60),
+    "61 s past exp (leeway is 60 s clock skew only)": token(exp=NOW - 61),
+    "expired hours ago": token(exp=NOW - 6 * 3600),
+    "pull_request_target event": token(event_name="pull_request_target"),
+    "workflow_run event": token(event_name="workflow_run"),
+    "event not in the allow-list": token(event_name="issue_comment"),
+    "no event_name claim": no_event,
     "not yet valid": token(nbf=NOW + 3600),
     "wrong audience": token(aud="sts.amazonaws.com"),
     "wrong repository": token(repository="acme/other"),
@@ -593,9 +605,26 @@ check(
     "every refusal is counted with its reason",
     {"write-refused:expired", "write-refused:bad-audience", "write-refused:wrong-repository",
      "write-refused:bad-signature", "write-refused:bad-issuer", "write-refused:bad-alg",
-     "write-refused:unknown-kid", "write-refused:not-yet-valid", "write-refused:bad-run-id"} <= reasons,
+     "write-refused:unknown-kid", "write-refused:not-yet-valid", "write-refused:bad-run-id",
+     "write-refused:event-not-allowed"} <= reasons,
     sorted(reasons),
 )
+check(
+    "the leeway is clock skew only, and the never-events are never allowed",
+    turbo.RUN_TOKEN_LEEWAY == 60
+    and "pull_request_target" not in turbo.RUN_EVENTS
+    and "workflow_run" not in turbo.RUN_EVENTS
+    and {"pull_request", "push"} <= turbo.RUN_EVENTS,
+    (turbo.RUN_TOKEN_LEEWAY, sorted(turbo.RUN_EVENTS)),
+)
+# Every accepted event still works: push and schedule tokens store.
+for ev, h_ in (("push", "ab01"), ("schedule", "ab02")):
+    status, _ = call("PUT", "/v8/artifacts/" + h_, headers=bearer(token("333", "1", event_name=ev)), body=b"OK")
+    check("a %s run's upload is stored" % ev, "turbo-run/acme/widgets/333-1/" + h_ in STORE)
+# A pull_request_target token cannot READ a run prefix either.
+STORE["turbo-run/acme/widgets/111-1/ab03"] = b"PRIVILEGED-RUN"
+status, _ = call("GET", "/v8/artifacts/ab03", headers=bearer(token(event_name="pull_request_target")))
+check("a pull_request_target token reads no run prefix", status == 404)
 
 # 22. Nothing the client sends can steer the object name: not the path, not the
 #     query, not a header. The name comes from the signed claims alone.
@@ -619,7 +648,7 @@ check(
 )
 check(
     "every upload ever made is under the run prefix, create-only",
-    all(n.startswith("turbo-run/acme/widgets/111-1/") and g == "0" for n, g in UPLOADS),
+    all(n.startswith(("turbo-run/acme/widgets/111-1/", "turbo-run/acme/widgets/333-1/")) and g == "0" for n, g in UPLOADS),
     UPLOADS,
 )
 

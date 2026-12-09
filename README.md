@@ -565,8 +565,11 @@ that image a real answer is separate work, not a line in this one.
   `ci-turbo-cache` has its uploads stored under
   `turbo-run/<owner>/<repo>/<run_id>-<run_attempt>/`, named from the token's
   signed claims after the host verifies it (RS256 against GitHub's keys, issuer,
-  audience, time, `repository`), create-only, and reads them back on a trusted
-  miss. The trusted prefix is always read first and stays viewer-only; the
+  audience, `exp` with 60 s clock skew only, `repository`, and `event_name` in
+  `turbo_run_allowed_events` — never `pull_request_target`/`workflow_run`),
+  create-only, and reads them back on a trusted miss. A consumer mints a fresh
+  token immediately before each step that uses it; a step that outlives its
+  token loses stored writes for its tail, never its trusted reads. The trusted prefix is always read first and stays viewer-only; the
   host's write grant is `roles/storage.objectCreator` conditioned on
   `turbo-run/<owner>/<repo>/`; the bucket deletes `turbo-run/` after two days;
   a run artifact never enters the host's hash-keyed disk copy. Any other upload

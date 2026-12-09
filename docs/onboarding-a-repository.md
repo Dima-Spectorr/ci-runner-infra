@@ -273,22 +273,33 @@ Three things worth knowing before you look for a knob:
   permissions:
     id-token: write   # plus whatever the job already had
   steps:
-    - name: Run-scoped turbo cache token
-      uses: actions/github-script@<pinned sha>
-      with:
-        script: |
-          const t = await core.getIDToken('ci-turbo-cache');
-          core.setSecret(t);
-          core.exportVariable('TURBO_TOKEN', t);
-    - run: npx turbo run test --filter=...
+    # Mint the token INSIDE the step that runs turbo, immediately before it —
+    # never once per job and exported for later steps.
+    - run: |
+        TURBO_TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ci-turbo-cache" | jq -r .value)
+        echo "::add-mask::$TURBO_TOKEN"
+        export TURBO_TOKEN
+        npx turbo run test --filter=...
   ```
 
+  **Mint a fresh token immediately before EACH step that uses it.** The host
+  honours `exp` with 60 s of clock skew and nothing more, so a leaked token is
+  not replayable for hours. GitHub's OIDC tokens are short-lived and turbo
+  reads `TURBO_TOKEN` once, so a single step that outlives its token simply
+  stops getting **stored writes** for the tail of that step — its reads of the
+  trusted prefix keep working, and nothing fails. The expiry is never extended
+  to cover a long step; split the step or accept the tail.
+
   The token is checked on the host — RS256 against GitHub's published keys,
-  issuer, audience, time window and `repository` equal to the repository the
-  pool serves — and the object name is built from its signed `run_id` and
-  `run_attempt`, nothing your job sends. An invalid or missing token is the
-  old behaviour: uploads are drained and discarded with a `202`, never an
-  error. A re-run is a new attempt and starts its own namespace. Entries are
+  issuer, audience, time window, `repository` equal to the repository the pool
+  serves, and `event_name` in the pool's `turbo_run_allowed_events` (default
+  `pull_request`, `push`, `merge_group`, `workflow_dispatch`, `schedule`;
+  `pull_request_target` and `workflow_run` can never be allowed — they run
+  privileged while often executing untrusted code) — and the object name is
+  built from its signed `run_id` and `run_attempt`, nothing your job sends. An
+  invalid, expired, missing or not-allowed-event token is the old behaviour:
+  uploads are drained and discarded with a `202`, never an error. A re-run is a new attempt and starts its own namespace. Entries are
   create-only and the bucket deletes them after two days. To prove sharing,
   `curl -H "Authorization: Bearer $TURBO_TOKEN" "$TURBO_API/v8/ci/run-stats"`
   returns your run's own `run-write-stored` / `run-hit` / `write-refused:<reason>`
