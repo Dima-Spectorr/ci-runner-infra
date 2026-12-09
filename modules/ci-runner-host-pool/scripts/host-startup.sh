@@ -171,6 +171,14 @@ TURBO_PREFIX=$(md "instance/attributes/ci-turbo-prefix")
 TURBO_PORT=$(md "instance/attributes/ci-turbo-port")
 TURBO_DISK_BUDGET=$(md "instance/attributes/ci-turbo-disk-budget-bytes")
 TURBO_MAX_ARTIFACT=$(md "instance/attributes/ci-turbo-max-artifact-bytes")
+# The run overlay (turbo-cache-server.py header): where OIDC-verified writes of
+# ONE run go, the token audience, and the repository a token must name. All
+# three empty on an older template = the server stays read-only.
+TURBO_RUN_PREFIX=$(md "instance/attributes/ci-turbo-run-prefix")
+TURBO_RUN_AUDIENCE=$(md "instance/attributes/ci-turbo-run-audience")
+TURBO_RUN_REPOSITORY=$(md "instance/attributes/ci-turbo-run-repository")
+# Workflow events allowed to use the overlay; empty = the server's safe default.
+TURBO_RUN_EVENTS=$(md "instance/attributes/ci-turbo-run-events")
 HOSTNAME_SHORT=$(md "instance/name")
 # A UTILITY host (#1635, docs/adr-utility-host.md): one always-on host whose
 # slots serve DIFFERENT repositories, one repository per slot. All four keys are
@@ -918,7 +926,9 @@ EOF
 # READ-ONLY, and that is not a stage on the way to something else — see the
 # header of turbo-cache-server.py. A host runs pull-request code; a cache that
 # job code could write is one pull request handing the next build a tarball that
-# is unpacked into its output tree and treated as its own result.
+# is unpacked into its output tree and treated as its own result. The one write
+# it takes is the run overlay's: a verified run's OWN entries, in `turbo-run/`,
+# which no other run and never the trusted prefix sees.
 #
 # Fails OPEN. Every failure here costs cache hits and nothing else, and a host
 # that refused to register over a cache would turn a speed layer into an
@@ -963,6 +973,12 @@ Environment=CI_TURBO_PREFIX=$TURBO_PREFIX
 Environment=CI_TURBO_TOKEN=$tok
 Environment=CI_TURBO_DISK_BUDGET_BYTES=$TURBO_DISK_BUDGET
 Environment=CI_TURBO_MAX_ARTIFACT_BYTES=$TURBO_MAX_ARTIFACT
+# The run overlay: a PUT is stored only for a verified GitHub OIDC token of this
+# audience and repository, under this prefix + the token's own run. Empty = off.
+Environment=CI_TURBO_RUN_PREFIX=$TURBO_RUN_PREFIX
+Environment=CI_TURBO_RUN_AUDIENCE=$TURBO_RUN_AUDIENCE
+Environment=CI_TURBO_RUN_REPOSITORY=$TURBO_RUN_REPOSITORY
+Environment=CI_TURBO_RUN_EVENTS=$TURBO_RUN_EVENTS
 # Every slot has its own network namespace and therefore its own loopback, so a
 # server bound to 127.0.0.1 in the host namespace is reachable from none of
 # them. It binds every address — including each slot's gateway — and

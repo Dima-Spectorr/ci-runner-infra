@@ -79,7 +79,7 @@ or start from this minimum:
 
 ```hcl
 module "ci_runner_network" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-network?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-network?ref=v5.171.0"
 
   project_id         = var.project_id
   network            = var.network
@@ -88,7 +88,7 @@ module "ci_runner_network" {
 }
 
 module "ci_runner_identity" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-identity?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-identity?ref=v5.171.0"
 
   project_id        = var.project_id
   name              = var.pool_name
@@ -97,7 +97,7 @@ module "ci_runner_identity" {
 }
 
 module "ci_runner_pool" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.171.0"
 
   project_id = var.project_id
   region     = var.region
@@ -176,7 +176,7 @@ nightly, from your default branch.
 
 ```hcl
 module "ci_cache_warmer" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-cache-warmer?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-cache-warmer?ref=v5.171.0"
 
   project_id   = var.project_id
   region       = var.region
@@ -260,6 +260,51 @@ Three things worth knowing before you look for a knob:
   **default branch**, by an identity that never runs pull-request code — the
   same `ci-runner-cache-warmer` that publishes your dependency snapshot. One
   module fills both caches; if you added it above, this one is already warm.
+* **The shards of ONE run can share with each other — opt in per job with an
+  OIDC token.** The trusted store only holds what the default branch built, so a
+  pull request's own changed packages are rebuilt by every test shard. A job
+  that presents a GitHub Actions OIDC token for the audience `ci-turbo-cache` as
+  its `TURBO_TOKEN` has its uploads **stored** under
+  `turbo-run/<owner>/<repo>/<run_id>-<run_attempt>/` and reads them back on a
+  trusted miss — only its own run's, never another run's, never the trusted
+  prefix. Everything else about the cache is unchanged.
+
+  ```yaml
+  permissions:
+    id-token: write   # plus whatever the job already had
+  steps:
+    # Mint the token INSIDE the step that runs turbo, immediately before it —
+    # never once per job and exported for later steps.
+    - run: |
+        TURBO_TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ci-turbo-cache" | jq -r .value)
+        echo "::add-mask::$TURBO_TOKEN"
+        export TURBO_TOKEN
+        npx turbo run test --filter=...
+  ```
+
+  **Mint a fresh token immediately before EACH step that uses it.** The host
+  honours `exp` with 60 s of clock skew and nothing more, so a leaked token is
+  not replayable for hours. GitHub's OIDC tokens are short-lived and turbo
+  reads `TURBO_TOKEN` once, so a single step that outlives its token simply
+  stops getting **stored writes** for the tail of that step — its reads of the
+  trusted prefix keep working, and nothing fails. The expiry is never extended
+  to cover a long step; split the step or accept the tail.
+
+  The token is checked on the host — RS256 against GitHub's published keys,
+  issuer, audience, time window, `repository` equal to the repository the pool
+  serves, and `event_name` in the pool's `turbo_run_allowed_events` (default
+  `pull_request`, `push`, `merge_group`, `workflow_dispatch`, `schedule`;
+  `pull_request_target` and `workflow_run` can never be allowed — they run
+  privileged while often executing untrusted code) — and the object name is
+  built from its signed `run_id` and `run_attempt`, nothing your job sends. An
+  invalid, expired, missing or not-allowed-event token is the old behaviour:
+  uploads are drained and discarded with a `202`, never an error. A re-run is a new attempt and starts its own namespace. Entries are
+  create-only and the bucket deletes them after two days. To prove sharing,
+  `curl -H "Authorization: Bearer $TURBO_TOKEN" "$TURBO_API/v8/ci/run-stats"`
+  returns your run's own `run-write-stored` / `run-hit` / `write-refused:<reason>`
+  counters; the host's journal carries one `event=` line per request, tagged
+  with the run.
 * **Nothing about it can fail your job.** A server that does not start, a bucket
   that cannot be read, an artifact over the size bound: every one of them is a
   cache miss and a task that builds normally. The host logs the verdict.
@@ -465,7 +510,7 @@ later apply:
 
 ```hcl
 module "ci_runner_apply_trigger" {
-  source = "git::https://github.com/<owner>/ci-runner-infra.git//modules/ci-runner-apply-trigger?ref=v5.170.0"
+  source = "git::https://github.com/<owner>/ci-runner-infra.git//modules/ci-runner-apply-trigger?ref=v5.171.0"
 
   project_id     = var.project_id
   region         = var.region
@@ -602,7 +647,7 @@ module "ci_runner_pool" {           # the Linux CI pool from step 1, unchanged
 }
 
 module "ci_runner_pool_mq" {        # the Linux merge-queue pool
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.171.0"
   # …every argument of the CI pool, with three differences:
   name              = "${var.pool_name}-mq"
   manage_controller = false
@@ -617,7 +662,7 @@ module "ci_runner_pool_mq" {        # the Linux merge-queue pool
 }
 
 module "ci_runner_controller" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-controller?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-controller?ref=v5.171.0"
 
   name  = "${var.pool_name}-controller"
   pools = [
@@ -1008,7 +1053,7 @@ instantiations with their own names, MIGs, controllers and labels.
 
 ```hcl
 module "ci_runner_identity_win" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-identity?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-identity?ref=v5.171.0"
 
   project_id        = var.project_id
   name              = var.win_pool_name
@@ -1021,7 +1066,7 @@ module "ci_runner_identity_win" {
 }
 
 module "ci_runner_pool_win" {
-  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.170.0"
+  source = "git::https://github.com/Dima-Spectorr/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.171.0"
 
   # ... project_id, region, github_*, network, subnetwork and the three
   # identities exactly as the Linux pool above, from the _win modules ...

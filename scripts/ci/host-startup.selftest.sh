@@ -1973,6 +1973,14 @@ has_turbo_cache() { # <file>
   #    layer that silently does nothing.
   matches "$code" '^\$TURBO_ENV$' || return 1
 
+  # 3b. The run overlay's three settings reach the SERVER's unit, each from its
+  #     own metadata key. One lost is an overlay that is silently read-only.
+  matches "$code" '^Environment=CI_TURBO_RUN_PREFIX=\$TURBO_RUN_PREFIX$' || return 1
+  matches "$code" '^Environment=CI_TURBO_RUN_AUDIENCE=\$TURBO_RUN_AUDIENCE$' || return 1
+  matches "$code" '^Environment=CI_TURBO_RUN_REPOSITORY=\$TURBO_RUN_REPOSITORY$' || return 1
+  matches "$code" '^Environment=CI_TURBO_RUN_EVENTS=\$TURBO_RUN_EVENTS$' || return 1
+  matches "$code" 'TURBO_RUN_PREFIX=\$\(md "instance/attributes/ci-turbo-run-prefix"\)' || return 1
+
   # 4. Nothing off this host reaches it.
   matches "$joined" 'INPUT 1 -i "\$ifc" -p tcp --dport "\$TURBO_PORT" -j REJECT' || return 1
 
@@ -2611,6 +2619,7 @@ mutate "cache addressed on the slot loopback" 's@Environment=TURBO_API=http://%s
 mutate "cache variables never reach the unit" 's@^\$TURBO_ENV$@@'                                                       has_turbo_cache
 mutate "cache exposed to the network"     '/--dport "\$TURBO_PORT" -j REJECT/,+1d'                                      has_turbo_cache
 mutate "readiness probe dropped"          's@/v8/artifacts/status@/@'                                                   has_turbo_cache
+mutate "run overlay audience never reaches the server" '/^Environment=CI_TURBO_RUN_AUDIENCE=/d' has_turbo_cache
 mutate "a cold cache takes the host down" 's@start_turbo_cache || log@start_turbo_cache || die@'                        has_turbo_cache
 
 mutate "the TTL suffix silently ignored"    's@is not a duration@is close enough@'                                  has_pin_hold

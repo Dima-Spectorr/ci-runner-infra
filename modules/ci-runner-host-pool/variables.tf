@@ -1267,6 +1267,26 @@ variable "turbo_cache_max_artifact_bytes" {
   }
 }
 
+variable "turbo_run_allowed_events" {
+  description = <<-EOT
+    GitHub workflow events (the OIDC token's `event_name`) whose runs may use
+    the build cache's run overlay — store their own shards' artifacts under
+    `turbo-run/<owner>/<repo>/<run>/` and read them back. A token from any other
+    event is read-only, exactly as if it carried no token.
+
+    `pull_request_target` and `workflow_run` can never be listed: both run with
+    the base repository's privileges while commonly executing untrusted code, so
+    a write there could poison that privileged run's own later jobs.
+  EOT
+  type        = list(string)
+  default     = ["pull_request", "push", "merge_group", "workflow_dispatch", "schedule"]
+
+  validation {
+    condition     = length(var.turbo_run_allowed_events) > 0 && alltrue([for e in var.turbo_run_allowed_events : can(regex("^[a-z_]{1,40}$", e)) && !contains(["pull_request_target", "workflow_run"], e)])
+    error_message = "turbo_run_allowed_events must be a non-empty list of GitHub event names (lowercase letters and underscores) and may never include pull_request_target or workflow_run."
+  }
+}
+
 variable "shared_infra_id" {
   description = <<-EOT
     Identifier of the shared-infrastructure PAIR this pool belongs to — one

@@ -547,7 +547,11 @@ has_packer_gate_that_aborts() { # <file>
 # asserted here instead.
 has_read_only_cache_grant() { # <file>
   local code
-  code=$(code_of "$1")
+  # The run overlay's create grant is the one write a host holds, and it is
+  # asserted on its own below (has_run_overlay_create_grant): confined to
+  # `turbo-run/`, never the snapshot or the trusted turbo prefix. Everything
+  # ELSE in the file must still grant nothing that writes.
+  code=$(code_of "$1" | awk '/^resource "google_storage_bucket_iam_member" "host_creates_turbo_run"/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }')
   matches "$code" 'role[[:space:]]+= "roles/storage\.objectViewer"' || return 1
   # objectUser and objectAdmin both carry storage.objects.create and .delete. A
   # host that can create an object in this bucket can publish what the next host
@@ -564,6 +568,22 @@ has_read_only_cache_grant() { # <file>
   # and 403s, which the host logs as "no snapshot published yet".
   matches "$code" '^  cache_prefix = "cache/\$\{var\.name\}/"' || return 1
   matches "$code" '"ci-cache-prefix"' || return 1
+}
+
+# The run overlay's write (turbo-cache-server.py header). CREATE only — no
+# delete, so the storage service refuses an overwrite — and conditioned on the
+# run prefix, which is spelled once and is not the trusted `turbo/` prefix. A
+# grant that reached `turbo/` would let pull-request code publish the trusted
+# entries every later build replays.
+has_run_overlay_create_grant() { # <file>
+  local code blk
+  code=$(code_of "$1")
+  blk=$(printf '%s\n' "$code" | awk '/^resource "google_storage_bucket_iam_member" "host_creates_turbo_run"/ { on = 1 } on { print } on && /^}/ { on = 0 }')
+  [ -n "$blk" ] || return 1
+  matches "$blk" 'role[[:space:]]+= "roles/storage\.objectCreator"' || return 1
+  matches "$blk" 'expression[[:space:]]+= "resource\.name\.startsWith\(\\"projects/_/buckets/\$\{local\.turbo_bucket\}/objects/\$\{local\.turbo_run_prefix\}\\"\)"' || return 1
+  matches "$code" '^  turbo_run_prefix     = "turbo-run/\$\{var\.github_owner\}/\$\{var\.github_repo\}/"$' || return 1
+  matches "$code" '"ci-turbo-run-prefix"' || return 1
 }
 
 # The hydrate is bounded and every step inside it returns rather than aborting
@@ -1719,6 +1739,7 @@ run 'a cache failure never blocks registration'          has_fail_open          
 run 'a retired slot cache is removed before seeding'     has_retired_slot_prune    "$SCRIPT"
 run 'slot primary group is asserted'                     has_primary_group_assert  "$SCRIPT"
 run 'the host may read its own cache prefix and nothing else' has_read_only_cache_grant "$POOLTF"
+run 'the host may only CREATE, and only under turbo-run/' has_run_overlay_create_grant "$POOLTF"
 run 'the hydrate is bounded and fails open'              has_bounded_hydrate       "$SCRIPT"
 run 'a snapshot is inspected before it reaches the master' has_snapshot_inspection "$SCRIPT"
 run 'snapshot age comes from the service, not the name'  has_service_attested_age  "$SCRIPT"
@@ -1946,6 +1967,13 @@ mutate_file "$POOLTF" 'the grant stops being conditioned on the prefix' has_read
   's@^    expression  = "resource\.name\.startsWith.*$@    expression  = "true"@'
 mutate_file "$POOLTF" 'the prefix is written twice instead of once' has_read_only_cache_grant \
   's@^  cache_prefix = "cache/\$\{var\.name\}/"$@  cache_prefix = "cache/${var.github_repo}/"@'
+# The run overlay: the create grant must stay on `turbo-run/` and create-only.
+mutate_file "$POOLTF" 'the run-overlay write reaches the trusted turbo prefix' has_run_overlay_create_grant \
+  's@objects/\$\{local\.turbo_run_prefix\}@objects/${local.turbo_prefix}@'
+mutate_file "$POOLTF" 'the run-overlay write may replace entries' has_run_overlay_create_grant \
+  's@roles/storage\.objectCreator@roles/storage.objectUser@'
+mutate_file "$POOLTF" 'the run prefix is the trusted prefix' has_run_overlay_create_grant \
+  's@"turbo-run/\$\{var\.github_owner\}@"turbo/${var.github_owner}@'
 
 mutate 'the hydrate stops being bounded' has_bounded_hydrate \
   's@timeout "\$left" gzip@gzip@'
