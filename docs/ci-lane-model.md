@@ -9,6 +9,8 @@ It decides **how much** CI a diff deserves. It does not decide **where** that CI
 runs or what it shares — that is [`ci-pr-shared-infra.md`](ci-pr-shared-infra.md)
 (one host per pull request, one infrastructure stack on it), which is adopted
 *after* this document because it pins the set of jobs this one selects.
+Nor does it decide which tests run first inside the code lane; that is
+[`ci-tiered-model.md`](ci-tiered-model.md), whose T0 is this rule.
 
 Same argument as the Terraform module this repository already publishes: the
 lane rule was re-derived independently in four repositories with four different

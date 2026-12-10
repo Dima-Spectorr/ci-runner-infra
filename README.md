@@ -16,7 +16,7 @@ Consumers now reference this module by tag:
 
 ```hcl
 module "ci" {
-  source = "git::https://github.com/<org>/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.172.0"
+  source = "git::https://github.com/<org>/ci-runner-infra.git//modules/ci-runner-host-pool?ref=v5.173.0"
   # ...
 }
 ```
@@ -1292,6 +1292,14 @@ packer/ci-host-image.pkr.hcl     the golden image; repo-agnostic
 scripts/ci/image-vuln-verdict.sh what the image may ship with (unit-tested)
 docs/image-vuln-ignores.txt      the dated exceptions to that
 scripts/ci/lane-decision.sh      pure CI-lane rule (unit-tested)
+scripts/ci/select-tests.py       changed files -> the tests to run first (T1);
+                                 one adapter per language (unit-tested)
+scripts/ci/run-selection.py      runs a selection's targets with their runner
+scripts/ci/tiered-rollup.sh      when a tiered run adds up to green (unit-tested)
+.github/workflows/tiered-ci.yml  the reusable T0 -> T1 -> T2 workflow
+.github/workflows/selection-miss.yml
+                                 nightly: did a full run fail a test T1 skipped?
+scripts/ci/measure/              repo-agnostic PR CI cost collector + analyzer
 scripts/ci/                      self-tests
 docs/onboarding-a-repository.md  how to put a NEW repo on the fleet
 docs/github-app-permissions.md   the App's permissions: who grants each, how,
@@ -1314,6 +1322,9 @@ scripts/ci/egress-destinations.sh
 docs/egress-baselines/           that baseline, one file per project
 docs/ci-workflow-gates.md        those gates: rules, flags, how to adopt
 docs/ci-lane-model.md            the lane contract consumers adopt
+docs/ci-tiered-model.md          the tiered-CI contract: T1 impact before T2
+docs/ci-selection-record.md      the per-run selection record and the miss check
+docs/ci-measure.md               measuring a repository's PR CI cost
 docs/ci-pr-shared-infra.md       one host per workflow run, one infra stack
 .github/workflows/shared-infra-anchor.yml
                                  the anchor itself, published once — consumers
