@@ -71,6 +71,12 @@ python3 scripts/ci/measure/collect-pr-ci.py OWNER/REPO out/REPO-2026-W50 --days 
 python3 scripts/ci/measure/analyze-pr-ci.py out/REPO-2026-W50 --json out/REPO-2026-W50/report.json
 ```
 
+`.github/workflows/ci-measure.yml` does this every Monday for each repository
+in the `CI_MEASURE_REPOS` variable (space-separated `OWNER/REPO`), with the
+merge App's token. Each report lands in the run summary and in the
+`ci-measure` artifact (90 days). Run it by hand with `workflow_dispatch` and
+a `repos` input.
+
 Compare the `report.json` files week over week. The epic's before/after
 numbers are runner-hours per merged PR, the red + superseded share and
 time-to-first-red, and they must come from these scripts on both sides.
