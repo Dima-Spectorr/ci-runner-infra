@@ -1,6 +1,6 @@
 # Workflow gates a consuming repository copies in
 
-Six shell checks published from this repository, in the same shape and for
+Seven shell checks published from this repository, in the same shape and for
 the same reason as `check-merge-queue-single-step.sh`: the rule is written once
 where the fleet is defined, self-tested here, and copied into each consumer so
 it runs in that consumer's own required check.
@@ -11,16 +11,17 @@ it runs in that consumer's own required check.
 | `scripts/ci/check-action-pins.sh` | is every third-party action an immutable commit |
 | `scripts/ci/check-workflow-permissions.sh` | does a job say what it may do to the repository, or inherit it |
 | `scripts/ci/check-workflow-shell.sh` | does the shell INSIDE the YAML survive `bash -n` and shellcheck |
+| `scripts/ci/check-checkout-history.sh` | does a pool job that needs history take the commit graph, not every blob |
 | `scripts/ci/check-e2e-policy.sh` | does the browser suite report honestly, and fast |
 | `scripts/ci/check-generic-literals.sh` | does a customer, region or owner literal reach something copy-pasteable |
 
-All six address every finding by exact path, and all six carry `--selftest`
+All seven address every finding by exact path, and all seven carry `--selftest`
 fixtures that must run BEFORE the real check — a workflow gate that reads no
 workflow reports clean, and that vacuous pass is worse than no gate because it
 is believed.
 
-Four of them — the runner-policy, action-pin, workflow-shell and
-workflow-permissions gates — parse the workflow with PyYAML rather than
+Five of them — the runner-policy, action-pin, workflow-shell,
+workflow-permissions and checkout-history gates — parse the workflow with PyYAML rather than
 grepping it, because each one asks a question about the document's *structure*. The literals gate also reads
 `.yml`/`.yaml`, and deliberately does not parse them: its question is whether a
 value appears anywhere in a file somebody will copy, which is a question about
@@ -711,6 +712,101 @@ the rule RUNNER5 and PIN4 already follow.
 
 ---
 
+## `check-checkout-history.sh`
+
+```
+bash scripts/ci/check-checkout-history.sh [--selftest] [<file>...]
+```
+
+| id | Rule |
+|---|---|
+| `CHECKOUT0` | the file does not load, or the gate cannot run |
+| `CHECKOUT1` | an `actions/checkout` step (any ref) with `fetch-depth: 0` — integer or string — and no `filter:`, in a job that may run on a pool, or in a composite action |
+| `CHECKOUT2` | the depth or the filter of such a step is chosen by an expression — reported, not passed |
+
+The fix it asks for is one line:
+
+```yaml
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+```
+
+### Why the graph and not the blobs
+
+`fetch-depth: 0` is on this fleet for a good reason. `--affected`,
+`pnpm --filter "...[origin/main]"`, a merge base, a "did this pull request add
+it" diff — each of them walks the **commit graph**. None of them reads the
+contents of a file at a commit that is not checked out. A full clone downloads
+those contents anyway: every version of every file the repository has ever
+held, on every job, on every pull request.
+
+Measured on IntegrateIT (#1800): ~0.8 min of checkout per pool job, ~14k jobs
+over 500 pull requests — **~190 runner-hours, 7% of the pool**, spent
+transferring blobs nothing read. `filter: blob:none` keeps the whole graph, so
+every use above still works, and fetches file contents only for the tree that
+is checked out; a blob a later command does need is fetched on demand from the
+remote. entity-platform already runs `fetch-depth: 0` + `filter: blob:none` on
+every pool job.
+
+Any non-empty literal filter passes — `blob:none`, `tree:0`, a `blob:limit=` —
+because the filter is the point, and which one fits is the job's business. A
+shallow `fetch-depth: N` with N > 0, and the action's default depth of 1, pass
+too: they were never full history. `fetch-depth: "0"` is the same request as
+`0`, and a gate that only matched the integer would be bypassed by a pair of
+quotes.
+
+### Only where a pool may run it — and "hosted" means provably hosted
+
+A GitHub-hosted job's clone is not this fleet's cost, so a job whose `runs-on`
+is a literal hosted image is exempt. Hosted is decided by the same enumeration
+of GitHub's image labels `check-runner-policy.sh` uses, not by a prefix:
+`ubuntu-24.04-16core` is an organisation-chosen larger-runner name, shaped like
+a hosted label, and is a pool to this gate. A label list is a conjunction — the
+runner carries every label — so `[self-hosted, ubuntu-latest]` is a pool. A
+runner `group:` is an organisation's own runners and is a pool.
+
+An expression `runs-on` is UNPROVEN and checked, as RUNNER5 treats it. The one
+expression resolved is `${{ matrix.<key> }}` against a literal
+`strategy.matrix` and its `include:` entries, because a hosted OS matrix is the
+commonest shape in the fleet and failing it would be failing correct code. A
+matrix that is itself an expression (`fromJSON(...)`) cannot be resolved and is
+checked.
+
+A composite action under `.github/actions/**` has no `runs-on`: its steps run on
+whatever runner the calling job chose, which on this fleet is usually a pool. It
+is checked as one. A local action kept elsewhere is checked by passing its path.
+
+### The escape hatch names its job
+
+```
+# full-history-checkout(<job-id>, #<issue>): <what reads the old blobs>
+```
+
+A job that really does read old file contents across the whole history — a
+`git log -p`, a blame over every file, an archive of old trees — would pay for a
+partial clone in on-demand fetches, one round trip per blob, and should keep the
+full clone. It says so beside itself, in the shape `dynamic-runner-allowed`
+already established: the job id, because PyYAML has discarded comments by the
+time it yields a job and a bare marker could not be attributed to one; an issue,
+because this accepts a known cost and needs a place to be revisited; and a
+reason after the colon. In a composite action manifest the subject is the
+literal `composite`. A marker echoed inside a `run:` block is shell, not a
+comment, and declares nothing — the gate reads through the same comment view
+the runner-policy gate does.
+
+### What it cannot decide
+
+Whether a job needs history at all. A job with `fetch-depth: 0` that only lists
+the tree would be cheaper still at the default depth (catalog §4.5) — but
+whether its script walks the graph is a question about the script, and a gate
+that guessed would be wrong in the direction that breaks `--affected`. It also
+does not follow a remote reusable workflow: that file is checked in the
+repository that defines it, by this same gate.
+
+---
+
 ## `check-workflow-shell.sh`
 
 ```
@@ -929,7 +1025,7 @@ so the placeholder shape stays legible for free.
 
 ## Adopting them
 
-1. Copy the scripts into the consumer's `scripts/ci/` — the four workflow
+1. Copy the scripts into the consumer's `scripts/ci/` — the five workflow
    gates always, and `check-e2e-policy.sh` if the repository has (or is about to
    have) a browser suite.
 2. Wire the steps into the job behind the aggregate required check, **fixtures
@@ -952,6 +1048,10 @@ so the placeholder shape stays legible for free.
         run: bash scripts/ci/check-workflow-shell.sh --selftest
       - name: workflow shell
         run: bash scripts/ci/check-workflow-shell.sh
+      - name: checkout history self-test
+        run: bash scripts/ci/check-checkout-history.sh --selftest
+      - name: checkout history
+        run: bash scripts/ci/check-checkout-history.sh
       - name: e2e policy self-test
         run: bash scripts/ci/check-e2e-policy.sh --selftest
       - name: e2e policy

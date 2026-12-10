@@ -405,6 +405,19 @@ fails with `fatal: ... no merge base` — under `set -euo pipefail`, on every
 pull request. `--depth` deepens an existing shallow history; it does not
 reconnect two roots.
 
+When a job genuinely needs the whole graph — `--affected`, `pnpm --filter
+"...[origin/main]"`, a merge base against a moving base — keep `fetch-depth: 0`
+and add `filter: blob:none`. The graph is complete, so every one of those still
+works; only file contents outside the checked-out tree are skipped, and a blob a
+later command does read is fetched on demand. IntegrateIT paid ~0.8 min of full
+clone per pool job, ~14k jobs over 500 pull requests: ~190 runner-hours, 7% of
+the pool (#1800). entity-platform already runs the partial clone.
+
+**Shipped:** `scripts/ci/check-checkout-history.sh` — CHECKOUT1 a
+`fetch-depth: 0` checkout with no `filter:` on a job that may run on a pool,
+CHECKOUT2 a depth or filter chosen by an expression, undecided and never a pass.
+See [`ci-workflow-gates.md`](ci-workflow-gates.md).
+
 ---
 
 ## 5. Reliability tier — red and hung checks are pure waste
