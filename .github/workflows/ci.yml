@@ -830,6 +830,11 @@ jobs:
         run: bash scripts/ci/merge-lane-decision.selftest.sh
       - name: merge-lane structural self-test
         run: bash scripts/ci/merge-lane.selftest.sh
+      # The merged-result check (#1820): its decisions, its git mechanics on a
+      # real repository (green alone, red together, timeout, conflict), and the
+      # container boundary that keeps the merge token away from pull request code.
+      - name: merge-lane merged-result self-test
+        run: bash scripts/ci/merge-lane-merged-result.selftest.sh
       # Every reusable workflow that checks out its own scripts resolves the
       # commit from the caller's `uses:` line in an inline step; this runs that
       # exact block against a stub API for each one, and fails any reusable

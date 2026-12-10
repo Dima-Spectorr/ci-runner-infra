@@ -31,6 +31,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FETCH="$HERE/merge-lane-fetch.sh"
 DRIVER="$HERE/merge-lane.sh"
 DECISION="$HERE/merge-lane-decision.sh"
+MERGED_RESULT="$HERE/merge-lane-merged-result.sh"
 
 PASS=0
 FAIL=0
@@ -41,7 +42,7 @@ bad() {
   printf 'FAIL: %s\n' "$1"
 }
 
-for f in "$FETCH" "$DRIVER" "$DECISION"; do
+for f in "$FETCH" "$DRIVER" "$DECISION" "$MERGED_RESULT"; do
   [ -f "$f" ] || {
     printf 'FAIL: missing %s — every check below would be vacuous\n' "$f"
     exit 1
@@ -754,11 +755,11 @@ lane_run() { # <scripts-dir> <fetch-concurrency> <tag>
     | sed 's/[0-9]* API call(s) spent/N API call(s) spent/; s/so far: [0-9]*)/so far: N)/' >"$out/log.decided"
 }
 
-scripts_copy() { # <tag> -> a directory holding the three scripts the driver needs
+scripts_copy() { # <tag> -> a directory holding the four scripts the driver needs
   local dir="$WORK/scripts.$1"
   rm -rf "$dir"
   mkdir "$dir"
-  cp "$DRIVER" "$DECISION" "$FETCH" "$dir/"
+  cp "$DRIVER" "$DECISION" "$FETCH" "$MERGED_RESULT" "$dir/"
   printf '%s' "$dir"
 }
 
@@ -1824,7 +1825,7 @@ e2e_mutant "every recording stops matching part-way" merge-lane-fetch.sh \
 e2e_mutant "the fetch phase never starts" merge-lane.sh \
   's|^  \[ "\$jobs" -gt 1 \] \|\| return 0$|  return 0|' e2e-every-head-fetched
 e2e_mutant "the run leaves its temporary directory behind" merge-lane.sh \
-  "s|^trap 'lane_fetch_kill; rm -rf \"\\\$LANE_TMP\"' EXIT\$|trap 'lane_fetch_kill' EXIT|" e2e-nothing-left-behind
+  "s|^trap 'lane_fetch_kill; chmod -R u+rwX \"\\\$LANE_TMP\" 2>/dev/null [|][|] true; rm -rf \"\\\$LANE_TMP\" 2>/dev/null [|][|] true' EXIT\$|trap 'lane_fetch_kill' EXIT|" e2e-nothing-left-behind
 e2e_mutant "a dry run acts" merge-lane.sh \
   's|^  if \[ "\$DRY_RUN" = "true" \]; then$|  if false; then|' e2e-no-write-in-a-dry-run
 

@@ -480,6 +480,49 @@ on:
         required: false
         default: ''
         type: string
+      merged-result-check:
+        description: >-
+          A shell command (run with `sh -c`) the lane runs on the MERGED RESULT
+          of a candidate whose base moved since its CI ran: the base tip as it
+          is now, with the candidate merged in. Only on a base that does NOT
+          require branches to be up to date. Green merges as before; red or out
+          of time updates the branch instead (`update:behind`) so its own CI
+          re-runs. Runs inside a container of `merged-result-image`, never in
+          the lane's own process, and gets MERGED_RESULT_BASE (the fork point:
+          diff against it for everything the candidate and the commits it is
+          behind touched), MERGED_RESULT_TIP, MERGED_RESULT_HEAD and
+          MERGED_RESULT_PR. Keep it to compile-level checks of what changed;
+          it runs inside the lane's lock. Empty (the default) turns it off and
+          makes no extra read. See docs/merge-lane.md, "The merged-result check".
+        required: false
+        default: ''
+        type: string
+      merged-result-image:
+        description: >-
+          The container image `merged-result-check` runs in. Required when the
+          check is declared: with it unset, every candidate the check would run
+          for is held, never merged unchecked. Pin it by digest.
+        required: false
+        default: ''
+        type: string
+      merged-result-timeout-seconds:
+        description: >-
+          How long `merged-result-check` may run, image pull included. Out of
+          time is `update:behind`, never a merge. Capped at 600. A check is
+          started only if it, a two-minute fetch allowance and the kill grace
+          still fit in 720 seconds of the run; otherwise the candidate waits for
+          the next pass.
+        required: false
+        default: '300'
+        type: string
+      merged-result-mode:
+        description: >-
+          `enforce` (the default) acts on the result. `report` runs the check
+          and logs what enforce would have done, and merges exactly as before:
+          the way to measure its cost and catch rate before trusting it.
+        required: false
+        default: 'enforce'
+        type: string
       priority-label-prefix:
         description: >-
           Labels beginning with this prefix carry a number that orders the lane,
@@ -759,6 +802,15 @@ jobs:
           PIN_BUMP_ACTOR: ${{ inputs.pin-bump-actor }}
           PIN_BUMP_REPO: ${{ inputs.pin-bump-repo }}
           NUMBERED_PATHS_INPUT: ${{ inputs.numbered-paths }}
+          MERGED_RESULT_CHECK: ${{ inputs.merged-result-check }}
+          MERGED_RESULT_IMAGE: ${{ inputs.merged-result-image }}
+          MERGED_RESULT_TIMEOUT: ${{ inputs.merged-result-timeout-seconds }}
+          MERGED_RESULT_MODE: ${{ inputs.merged-result-mode }}
+          # The job's own token (contents: read, actions: write): fetches the
+          # tip and the head for the merged-result check. Handed to git through
+          # the environment, never to the container, and removed from every
+          # other git call's environment.
+          MERGED_RESULT_READ_TOKEN: ${{ github.token }}
           PRIORITY_PREFIX: ${{ inputs.priority-label-prefix }}
           BASE_HEALTH_GRACE: ${{ inputs.base-health-grace-seconds }}
           BASE_HEALTH_MAX_STALENESS: ${{ inputs.base-health-max-staleness-seconds }}

@@ -777,7 +777,9 @@ says_it_once_across_subshells() {
   local code
   code=$(code_of "$1")
   matches "$code" 'LANE_TMP="\$\(mktemp -d\)"' || return 1
-  matches "$code" "trap 'lane_fetch_kill; rm -rf \"\\\$LANE_TMP\"' EXIT" || return 1
+  # The removal is guarded (#1820): the merged-result check can leave files a
+  # failed chmod or rm would otherwise turn into the run's exit status.
+  matches "$code" "trap 'lane_fetch_kill; chmod -R u\\+rwX \"\\\$LANE_TMP\" 2>/dev/null \\|\\| true; rm -rf \"\\\$LANE_TMP\" 2>/dev/null \\|\\| true' EXIT" || return 1
   matches "$code" 'STATUS_WARN_ONCE="\$LANE_TMP/' || return 1
   matches "$code" 'if \[ ! -e "\$STATUS_WARN_ONCE" \]' || return 1
   # And nothing may go back to a variable that a subshell throws away.
@@ -1504,7 +1506,8 @@ quotes_what_github_actually_said() {
   # because the call is line-continued and `matches` reads a line at a time.
   matches "$code" '^      if merge_err="\$\(gh api -X PUT ' || return 1
   matches "$code" '^      if update_err="\$\(gh api -X PUT ' || return 1
-  [ "$(printf '%s\n' "$code" | grep -c -- '--silent 2>&1)"')" = 2 ] || return 1
+  # Three: the merge, the update, and the merged-result check's update (#1820).
+  [ "$(printf '%s\n' "$code" | grep -c -- '--silent 2>&1)"')" = 3 ] || return 1
   # …and reaches the annotation.
   matches "$code" 'GitHub said: \$err'
 }
