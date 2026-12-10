@@ -243,15 +243,61 @@ nothing about the merge path changes.
 | `setup-command` | `''` | before T1 and every T2 leg |
 | `t1-command` | `''` → `run-selection.py` | reads `$CI_SELECTION` |
 | `t1-lint-command` | `''` (no T1 lint) | reads `$CI_LINT_FILES` (one repository-relative path per line) |
-| `t2-command` / `t2-matrix` | one is required | today's run; the matrix is `[{name, command}]` |
+| `t2-command` / `t2-matrix` | one is required (none with `t2-external`) | today's run; the matrix is `[{name, command}]` |
+| `t2-external` | `false` | the caller runs T2 itself — see below |
 | `force-full` | `false` | skip selection; lets a draft run T2 |
 | `config` | `.github/ci-select.yml` | |
 | `lane-code-inputs` | `''` | `LANE_CODE_INPUTS` for the lane rule |
 
-Outputs: `verdict` (`none` / `targets` / `full`) and `rollup`
-(`ok:<reason>` / `fail:<reason>`). T1 is bounded at 30 minutes and each T2 leg
+Outputs: `verdict` (`none` / `targets` / `full`), `rollup`
+(`ok:<reason>` / `fail:<reason>`), `t1` (T1's job result) and `run-t2`
+(`true` when T2 should run: selection succeeded, the verdict is `full` or T1
+is green, and the pull request is not a draft unless `force-full`). T1 is bounded at 30 minutes and each T2 leg
 at 120 (literal, because the runner-policy gate refuses a computed bound); a
 repository whose legs run longer splits them in `t2-matrix`.
+
+### When T2 is not one command — `t2-external`
+
+A repository whose T2 is many different jobs — a different runner per job, a
+service container, a database per job, shards that feed a coverage job — cannot
+put it in one `runs-on` and a command list. It sets `t2-external: true`. This
+workflow then runs T0 + T1 only, and its `rollup` proves those (its own T2 must
+be skipped). The caller keeps its T2 jobs, gates each on `run-t2`, and folds
+them into its own required check:
+
+```yaml
+jobs:
+  tiers:
+    uses: <tiered-ci.yml at a release commit SHA, with its version comment>
+    with:
+      runs-on: <your pool label>
+      t2-external: true
+  integration:                       # one of the caller's own T2 jobs
+    needs: tiers
+    if: needs.tiers.outputs.run-t2 == 'true'
+    runs-on: <whatever this job needs>
+    steps: [ ... ]                   # unchanged
+  CI:                                # the required check, same name as today
+    needs: [tiers, integration]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ROLLUP: ${{ needs.tiers.outputs.rollup }}
+          RUN_T2: ${{ needs.tiers.outputs.run-t2 }}
+          T2: ${{ needs.integration.result }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+        run: |
+          case "$ROLLUP" in ok:*) ;; *) echo "$ROLLUP"; exit 1 ;; esac
+          # A draft skips T2 and must not report green, or marking it ready
+          # would merge it on T1 alone (the built-in roll-up refuses it too).
+          if [ "$DRAFT" = true ] && [ "$T2" != success ]; then echo "draft: T2 runs when ready"; exit 1; fi
+          # T2 is required whenever it should have run; a skip is green only when it should not.
+          if [ "$RUN_T2" = true ]; then [ "$T2" = success ]; else [ "$T2" = skipped ]; fi
+```
+
+Every T2 job goes in that `needs:` and gets the same `run-t2` line. `rollup`
+alone is not a merge gate in this mode: it says T1 is green, not that T2 is.
 
 ### Adopting it standalone
 
