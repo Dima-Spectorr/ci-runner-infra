@@ -372,33 +372,29 @@ class Graph:
 
 
 # --- TypeScript / JavaScript ------------------------------------------------
-_TS_SPEC = r"""(['"`])((?:(?!\1)[^\n\\$])+)\1"""
-TS_IMPORT_RES = [
-    # import x from 'y' / import type x from 'y' / export * from 'y' — the
-    # `from` keyword closes every static form, however many lines it spans.
-    re.compile(r"\bfrom\s*" + _TS_SPEC),
-    # side-effect import 'y'; literal dynamic import('y'); import type('y')
-    re.compile(r"\bimport\s*\(?\s*" + _TS_SPEC),
-    # require / mocks / actual-module escapes — each names a module whose
-    # change changes what the test sees.
-    re.compile(r"\b(?:require|requireActual|importActual|importMock|requireMock|"
-               r"mock|doMock|unmock|createMockFromModule|resolve)\s*\(\s*" + _TS_SPEC),
-]
+# One pass, one alternation, no back-reference lookahead: a module specifier
+# never contains a quote, so "any quote closes it" is exact, and the tempered
+# form this replaced cost 22 of 30 seconds on a 16k-file workspace.
+#   from 'y'      import x from / import type x from / export * from — `from`
+#                 closes every static form, however many lines it spans
+#   import 'y'    side-effect import; import('y') literal dynamic import
+#   require('y') / vi.mock('y') / jest.mock / importActual / requireActual …
+#                 each names a module whose change changes what the test sees
+TS_IMPORT_RE = re.compile(
+    r"\b(?:from|import|require|requireActual|importActual|importMock|requireMock|"
+    r"mock|doMock|unmock|createMockFromModule|resolve)\s*\(?\s*"
+    r"""(['"`])([^'"`\n\\$]{1,400})\1""")
 _TS_REL_LITERAL = re.compile(r"""(['"`])(\.{1,2}/[^'"`\n$]+)\1""")
 
 
 def ts_specifiers(text):
-    out = set()
-    for rx in TS_IMPORT_RES:
-        for m in rx.finditer(text):
-            out.add(m.group(2).split("?")[0])
-    return out
+    return {m.group(2).split("?")[0] for m in TS_IMPORT_RE.finditer(text)}
 
 
 class TsResolver:
     def __init__(self, root, files):
         self.root = root
-        self.files = files
+        self.files = set(files)   # a list here made every resolve O(files)
         self.pkg_dirs = {}      # dir -> package.json dict
         self.ws_names = {}      # name -> dir
         for f in files:

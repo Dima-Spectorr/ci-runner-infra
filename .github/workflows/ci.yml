@@ -771,6 +771,12 @@ jobs:
       - name: select-tests self-test
         run: python3 scripts/ci/select-tests.selftest.py
 
+      # The tiered workflow's required check reads "skipped" as green only
+      # where the verdict expects it (#1798). Reading an unexpected skip as
+      # green merges a pull request whose full-affected tier never ran.
+      - name: tiered-rollup self-test
+        run: bash scripts/ci/tiered-rollup.selftest.sh
+
       # The lane rule decides how much CI to run; this one decides whether to
       # run it AT ALL, by claiming a lane's inputs are byte-identical to a tree
       # already tested. A wrong verdict here is a green light over code nobody

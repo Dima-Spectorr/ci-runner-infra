@@ -152,6 +152,107 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   subset parser (mappings of scalars and lists); a construct the subset cannot
   read is an error, never an empty list.
 
+---
+
+## The reusable workflow — `tiered-ci.yml`
+
+`.github/workflows/tiered-ci.yml` runs the tiers in order. Four jobs:
+
+| Job | Runs on | Does | Skipped when |
+|---|---|---|---|
+| `select` | `select-runs-on` (GitHub-hosted by default — no pool slot) | lane rule + `select-tests.py`; uploads `ci-selection.json` (artifact `ci-selection`, 30 days) | never |
+| `t1` | `runs-on` (pool) | `setup-command`, then lint of changed files (`t1-lint-command`), then the selected tests (`t1-command`, default `run-selection.py`) | verdict is `none` or `full` |
+| `t2` | `runs-on` (pool), one leg per `t2-matrix` entry | `setup-command`, then the repository's own command — **exactly what it runs today** | verdict `none`; T1 not green; a draft without `force-full` |
+| `rollup` | `select-runs-on` | `scripts/ci/tiered-rollup.sh` — a skip is green only where the verdict expects it | never (`!cancelled()`) |
+
+- **T2 never starts on a red T1**, and a superseding push cancels a cheap T1
+  instead of the shard matrix.
+- **Drafts run T0 + T1 only** and their roll-up is red by design ("T2 runs
+  when it is marked ready"), so a draft can never be merged on a T1-only green.
+  `force-full` lets a draft run T2.
+- **Events other than `pull_request`** (push, schedule, dispatch) get verdict
+  `full`: there is no base to narrow against, so the run is T2.
+- **`force-full`** skips the selection and runs T2 — wire it to the
+  repository's existing `workflow_dispatch` `force_full_ci` input.
+- Every checkout is `fetch-depth: 0` + `filter: blob:none` (#1800).
+- The scripts come from the commit the caller's `uses:` line pinned, resolved
+  by the same step every reusable workflow here uses (#1555); an unresolvable
+  pin fails the run, it never falls back to the default branch.
+- **No `concurrency:` in the callee** — a callee group cancels its caller. Keep
+  the caller's `cancel-in-progress: true` keyed on the head ref.
+
+### The caller
+
+```yaml
+name: pr-check
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      force_full_ci: {type: boolean, default: false}
+
+concurrency:
+  group: pr-check-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tiered:
+    # The first release that ships this workflow replaces the next line with
+    # its real pin (`…/tiered-ci.yml` + 40-char commit SHA + `# vX.Y.Z`);
+    # `docs-pins.selftest.sh` verifies every documented pin against its tag.
+    uses: <tiered-ci.yml at a release commit SHA, with its version comment>
+    with:
+      runs-on: <Repo>                               # the pool label
+      setup-command: pnpm install --frozen-lockfile
+      t1-lint-command: xargs -a "$CI_LINT_FILES" pnpm exec eslint --
+      t2-matrix: >-
+        [{"name": "build", "command": "pnpm turbo run build typecheck --affected"},
+         {"name": "test 1/2", "command": "pnpm turbo run test --affected -- --shard=1/2"},
+         {"name": "test 2/2", "command": "pnpm turbo run test --affected -- --shard=2/2"}]
+      force-full: ${{ inputs.force_full_ci == true }}
+
+  # The EXISTING required check, under its existing name. A callee's checks are
+  # "<caller job> / <callee job>", so none of them can be it; this job reads the
+  # call's result, which is red whenever the callee's roll-up is red.
+  ci:
+    name: CI
+    needs: tiered
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          RESULT: ${{ needs.tiered.result }}
+          ROLLUP: ${{ needs.tiered.outputs.rollup }}
+        run: |
+          echo "tiered: $RESULT — $ROLLUP"
+          [ "$RESULT" = success ]
+```
+
+The branch ruleset and the merge lane's `required-checks` keep naming `CI`;
+nothing about the merge path changes.
+
+| Input | Default | |
+|---|---|---|
+| `runs-on` | — (required) | pool label for T1/T2; one label or a JSON array in a string |
+| `select-runs-on` | `ubuntu-latest` | selection and roll-up |
+| `setup-command` | `''` | before T1 and every T2 leg |
+| `t1-command` | `''` → `run-selection.py` | reads `$CI_SELECTION` |
+| `t1-lint-command` | `''` (no T1 lint) | reads `$CI_LINT_FILES` (one repository-relative path per line) |
+| `t2-command` / `t2-matrix` | one is required | today's run; the matrix is `[{name, command}]` |
+| `force-full` | `false` | skip selection; lets a draft run T2 |
+| `config` | `.github/ci-select.yml` | |
+| `lane-code-inputs` | `''` | `LANE_CODE_INPUTS` for the lane rule |
+
+Outputs: `verdict` (`none` / `targets` / `full`) and `rollup`
+(`ok:<reason>` / `fail:<reason>`). T1 is bounded at 30 minutes and each T2 leg
+at 120 (literal, because the runner-policy gate refuses a computed bound); a
+repository whose legs run longer splits them in `t2-matrix`.
+
 ### Adopting it standalone
 
 The reusable workflow (#1798) checks out this repository at the pinned commit,
