@@ -582,8 +582,22 @@ it has nothing to do. Four adoption requirements, in order, in
 ### Check out the commit graph, not every blob
 
 A pool job that needs history — `--affected`, `pnpm --filter
-"...[origin/main]"`, a merge base — takes it as a **partial clone**. This is the
+"...[origin/main]"`, a merge base — can take it as a **partial clone**. This is the
 default checkout for such a job on the fleet:
+
+> **Opt-in per job, not the default (#1800).** A blob outside the checked-out
+> tree is fetched lazily from the promisor remote, and on a self-hosted pool
+> that fetch can fail. When IntegrateIT turned it on for seven jobs
+> (IntegrateIT #40444), its gates, typecheck and data-model jobs failed with
+> `could not fetch from promisor remote`, and one shell gate segfaulted
+> (exit 139). The scripts those jobs call read file contents through git
+> (`git show <rev>:<path>`, `git cat-file`, a content `git diff`), and no
+> workflow-level check can see inside a called script. It was reverted in
+> IntegrateIT #40496. entity-platform runs it on every pool job without trouble:
+> the risk is in how a repository's own scripts use git, not in partial clones
+> as such. So: turn it on **one job at a time**, and keep it only once that
+> job's CI has run green on it. A job whose scripts read old blobs keeps a full
+> clone and declares `# full-history-checkout(<job>, #<issue>): <why>`.
 
 ```yaml
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -601,7 +615,9 @@ checkout per pool job, ~14k jobs over 500 pull requests, **~190 runner-hours —
 only diffs against its base needs less still: `fetch-depth: 2`
 ([catalog §4.5](ci-optimization-catalog.md#45-checkout-cost)).
 
-Copy `scripts/ci/check-checkout-history.sh` in with the other workflow gates
+Copy `scripts/ci/check-checkout-history.sh` in with the other workflow gates.
+By default it only **warns**; pass `--require-partial-clone` once every job it
+flags has run green on a partial clone (or declares why it cannot)
 ([`ci-workflow-gates.md`](ci-workflow-gates.md)); it fails a pool job's
 `fetch-depth: 0` that has no `filter:`, and says how to declare the rare job
 that really does read old file contents.

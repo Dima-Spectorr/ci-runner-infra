@@ -176,7 +176,10 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   `full`: there is no base to narrow against, so the run is T2.
 - **`force-full`** skips the selection and runs T2 — wire it to the
   repository's existing `workflow_dispatch` `force_full_ci` input.
-- Every checkout is `fetch-depth: 0` + `filter: blob:none` (#1800).
+- `select` checks out `fetch-depth: 0` + `filter: blob:none`: only this
+  repository's selector reads the tree, through the filesystem. `t1` and `t2`
+  run the caller's commands and keep a full clone, because a partial clone's
+  lazy blob fetch failed on a pool for scripts that read blobs through git (#1800).
 - The scripts come from the commit the caller's `uses:` line pinned, resolved
   by the same step every reusable workflow here uses (#1555); an unresolvable
   pin fails the run, it never falls back to the default branch.
@@ -326,5 +329,6 @@ lane rule:
 ```
 
 The checkout needs the commit graph for the merge base:
-`fetch-depth: 0` with `filter: blob:none`
+`fetch-depth: 0`. Add `filter: blob:none` only if every step in that job has
+run green on it
 ([#1800](https://github.com/Dima-Spectorr/ci-runner-infra/issues/1800)).

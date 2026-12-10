@@ -4,7 +4,21 @@
 # graph, not every blob that ever existed
 #
 # USAGE
-#   bash scripts/ci/check-checkout-history.sh [--selftest] [<file>...]
+#   bash scripts/ci/check-checkout-history.sh [--require-partial-clone] [--selftest] [<file>...]
+#
+# ADVISORY BY DEFAULT (#1800)
+#   A partial clone is OPT-IN per job, not the fleet default. Without
+#   --require-partial-clone, CHECKOUT1/CHECKOUT2 are printed as warnings and
+#   the gate exits 0. A blob outside the checked-out tree is fetched on demand
+#   from the promisor remote, and on a self-hosted pool that fetch can fail:
+#   IntegrateIT turned `filter: blob:none` on for seven jobs (IntegrateIT
+#   #40444) and its gates, typecheck and data-model jobs failed with "could not
+#   fetch from promisor remote", and one shell gate segfaulted (exit 139),
+#   because scripts those jobs CALL read file contents through git. Those
+#   scripts are invisible to a workflow gate, so this gate cannot prove a job
+#   safe; only a green CI run of that job can. A repository passes
+#   --require-partial-clone once every flagged job has run green on a partial
+#   clone (docs/onboarding-a-repository.md section 6).
 #
 # PURPOSE
 #   An `actions/checkout` step that asks for full history (`fetch-depth: 0`) on
@@ -93,7 +107,13 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 fail=0
+REQUIRE_PARTIAL=0
 err() { local id="$1"; shift; echo "::error::[$id] $*"; fail=1; }
+# The partial-clone findings: errors only where the repository opted in.
+finding() {
+  local id="$1"; shift
+  if [ "$REQUIRE_PARTIAL" -eq 1 ]; then err "$id" "$@"; else echo "::warning::[$id] $*"; fi
+}
 
 export PY_BIN="${PY_BIN:-}"
 py_usable() {
@@ -438,9 +458,9 @@ check_file() {
     esac
 
     if [ "$verdict" = "full" ]; then
-      err CHECKOUT1 "$rel: '$subject' $at checks out with 'fetch-depth: 0' and no 'filter:', and $why — add 'filter: blob:none' (the commit graph stays whole; only blobs outside the checked-out tree are skipped), or declare '# full-history-checkout($subject, #<issue>): <what reads the old blobs>' beside it"
+      finding CHECKOUT1 "$rel: '$subject' $at checks out with 'fetch-depth: 0' and no 'filter:', and $why — add 'filter: blob:none' (the commit graph stays whole; only blobs outside the checked-out tree are skipped), or declare '# full-history-checkout($subject, #<issue>): <what reads the old blobs>' beside it"
     else
-      err CHECKOUT2 "$rel: '$subject' $at chooses its fetch-depth or filter by an expression, and $why — this gate cannot decide it, so it is undecided rather than clean"
+      finding CHECKOUT2 "$rel: '$subject' $at chooses its fetch-depth or filter by an expression, and $why — this gate cannot decide it, so it is undecided rather than clean"
     fi
   done <<EOF
 $(printf '%s\n' "$records" | grep '^#CO	')
@@ -461,7 +481,7 @@ selftest() {
     local name="$1" want="$2" body="$3"
     local got out_text
     printf '%s\n' "$body" > "$tmp/wf.yml"
-    out_text="$(fail=0; check_file "$tmp/wf.yml" 2>&1)"
+    out_text="$(fail=0; REQUIRE_PARTIAL="${EXPECT_MODE:-1}"; check_file "$tmp/wf.yml" 2>&1)"
     got="$(printf '%s\n' "$out_text" | sed -n 's/.*::error::\[\([A-Z0-9]*\)\].*/\1/p' | sort -u | tr '\n' ' ')"
     got="$(printf '%s' "$got" | sed 's/ *$//')"
     if [ "$got" != "$want" ]; then
@@ -475,6 +495,15 @@ selftest() {
 
   # The finding this gate exists for.
   expect "full history on a self-hosted job" "CHECKOUT1" \
+'on: [pull_request]
+jobs:
+  test:
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0'
+  EXPECT_MODE=0 expect "advisory by default: the same job is a warning, not a failure (#1800)" "" \
 'on: [pull_request]
 jobs:
   test:
@@ -868,6 +897,7 @@ main() {
   for arg in "$@"; do
     case "$arg" in
       --selftest) run_selftest=1 ;;
+      --require-partial-clone) REQUIRE_PARTIAL=1 ;;
       -*) echo "::error::[CHECKOUT0] unknown option: $arg"; return 1 ;;
       *)  files+=("$arg") ;;
     esac

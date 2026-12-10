@@ -1146,7 +1146,9 @@ jobs:
         run: bash scripts/ci/check-checkout-history.sh --selftest
 
       - name: checkout history
-        run: bash scripts/ci/check-checkout-history.sh
+        # Strict here: every job in this repository has run green on a partial
+        # clone. A consumer opts in per job (#1800); see docs/ci-workflow-gates.md.
+        run: bash scripts/ci/check-checkout-history.sh --require-partial-clone
 
       # The other half of that rule. Pinning decides what code ARRIVES on a
       # pool; this decides what it may do once it runs. Omit `permissions:` and
