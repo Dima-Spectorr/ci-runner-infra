@@ -3548,7 +3548,9 @@ lane_take_action() {
       # update is return 2: not merged, not counted, the batch goes on.
       # FIRST, before the fresh read below: the check can take minutes, and a
       # label removed or a draft flipped while it ran must still be seen.
-      if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
+      # `:-` first: this arm is also lifted into harnesses that never set it.
+      local mrc_cmd="${MERGED_RESULT_CHECK:-}"
+      if [ -n "${mrc_cmd//[[:space:]]/}" ]; then
         local mrc_rc=0
         lane_merged_result_guard "$action_num" "$action_sha" || mrc_rc=$?
         [ "$mrc_rc" -eq 0 ] || return 2

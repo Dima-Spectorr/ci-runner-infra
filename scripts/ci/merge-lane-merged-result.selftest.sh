@@ -231,7 +231,7 @@ FAKE_DOCKER_ROOTLESS=1 run 2 "$PR_B" 'true' >/dev/null
 grep '^run ' "$FAKE_DOCKER_LOG" | grep -c -- '--user 0:0' >/dev/null && ok || bad "rootless: runs as the container's root (the slot's uid), whatever the image's USER"
 : >"$FAKE_DOCKER_LOG"
 FAKE_DOCKER_ROOTLESS=0 run 2 "$PR_B" 'true' >/dev/null
-grep '^run ' "$FAKE_DOCKER_LOG" | grep -q -- "--user $(id -u):$(id -g)" && ok || bad "rootful: runs as the lane's uid:gid"
+grep '^run ' "$FAKE_DOCKER_LOG" | grep -c -- "--user $(id -u):$(id -g)" >/dev/null && ok || bad "rootful: runs as the lane's uid:gid"
 
 # Out of time.
 rc="$(run 2 "$PR_B" 'sleep 5' 1)"
@@ -260,6 +260,9 @@ unset GH_TOKEN MERGED_RESULT_READ_TOKEN
 # `|| true`: a `grep -q` downstream exits at its first match, and under
 # pipefail the SIGPIPE this gets would read as the assertion failing.
 code() { grep -v '^[[:space:]]*#' "$1" || true; }
+# Read once; asserted with here-strings, so no `grep -q` ever ends a pipeline.
+MOD_CODE="$(code "$MOD")"
+DRIVER_CODE="$(code "$DRIVER")"
 run_block="$(code "$MOD" | sed -n '/^  env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN \\$/,/--entrypoint/p')"
 [ -n "$run_block" ] && ok || bad "the docker run block was not found — every check below would be vacuous"
 run_args="$(printf '%s\n' "$run_block" | tail -n +2)"
@@ -267,29 +270,29 @@ envs="$(printf '%s\n' "$run_args" | grep -o -- '-e [A-Z_]*' | sort -u | tr '\n' 
 eq "-e CI -e HOME -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP " "$envs" \
   "the container is handed the MERGED_RESULT_* facts, CI and HOME, and nothing else"
 for bad_flag in 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network host' '--pid=' '--pid ' '-v /' '--ipc' '--userns'; do
-  if printf '%s\n' "$run_args" | grep -qF -- "$bad_flag"; then bad "the container must not get '$bad_flag'"; else ok; fi
+  if grep -qF -- "$bad_flag" <<<"$run_args"; then bad "the container must not get '$bad_flag'"; else ok; fi
 done
 mounts="$(printf '%s\n' "$run_args" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
 eq '-v "$run:$run" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
   "mounted: the container's own directory, and the lane's object store READ-ONLY; never the lane's repository"
-printf '%s\n' "$run_args" | grep -qF -- '>"$work/out"' && ok || bad "the output is written by the host, outside every mount"
-code "$MOD" | grep -q 'run="$(mktemp -d "$work/run.XXXXXX")"' && ok || bad "a fresh directory for every check"
+grep -qF -- '>"$work/out"' <<<"$run_args" && ok || bad "the output is written by the host, outside every mount"
+grep -q 'run="$(mktemp -d "$work/run.XXXXXX")"' <<<"$MOD_CODE" && ok || bad "a fresh directory for every check"
 code "$MOD" | grep -vF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"' | grep -E '(^|[^_[:alnum:]])git ' \
   && bad "every host-side git call goes through mrc_git (no hooks, no token)" || ok
-code "$MOD" | grep -qF 'env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN GIT_TERMINAL_PROMPT=0' && ok \
+grep -qF 'env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN GIT_TERMINAL_PROMPT=0' <<<"$MOD_CODE" && ok \
   || bad "mrc_git drops every token from git's environment"
-code "$MOD" | grep -qF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false' && ok || bad "mrc_git disables hooks and fsmonitor"
-code "$MOD" | grep -q 'filter=blob:none' && bad "the fetch must be full: the container cannot lazy-fetch" || ok
-code "$MOD" | grep -q 'timeout "$MERGED_RESULT_FETCH_ALLOWANCE"' && ok || bad "the fetch is bounded by its allowance"
-code "$MOD" | grep -q 'GIT_CONFIG_VALUE_0=' && ok || bad "the read token reaches git through the environment"
-code "$MOD" | grep -q 'extraheader=' && bad "the read token must not be in git's argv" || ok
-code "$DRIVER" | grep -qF 'echo "::stop-commands::$stop"' && ok || bad "the pull request's output cannot issue workflow commands"
-code "$DRIVER" | grep -qF 'chmod -R u+rwX "$LANE_TMP" 2>/dev/null || true; rm -rf "$LANE_TMP" 2>/dev/null || true' && ok || bad "the exit trap cannot fail the run on a leftover (chmod and rm both guarded)"
-code "$DRIVER" | grep -qF 'if [ -n "${LANE_MRC_DONE[$num:$sha]:-}" ]; then' && ok || bad "a red head is not re-checked in the same run"
+grep -qF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false' <<<"$MOD_CODE" && ok || bad "mrc_git disables hooks and fsmonitor"
+grep -q 'filter=blob:none' <<<"$MOD_CODE" && bad "the fetch must be full: the container cannot lazy-fetch" || ok
+grep -q 'timeout "$MERGED_RESULT_FETCH_ALLOWANCE"' <<<"$MOD_CODE" && ok || bad "the fetch is bounded by its allowance"
+grep -q 'GIT_CONFIG_VALUE_0=' <<<"$MOD_CODE" && ok || bad "the read token reaches git through the environment"
+grep -q 'extraheader=' <<<"$MOD_CODE" && bad "the read token must not be in git's argv" || ok
+grep -qF 'echo "::stop-commands::$stop"' <<<"$DRIVER_CODE" && ok || bad "the pull request's output cannot issue workflow commands"
+grep -qF 'chmod -R u+rwX "$LANE_TMP" 2>/dev/null || true; rm -rf "$LANE_TMP" 2>/dev/null || true' <<<"$DRIVER_CODE" && ok || bad "the exit trap cannot fail the run on a leftover (chmod and rm both guarded)"
+grep -qF 'if [ -n "${LANE_MRC_DONE[$num:$sha]:-}" ]; then' <<<"$DRIVER_CODE" && ok || bad "a red head is not re-checked in the same run"
 
-code "$DRIVER" | grep -q 'if \[ -n "\${MERGED_RESULT_CHECK//\[\[:space:\]\]/}" \]; then' && ok \
+grep -q 'if \[ -n "\${mrc_cmd//\[\[:space:\]\]/}" \]; then' <<<"$DRIVER_CODE" && ok \
   || bad "the driver gates the guard on the command being declared"
-code "$DRIVER" | grep -q 'lane_merged_result_guard "\$action_num" "\$action_sha" || mrc_rc=\$?' && ok \
+grep -q 'lane_merged_result_guard "\$action_num" "\$action_sha" || mrc_rc=\$?' <<<"$DRIVER_CODE" && ok \
   || bad "the guard runs in the merge arm"
 # It runs BEFORE the fresh pre-merge read (a label or draft change made while
 # it ran must still be seen), which runs before the numbered hold and the call.
@@ -297,7 +300,7 @@ order="$(code "$DRIVER" | grep -n -e 'lane_merged_result_guard "\$action_num"' -
   -e 'lane_numbered_guard "\$action_num"' -e 'repos/\$R/pulls/\$action_num/merge"' | cut -d: -f1 | tr '\n' ' ')"
 read -r o1 o2 o3 o4 <<<"$order"
 if [ -n "${o4:-}" ] && [ "$o1" -lt "$o2" ] && [ "$o2" -lt "$o3" ] && [ "$o3" -lt "$o4" ]; then ok; else bad "order: merged-result, fresh read, numbered hold, merge call (got lines '$order')"; fi
-code "$DRIVER" | grep -q 'update-branch' && ok || bad "red becomes an update"
+grep -q 'update-branch' <<<"$DRIVER_CODE" && ok || bad "red becomes an update"
 
 for input in merged-result-check merged-result-image merged-result-timeout-seconds merged-result-mode; do
   grep -q "^      $input:" "$CALLEE" && ok || bad "callee declares input $input"
@@ -310,7 +313,7 @@ done
 # Not declared: this repository's own lane does not opt in, so it behaves as before.
 grep -q 'merged-result-check' "$CALLER" && bad "the self caller must not declare the check" || ok
 # An input description must never hold an expression (a startup failure).
-sed -n '/^      merged-result-check:/,/^      priority-label-prefix:/p' "$CALLEE" | grep -q '\${{' \
+sed -n '/^      merged-result-check:/,/^      priority-label-prefix:/p' "$CALLEE" | grep -c '\${{' >/dev/null \
   && bad "an input description holds \${{ }}" || ok
 grep -q '^### The merged-result check' "$DOC" && ok || bad "docs/merge-lane.md documents the check"
 
