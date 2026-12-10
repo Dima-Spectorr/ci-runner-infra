@@ -107,6 +107,10 @@ exists rather than plain auto-merge: it is what catches two sessions whose
 changes pass alone and break together.
 The tip is re-read live just before acting; a read that fails (retried three
 times, stderr captured) is logged as a read failure, never as a move (#1449).
+On a base that does not require up-to-date branches this invariant is only as
+strong as the [merged-result check](#the-merged-result-check), when the
+repository declares one. Without one, the gate under "What a non-strict base
+costs" bounds the damage after the fact.
 
 **D. Validation happens in place.** No speculative draft, no
 `merge-queue/<sha>`, no second CI run for a pull request whose base never moved
@@ -1656,7 +1660,9 @@ reverts to one-action-then-re-read by itself — and the price is a full CI run
 per open pull request per merge. On a repository with 90 open pull requests that
 is thousands of Actions minutes to drain a backlog once.
 
-So the lane does not try to prevent it. It **bounds** it, with two things:
+A repository that wants to *prevent* it without paying for strict can declare
+a compile-level [merged-result check](#the-merged-result-check) (#1820). Without
+one, the lane does not try to prevent it. It **bounds** it, with two things:
 
 1. **`max-actions` is the blast radius.** A pass merges at most that many before
    the world is read again, so it is also the most that can land on top of a
@@ -2095,6 +2101,100 @@ Cost: one paginated file-list read per merge candidate, and one tree read per
 configured directory per pass, made only when a candidate actually claims a
 number. Empty (the default) turns all of it off. A dry run never reaches the
 merge call, so it does not exercise the hold.
+
+### The merged-result check
+
+**The gap.** On a base that does not require branches to be up to date, the lane
+merges a pull request whose green was proven against an *older* base (see
+[What a non-strict base costs](#what-a-non-strict-base-costs-and-the-gate-that-bounds-it)).
+Measured on IntegrateIT on 2026-12-10: `main` went red three times in one day
+from pairs that each passed alone, such as a stub missing an interface member
+another pull request had just added, an import of a symbol another one had just
+renamed, and two ADRs claiming the same number. While `main` is red the lane
+merges nothing and every open pull request fails the same jobs. Tiered CI makes
+this more likely, because each pull request runs fewer tests.
+
+**What it does.** Declare a command and an image:
+
+```yaml
+    with:
+      merged-result-check: |
+        pnpm install --frozen-lockfile --prefer-offline &&
+        pnpm turbo run typecheck --filter="...[$MERGED_RESULT_BASE]"
+      merged-result-image: node:22-bookworm@sha256:<digest>
+      merged-result-timeout-seconds: '300'
+      merged-result-mode: report   # measure first; `enforce` (the default) acts
+```
+
+Immediately before the merge call, after the numbered-file hold, a candidate is
+checked when **all** of these hold:
+
+- the command is declared (unset: nothing is read and nothing changes);
+- the base does **not** require branches to be up to date (on a strict base a
+  behind candidate is already `update:behind`, so the check adds nothing);
+- the base tip is newer than the candidate's CI, meaning the earliest
+  `pull_request` run on its head (an unreadable time counts as newer), and the
+  head does not already contain the tip.
+
+The lane fetches the tip and the head, merges them locally (the *merged
+result*), and runs the command on that tree with `MERGED_RESULT_BASE` (the fork
+point), `MERGED_RESULT_TIP`, `MERGED_RESULT_HEAD` and `MERGED_RESULT_PR` set.
+Diffing against `MERGED_RESULT_BASE` covers everything the candidate **and** the
+commits it is behind touched, which is the union a pairwise break lives in.
+
+| result | enforce | report |
+|---|---|---|
+| green | merge | merge |
+| red | `update:behind(merged-result-red)`: the branch is updated, its own CI re-runs, one comment per head with the last lines of output | merge, with a notice saying what enforce would have done |
+| out of time | `update:behind(merged-result-timeout)`, never a merge | merge |
+| conflict with the tip | `hold:merged-result-conflict` for this pass | merge (GitHub refuses it anyway) |
+| unreadable (fetch failed, head moved, no image, no docker) | `hold:merged-result-unread`, never merged unchecked | merge |
+| not enough of the run left | `hold:merged-result-no-time`: checked first on the next pass | merge |
+
+A held or updated candidate does not use up one of the pass's `max-actions`, and
+the rest of the batch goes on. Each check logs one line in a fixed shape, so the
+cost and the catch rate can be read off the lane's logs:
+
+```
+lane: merged-result #N <head> on <tip> (fork <sha>): rc=<n> in <s>s → <verdict> (mode=<mode>)
+```
+
+**Why in a container, and never in the lane's own process.** The lane job holds
+the merge App's token, which can write the default branch, and the command runs
+code from the pull request (its package scripts, its compiler plugins). A
+process with the same uid can read the lane's environment through `/proc`. In a
+container it sees one directory, the merged tree, and nothing else: no token, no
+docker socket, no host process. That is no more access than the pull request's
+own CI already has. The read token that fetches the two commits reaches git
+through `GIT_CONFIG_*` environment variables, never through argv or
+`.git/config`. The fetch is full history, not `--filter=blob:none`, because the
+container has no credentials for a partial clone's lazy fetches. The self-test
+asserts that the `docker run` line forwards only the `MERGED_RESULT_*` facts.
+
+**What it costs, and the trade against strict up-to-date.** The check runs
+*inside the lane's lock*, so every second of it is a second nothing else merges.
+On a busy base almost every candidate is behind, so it runs on almost every
+merge. A check of `T` seconds caps the lane at about `3600 / T` merges an hour.
+On top of that, the first check in a run pays one full fetch. Keep the command
+at compile level, filtered to what changed, and give it a timeout you can
+afford. A check that times out becomes an update, which costs the full CI run
+that strict up-to-date would have charged anyway. Turning strict on instead
+costs a full CI run for *every* behind pull request on *every* merge. The check
+costs one compile-level run per merge, and a full CI run only for the
+candidates it finds broken. A check is never started unless its timeout, plus a
+minute for the fetch, still fits in 780 seconds of the run (the job's 15-minute
+ceiling minus two minutes to publish), and the timeout is capped at 600 seconds.
+
+What it does **not** catch: anything the command does not run. A pair that
+breaks a test but still compiles goes through, and so does a tip that moves
+between the check and the merge call (a direct push to the base, since the lane
+holds the lock). `main-health` and the base-health gate remain the backstop.
+
+**Roll it out in `report` mode first.** Report mode runs the check and merges
+exactly as before, so a repository can read the cost (`in <s>s`) and the catch
+rate (`→ update:behind`) from real candidates before it lets the check change
+anything. The revert is one line: remove `merged-result-check`, or set the mode
+back to `report`.
 
 ### Older pool images do not ship `gh`
 

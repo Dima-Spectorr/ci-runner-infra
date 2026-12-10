@@ -17,6 +17,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/merge-lane-decision.sh"
 # shellcheck source=/dev/null
 source "$HERE/merge-lane-fetch.sh"
+# shellcheck source=/dev/null
+source "$HERE/merge-lane-merged-result.sh"
 
 : "${GH_TOKEN:?the merge App token is required}"
 : "${GITHUB_REPOSITORY:?}"
@@ -51,6 +53,13 @@ REQUIRE_UP_TO_DATE="${REQUIRE_UP_TO_DATE:-auto}"
 # line. Empty — the default — turns the collision hold off entirely: no extra
 # read is made and nothing behaves differently. See `lane_numbered_guard`.
 NUMBERED_PATHS="$(lane_numbered_prefixes "${NUMBERED_PATHS_INPUT:-}")"
+# The merged-result check (`merged-result-check`, #1820). Empty, the default,
+# turns it off entirely: no read, no fetch, nothing behaves differently. See
+# `merge-lane-merged-result.sh` for what it runs and why inside a container.
+MERGED_RESULT_CHECK="${MERGED_RESULT_CHECK:-}"
+MERGED_RESULT_IMAGE="${MERGED_RESULT_IMAGE:-}"
+MERGED_RESULT_TIMEOUT="$(lane_merged_result_timeout "${MERGED_RESULT_TIMEOUT:-}")"
+MERGED_RESULT_MODE="$(lane_merged_result_mode "${MERGED_RESULT_MODE:-}")"
 
 R="$GITHUB_REPOSITORY"
 
@@ -272,6 +281,9 @@ declare -A LANE_NUMBERED_HELD=()
 LANE_NUMBERED_PENDING=''
 # The base tip this pass read, which is what the numbered hold lists.
 LANE_PASS_BASE=''
+# Pull requests the merged-result check held or updated in this run, number to
+# verdict. Shown in the queue view the same way as the numbered hold.
+declare -A LANE_MRC_HELD=()
 
 # `-` for an unknown field, never the empty string: every row is split on tabs
 # further down, tab is IFS whitespace, and an empty field would collapse and
@@ -522,6 +534,9 @@ LANE_MERGED_THIS_RUN=''
 echo "lane: base=$LANE_BASE required=${#REQUIRED[@]} budget=${BUDGET}s pass-budget=${PASS_BUDGET}s max-actions=$MAX_ACTIONS dry-run=$DRY_RUN"
 if [ -n "$NUMBERED_PATHS" ]; then
   echo "lane: numbered-file hold ON for: $(printf '%s' "$NUMBERED_PATHS" | tr '\n' ' ')"
+fi
+if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
+  echo "lane: merged-result check ON (mode=$MERGED_RESULT_MODE, timeout=${MERGED_RESULT_TIMEOUT}s, image=${MERGED_RESULT_IMAGE:-UNSET}) — runs only for a candidate whose base moved since its CI, and only on a base that does not require up-to-date branches"
 fi
 for c in "${REQUIRED[@]}"; do echo "lane: requires '$c'"; done
 
@@ -3383,6 +3398,104 @@ lane_numbered_guard() {
 }
 
 # ---------------------------------------------------------------------------
+# THE MERGED-RESULT CHECK (`merged-result-check`, #1820), the lane's side. The
+# decisions and the git/docker mechanics are in `merge-lane-merged-result.sh`.
+# ---------------------------------------------------------------------------
+mrc_marker() { printf '<!-- merge-lane:merged-result:%s -->' "$1"; }
+
+lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file>
+  local num="$1" sha="$2" verdict="$3" tip="$4" out="$5" bodies tail
+  bodies="$(gh api "repos/$R/issues/$num/comments?per_page=100" --paginate --jq '.[].body' 2>/dev/null)" || bodies=''
+  if printf '%s\n' "$bodies" | grep -qF -- "$(mrc_marker "$sha")"; then return 0; fi
+  # The output is the pull request's own code talking. Inside a `~~~~` fence a
+  # mention notifies nobody; a line that would close the fence is dropped.
+  tail="$(tail -n 30 "$out" 2>/dev/null | grep -v '^[[:space:]]*~~~' | cut -c1-300)"
+  if ! gh api "repos/$R/issues/$num/comments" -f body="$(printf '%s\n\n%s\n\n%s\n%s\n%s\n\n%s\n' \
+    "The merge lane did not merge this pull request: \`$verdict\`." \
+    "Its own CI was green, but against an older \`$LANE_BASE\`. Built on top of the current tip \`${tip:0:12}\`, the repository's merged-result check did not pass, so the branch was updated instead and its CI now re-runs on the new base. If that run is red, the failure is between this change and something merged after it went green. The last lines of the check:" \
+    '~~~~text' "$tail" '~~~~' \
+    "$(mrc_marker "$sha")")" --silent 2>&1; then
+    echo "::warning::could not comment #$num's merged-result verdict — it is in the run log above" >&2
+  fi
+  return 0
+}
+
+# lane_merged_result_guard <num> <sha> — 0 when the merge may go ahead, 2 when
+# the candidate was held or updated instead.
+lane_merged_result_guard() {
+  local num="$1" sha="$2" tip_date='' tip_epoch='' green='' green_epoch='' spent plan res rc secs verdict would work
+  if tip_date="$(gh api "repos/$R/commits/$LANE_BASE" --jq '.commit.committer.date' 2>/dev/null)" && [ -n "$tip_date" ]; then
+    tip_epoch="$(date -u -d "$tip_date" +%s 2>/dev/null)" || tip_epoch=''
+  fi
+  # When the candidate's CI fixed its merge ref: the EARLIEST pull_request run
+  # on this head. A re-run keeps its run's original merge ref, so the earliest
+  # is the conservative answer. Unread is unknown, and unknown is `check`.
+  if green="$(gh api "repos/$R/actions/runs?head_sha=$sha&event=pull_request&per_page=100" \
+    --jq '[.workflow_runs[].created_at] | min // empty' 2>/dev/null)" && [ -n "$green" ]; then
+    green_epoch="$(date -u -d "$green" +%s 2>/dev/null)" || green_epoch=''
+  fi
+  spent=$(($(date -u +%s) - LANE_STARTED))
+  plan="$(lane_merged_result_plan "$MERGED_RESULT_CHECK" "$LANE_STRICT" "$tip_epoch" "$green_epoch" "$spent" "$MERGED_RESULT_TIMEOUT")"
+  case "$plan" in
+    off | skip:strict) return 0 ;;
+    covered)
+      echo "lane: merged-result #$num: covered — $LANE_BASE's tip ($tip_date) predates its CI ($green), so that CI already built on it"
+      return 0
+      ;;
+    hold:no-time)
+      if [ "$MERGED_RESULT_MODE" = "report" ]; then
+        echo "lane: merged-result #$num: not checked, ${spent}s of the run spent and the check may take ${MERGED_RESULT_TIMEOUT}s (report mode — merging as before)"
+        return 0
+      fi
+      echo "::warning::lane: #$num NOT merged — its base moved since its CI and the merged-result check needs up to ${MERGED_RESULT_TIMEOUT}s, but ${spent}s of this run are spent. Held for this pass, never merged unchecked; the next pass checks it first."
+      LANE_MRC_HELD[$num]='hold:merged-result-no-time'
+      return 2
+      ;;
+  esac
+
+  work="$LANE_TMP/mrc"
+  res="$(mrc_check "$work" "${GITHUB_SERVER_URL:-https://github.com}/$R.git" "$LANE_BASE" "$num" "$sha" \
+    "$MERGED_RESULT_TIMEOUT" "$MERGED_RESULT_IMAGE" "$MERGED_RESULT_CHECK")"
+  local MRC_TIP MRC_FORK
+  read -r rc secs MRC_TIP MRC_FORK <<<"$res"
+  if [ "$rc" = "3" ]; then
+    echo "lane: merged-result #$num: covered — its head already contains $LANE_BASE's tip (${secs}s to find out)"
+    return 0
+  fi
+  verdict="$(lane_merged_result_verdict "$rc" "$MERGED_RESULT_MODE")"
+  would="$(lane_merged_result_verdict "$rc" enforce)"
+  # One line per check, always in the same shape, so the cost and the catch
+  # rate can be read straight off the lane's logs.
+  echo "lane: merged-result #$num ${sha:0:8} on ${MRC_TIP:0:8} (fork ${MRC_FORK:0:8}): rc=$rc in ${secs}s → $would (mode=$MERGED_RESULT_MODE)"
+  echo "::group::merged-result #$num output (last 60 lines)"
+  tail -n 60 "$work/out" 2>/dev/null || true
+  echo "::endgroup::"
+  if [ "$MERGED_RESULT_MODE" = "report" ]; then
+    [ "$would" = merge ] || echo "::notice::lane: merged-result #$num would be '$would' under enforce; report mode merges as before"
+    return 0
+  fi
+  case "$verdict" in
+    merge) return 0 ;;
+    hold:*)
+      echo "::warning::lane: #$num NOT merged — $verdict. The merged result could not be built or read, so it is held for this pass; never merged unchecked."
+      LANE_MRC_HELD[$num]="$verdict"
+      return 2
+      ;;
+  esac
+  # update:behind(...), the strict base's answer, for this one candidate.
+  LANE_MRC_HELD[$num]="$verdict"
+  local update_err
+  if update_err="$(gh api -X PUT "repos/$R/pulls/$num/update-branch" \
+    -f expected_head_sha="$sha" --silent 2>&1)"; then
+    echo "::notice::lane: #$num NOT merged — $verdict on ${MRC_TIP:0:8}; updated onto $LANE_BASE, its own CI now re-runs on the new base"
+    lane_comment_merged_result_once "$num" "$sha" "$verdict" "$MRC_TIP" "$work/out"
+  else
+    echo "::warning::lane: #$num NOT merged — $verdict, and updating the branch was refused: $(printf '%s' "$update_err" | tr '\n' ' ' | cut -c1-300). Held for this pass."
+  fi
+  return 2
+}
+
+# ---------------------------------------------------------------------------
 # Take one action. 0 if it landed, 1 if GitHub refused it — a refusal is never
 # retried in place, because the reason for it is always that the world moved,
 # and the next pass is where the lane looks at the world it moved to. 2 is the
@@ -3441,6 +3554,14 @@ lane_take_action() {
         local numbered_rc=0
         lane_numbered_guard "$action_num" "$action_sha" || numbered_rc=$?
         [ "$numbered_rc" -eq 0 ] || return 2
+      fi
+      # AND NOT IF THE MERGED RESULT IS RED (`merged-result-check`, #1820). Off,
+      # and nothing read, unless the caller declared the command. A hold or an
+      # update is return 2: not merged, not counted, the batch goes on.
+      if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
+        local mrc_rc=0
+        lane_merged_result_guard "$action_num" "$action_sha" || mrc_rc=$?
+        [ "$mrc_rc" -eq 0 ] || return 2
       fi
       local merge_err
       if merge_err="$(gh api -X PUT "repos/$R/pulls/$action_num/merge" \
@@ -3547,6 +3668,8 @@ render_queue() {
       t="${t//|/\\|}"
       # The walk ranked it `merge`; the numbered-file hold kept it back.
       v="${LANE_NUMBERED_HELD[$n]:-$v}"
+      # Or the merged-result check did (#1820).
+      v="${LANE_MRC_HELD[$n]:-$v}"
       reason="${v#*:}"
       [ "$reason" = "$v" ] && reason='—'
       printf '| [#%s](https://github.com/%s/pull/%s) %s | `%s` | %s | %s | %s | %s |\n' \
