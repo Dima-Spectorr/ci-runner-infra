@@ -83,8 +83,10 @@ of `--base` and `HEAD`, or a list), prints one JSON document:
 
 - `files` is relative to `package`. **An empty `files` list means every test in
   that package** — the adapter could not narrow below it and `reason` says why.
-- `tool` is read from the package's `package.json` (`vitest`, `jest`), or is
-  `go` / `pytest`; `unknown` means the caller decides.
+- `tool` is read from the package's `package.json`: `node-test` when its `test`
+  script runs `node --test` (Node's built-in runner), else `vitest` / `jest`
+  from its dependencies. Otherwise it is `go` / `pytest`. `unknown` means the
+  caller decides: `run-selection.py` refuses it, so pass `t1-command`.
 - The exit status is always 0 when a document is printed. The verdict is the
   output, so a `set -e` caller cannot be tripped by a verdict it did not expect.
 
