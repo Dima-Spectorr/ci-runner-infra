@@ -31,9 +31,13 @@
 # The run's hard ceiling, in seconds from LANE_STARTED. The lane job's
 # `timeout-minutes` is 15; a check must never be what kills it, because a killed
 # job reports `cancelled` and publishes nothing. 780 leaves two minutes to
-# publish the snapshot, and the fetch is allowed one more on top of the check.
-MERGED_RESULT_CEILING="${MERGED_RESULT_CEILING:-780}"
-MERGED_RESULT_FETCH_ALLOWANCE=60
+# publish the snapshot. LANE_STARTED is set after the job's setup steps
+# (checkout, gh, token: up to a minute), so the ceiling is 720, not 780. On top
+# of the check's own timeout the fetch gets a bounded allowance (enforced by
+# `timeout`, not assumed) and `timeout --kill-after` its grace.
+MERGED_RESULT_CEILING="${MERGED_RESULT_CEILING:-720}"
+MERGED_RESULT_FETCH_ALLOWANCE=120
+MERGED_RESULT_KILL_GRACE=15
 MERGED_RESULT_TIMEOUT_MAX=600
 
 # ---------------------------------------------------------------------------
@@ -84,7 +88,7 @@ lane_merged_result_plan() {
   fi
   [[ "$spent" =~ ^[0-9]+$ ]] || spent=0
   [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=300
-  if [ $((spent + timeout + MERGED_RESULT_FETCH_ALLOWANCE)) -gt "$MERGED_RESULT_CEILING" ]; then
+  if [ $((spent + timeout + MERGED_RESULT_FETCH_ALLOWANCE + MERGED_RESULT_KILL_GRACE)) -gt "$MERGED_RESULT_CEILING" ]; then
     echo hold:no-time
     return 0
   fi
@@ -143,7 +147,7 @@ lane_merged_result_mode() {
 #                    would run in the lane's next git call. The container sees
 #                    only its object store, read-only, so the tree below can
 #                    borrow history without a copy.
-#   <work>/run-<pr>  the container's: a throwaway repository whose objects come
+#   <work>/run.XXXX  the container's (fresh for every check): a throwaway repository whose objects come
 #                    from the store above through `alternates`, checked out at
 #                    the merged commit. Mounted read-write; nothing on the host
 #                    reads from it again, it is only removed.
@@ -153,9 +157,10 @@ lane_merged_result_mode() {
 # ---------------------------------------------------------------------------
 
 # mrc_git — every host-side git call: no hooks, no fsmonitor, and without the
-# merge App's token in its environment.
+# merge App's token (or the job's own) in its environment.
 mrc_git() {
-  env -u GH_TOKEN GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+  env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN GIT_TERMINAL_PROMPT=0 \
+    git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
 }
 
 # mrc_git_auth — mrc_git with the read token as an extra header, through the
@@ -170,10 +175,12 @@ mrc_git_auth() {
     mrc_git "$@"
   fi
 }
+# Exported so the fetch can run under `timeout` (a child bash).
+export -f mrc_git mrc_git_auth
 
 # mrc_prepare <work> <remote> <base-branch> <pr> <head-sha>
 #
-# Builds the merged result in <work>/run-<pr>/tree: the base branch's tip as
+# Builds the merged result in $MRC_RUN/tree (a fresh <work>/run.XXXXXX): the base branch's tip as
 # fetched now, with <head-sha> merged in. Sets MRC_TIP and MRC_FORK (the merge
 # base of head and tip — what the command diffs against to find everything the
 # candidate AND the commits it is behind touched). One repository per run in
@@ -184,15 +191,15 @@ mrc_git_auth() {
 # the merged result IS the head its CI tested).
 mrc_prepare() {
   local work="$1" remote="$2" base="$3" pr="$4" head="$5" repo got wt run merged objects
-  repo="$work/repo" wt="$work/wt-$pr" run="$work/run-$pr"
-  MRC_TIP='' MRC_FORK=''
+  repo="$work/repo" wt="$work/wt-$pr"
+  MRC_TIP='' MRC_FORK='' MRC_RUN=''
   if [ ! -d "$repo/.git" ]; then
     mkdir -p "$repo" && mrc_git -C "$repo" init -q && mrc_git -C "$repo" remote add origin "$remote" || return 201
   fi
   # Full history, deliberately: no `--filter=blob:none`. The command runs in a
   # container with no credentials, so a partial clone's lazy fetch would fail
   # there, and a partial-clone default already broke one consumer's CI once.
-  if ! mrc_git_auth -C "$repo" fetch -q --no-tags origin \
+  if ! timeout "$MERGED_RESULT_FETCH_ALLOWANCE" bash -c 'mrc_git_auth "$@"' _ -C "$repo" fetch -q --no-tags origin \
     "+refs/heads/$base:refs/lane/tip" "+refs/pull/$pr/head:refs/lane/head-$pr" 2>"$work/fetch.err"; then
     echo "lane: merged-result #$pr: fetch failed: $(tr '\n' ' ' <"$work/fetch.err" | cut -c1-300)" >&2
     return 201
@@ -207,7 +214,7 @@ mrc_prepare() {
   if [ "$MRC_FORK" = "$MRC_TIP" ]; then return 3; fi
 
   # The merge, on the host, in a worktree nothing else ever sees.
-  rm -rf "$wt" "$run"
+  rm -rf "$wt"
   mrc_git -C "$repo" worktree prune 2>/dev/null || true
   mrc_git -C "$repo" worktree add -q --detach "$wt" "$MRC_TIP" 2>"$work/wt.err" || return 201
   if ! GIT_AUTHOR_NAME=merge-lane GIT_AUTHOR_EMAIL=merge-lane@invalid \
@@ -221,7 +228,12 @@ mrc_prepare() {
   mrc_git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
 
   # The container's own repository: history borrowed, read-only, from the store.
-  mkdir -p "$run/tree" && mrc_git -C "$run/tree" init -q || return 201
+  # A FRESH directory for every check, never reused: a directory a container
+  # once wrote is one whose leftovers (a `.git/config` filter, an attributes
+  # file) a host-side git call would obey.
+  run="$(mktemp -d "$work/run.XXXXXX")" || return 201
+  MRC_RUN="$run"
+  mkdir -p "$run/tree" "$run/home" && mrc_git -C "$run/tree" init -q || return 201
   # The path as git itself spells it, so the line resolves for git.
   objects="$(mrc_git -C "$repo" rev-parse --path-format=absolute --git-path objects)" || return 201
   printf '%s\n' "$objects" >"$run/tree/.git/objects/info/alternates"
@@ -232,16 +244,23 @@ mrc_prepare() {
 
 # mrc_exec <work> <timeout> <image> <command> <pr> <head>
 #
-# Runs the command on <work>/run-<pr>/tree inside a container; its output lands
-# in <work>/out, written by this shell. Mounted: <work>/run-<pr> read-write, and
-# the lane repository's object store read-only, both at the same path so the
-# `alternates` line resolves. The container gets the MERGED_RESULT_* facts and
-# nothing else: no token, no socket, no other host path. Its network is the
-# runner's default — a package install needs one — which is the egress the pull
-# request's own CI already has on the same host (the per-slot metadata fence
-# applies to both). Returns the command's exit code; 124/137 when out of time.
+# Runs the command on $MRC_RUN/tree inside a container; its output lands in
+# <work>/out, written by this shell. Mounted: $MRC_RUN read-write, and the lane
+# repository's object store read-only, both at the same path so the
+# `alternates` line resolves. The container gets the MERGED_RESULT_* facts, CI
+# and HOME, and nothing else: no token, no socket, no other host path. Its
+# network is the runner's default — a package install needs one — which is the
+# egress the pull request's own CI already has on the same host (the per-slot
+# metadata fence applies to both).
+#
+# AS WHOM. On a rootless daemon (the pool) container root IS the slot's uid, so
+# what it writes the lane can remove. On a rootful one (a GitHub-hosted runner)
+# it would be real root, leaving files the lane cannot delete — so there the
+# command runs as the lane's own uid and gid.
+#
+# Returns the command's exit code; 124/137 when out of time.
 mrc_exec() {
-  local work="$1" timeout="$2" image="$3" cmd="$4" pr="$5" head="$6" name rc
+  local work="$1" timeout="$2" image="$3" cmd="$4" pr="$5" head="$6" name rc run="${MRC_RUN:-}" as=()
   if [ -z "$image" ]; then
     echo "merged-result-image is not set; the check runs only inside a container" >"$work/out"
     return 201
@@ -250,14 +269,20 @@ mrc_exec() {
     echo "docker is not available on this runner; the check runs only inside a container" >"$work/out"
     return 201
   fi
+  if ! docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+    as=(--user "$(id -u):$(id -g)")
+  fi
   name="merge-lane-mrc-${GITHUB_RUN_ID:-local}-$pr-$$"
   rc=0
-  env -u GH_TOKEN timeout --kill-after=15 "$timeout" docker run --rm --name "$name" \
-    --security-opt no-new-privileges \
-    -v "$work/run-$pr:$work/run-$pr" \
+  env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN \
+    timeout --kill-after="$MERGED_RESULT_KILL_GRACE" "$timeout" docker run --rm --name "$name" \
+    "${as[@]}" \
+    --security-opt no-new-privileges --cap-drop ALL --pids-limit 4096 \
+    -v "$run:$run" \
     -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" \
-    -w "$work/run-$pr/tree" \
+    -w "$run/tree" \
     -e CI=true \
+    -e HOME="$run/home" \
     -e MERGED_RESULT_BASE="$MRC_FORK" \
     -e MERGED_RESULT_TIP="$MRC_TIP" \
     -e MERGED_RESULT_HEAD="$head" \
@@ -265,16 +290,30 @@ mrc_exec() {
     --entrypoint sh "$image" -c "$cmd" >"$work/out" 2>&1 || rc=$?
   # The CLI dying does not stop the container; this does.
   docker rm -f "$name" >/dev/null 2>&1 || true
+  # The command must never be able to speak in the lane's own codes: 3 would
+  # read as "not behind" and merge. Those are red. Docker's own failure (125:
+  # no image, daemon down) is unread, never blamed on the pull request.
+  case "$rc" in
+    3 | 200 | 201) rc=1 ;;
+    125) rc=201 ;;
+  esac
   return "$rc"
+}
+
+# mrc_discard <dir> — remove what a container wrote, whatever it did to the
+# permissions (a `chmod 000` would otherwise make `rm` fail). Never follows a
+# link: GNU chmod -R and rm -rf both act on the link, not its target.
+mrc_discard() {
+  [ -n "${1:-}" ] && [ -e "$1" ] || return 0
+  chmod -R u+rwX "$1" 2>/dev/null || true
+  rm -rf "$1" 2>/dev/null || true
 }
 
 # mrc_check <work> <remote> <base> <pr> <head> <timeout> <image> <command>
 #
-# Prepare, then run. Prints `<rc> <seconds> <tip> <fork>` — the exit code
-# mrc_exec (or mrc_prepare) produced, and how long the whole of it took. rc 3 is
-# "not behind", which the caller reads as `covered`. The container's directory
-# is removed afterwards (best effort: a rootful daemon leaves root-owned files
-# on an ephemeral runner, which nothing reads again).
+# Prepare, then run. Prints `<rc> <seconds> <tip> <fork>` — the code the
+# verdict reads (mrc_prepare's 3/200/201, or mrc_exec's mapped exit code) and
+# how long the whole of it took. The container's directory is discarded after.
 mrc_check() {
   local work="$1" remote="$2" base="$3" pr="$4" head="$5" timeout="$6" image="$7" cmd="$8" t0 rc=0
   t0="$(date +%s)"
@@ -285,6 +324,6 @@ mrc_check() {
   if [ "$rc" -eq 0 ]; then
     mrc_exec "$work" "$timeout" "$image" "$cmd" "$pr" "$head" || rc=$?
   fi
-  rm -rf "$work/run-$pr" 2>/dev/null || true
+  mrc_discard "${MRC_RUN:-}"
   echo "$rc $(($(date +%s) - t0)) ${MRC_TIP:--} ${MRC_FORK:--}"
 }

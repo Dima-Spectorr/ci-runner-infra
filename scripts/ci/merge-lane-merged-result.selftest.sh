@@ -7,8 +7,9 @@
 #   2. the mechanics against a REAL local repository: two pull requests that
 #      are each green alone and red together, a head that is not behind, a
 #      conflict, a head that moved, and a check that runs out of time. Only
-#      the container is swapped out (`mrc_exec` is redefined to run the same
-#      command locally under the same `timeout`), so no docker is needed here;
+#      the container is swapped out: a stand-in `docker` on PATH runs the
+#      command with exactly the environment it was handed, so the real
+#      `mrc_exec` runs and no docker is needed here;
 #   3. the wiring, on the text: the container gets nothing but the
 #      MERGED_RESULT_* facts, the driver does nothing unless the command is
 #      declared, and the callee hands the inputs through.
@@ -48,8 +49,8 @@ eq check "$(lane_merged_result_plan 'tsc' 0 300 200 0 300)" "tip newer than the 
 eq check "$(lane_merged_result_plan 'tsc' 0 200 200 0 300)" "same second is not provably covered: check"
 eq check "$(lane_merged_result_plan 'tsc' 0 300 '' 0 300)" "unknown CI time is check, never covered"
 eq check "$(lane_merged_result_plan 'tsc' 0 '' 200 0 300)" "unknown tip time is check, never covered"
-eq check "$(lane_merged_result_plan 'tsc' 0 300 200 420 300)" "420+300+60 fits the 780s ceiling exactly"
-eq hold:no-time "$(lane_merged_result_plan 'tsc' 0 300 200 421 300)" "one second over the ceiling is not started"
+eq check "$(lane_merged_result_plan 'tsc' 0 300 200 285 300)" "285+300+120+15 fits the 720s ceiling exactly"
+eq hold:no-time "$(lane_merged_result_plan 'tsc' 0 300 200 286 300)" "one second over the ceiling is not started"
 
 eq merge "$(lane_merged_result_verdict 0 enforce)" "green merges"
 eq 'update:behind(merged-result-red)' "$(lane_merged_result_verdict 1 enforce)" "red updates"
@@ -122,21 +123,56 @@ PR_D="$(g rev-parse HEAD)"
 g push -q "$REMOTE" "$BASE0:refs/heads/main" "$PR_A:refs/pull/1/head" "$PR_B:refs/pull/2/head" \
   "$PR_C:refs/pull/3/head" "$PR_D:refs/pull/4/head"
 
-# The container, swapped for the same command under the same timeout, with the
-# same facts in the environment and the same working directory.
-mrc_exec() {
-  local work="$1" timeout="$2" _image="$3" cmd="$4" pr="$5" head="$6" rc=0
-  (cd "$work/run-$pr/tree" && MERGED_RESULT_BASE="$MRC_FORK" MERGED_RESULT_TIP="$MRC_TIP" \
-    MERGED_RESULT_HEAD="$head" MERGED_RESULT_PR="$pr" \
-    timeout --kill-after=2 "$timeout" sh -c "$cmd") >"$work/out" 2>&1 || rc=$?
-  return "$rc"
-}
+# The container, played by a stand-in `docker` on PATH, so the REAL mrc_exec
+# runs: its exit-code mapping, its `--user` choice and the environment it
+# forwards. The stand-in runs the command with `env -i` plus exactly the `-e`
+# pairs it was handed, in the `-w` directory, so anything not forwarded is
+# absent — just as in a container. Every call is logged for the assertions.
+mkdir -p "$TMP/bin"
+FAKE_DOCKER_LOG="$TMP/docker.log"
+export FAKE_DOCKER_LOG
+cat >"$TMP/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_DOCKER_LOG"
+case "$1" in
+  info)
+    if [ "${FAKE_DOCKER_ROOTLESS:-1}" = 1 ]; then echo '[name=seccomp name=rootless]'; else echo '[name=seccomp]'; fi
+    exit 0
+    ;;
+  rm) exit 0 ;;
+  run)
+    shift
+    wd='' envs=() ep=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -w) wd="$2"; shift 2 ;;
+        -e) envs+=("$2"); shift 2 ;;
+        -v | --name | --user | --security-opt | --cap-drop | --pids-limit) shift 2 ;;
+        --entrypoint) ep="$2"; shift 3; break ;;
+        *) shift ;;
+      esac
+    done
+    if [ "${FAKE_DOCKER_FAIL:-}" = 1 ]; then echo "Unable to find image" >&2; exit 125; fi
+    cd "$wd" || exit 125
+    exec env -i PATH="$PATH" "${envs[@]}" "$ep" "$@"
+    ;;
+esac
+exit 1
+FAKE
+chmod +x "$TMP/bin/docker"
+PATH="$TMP/bin:$PATH"
+# Present in the lane's environment; must be absent in the container's.
+export GH_TOKEN=app-token-must-not-leak MERGED_RESULT_READ_TOKEN=read-token-must-not-leak
 
 run() { # <pr> <head> [command] [timeout] -> "<rc>"
   local res
-  res="$(mrc_check "$TMP/work" "$REMOTE" main "$1" "$2" "${4:-30}" img "${3:-$CHECK}" 2>"$TMP/err")"; [ -z "${MRC_DEBUG:-}" ] || cat "$TMP/err" "$TMP/work/co.err" "$TMP/work/wt.err" >&2 2>/dev/null
+  res="$(mrc_check "$TMP/work" "$REMOTE" main "$1" "$2" "${4:-30}" img "${3:-$CHECK}" 2>"$TMP/err")"
+  [ -z "${MRC_DEBUG:-}" ] || cat "$TMP/err" "$TMP/work/co.err" "$TMP/work/wt.err" >&2 2>/dev/null
   printf '%s' "${res%% *}"
 }
+# The fetch is from a local path; the read token must not turn into a header
+# git would choke on, so it is only exported for the container assertions.
+leftover_runs() { find "$TMP/work" -maxdepth 1 -name 'run.*' | wc -l | tr -d ' '; }
 
 # Not behind: main is still the fork point of both. The merged result IS the
 # head its own CI tested, so the lane must not spend a check on it.
@@ -156,23 +192,46 @@ eq 1 "$rc" "red together: B on a base that now holds A"
 eq 'update:behind(merged-result-red)' "$(lane_merged_result_verdict "$rc" enforce)" "red together becomes update:behind"
 grep -q 'stub2.txt does not implement b' "$TMP/work/out" && ok || bad "the check's own output is kept for the log and the comment"
 
-# The facts the command is handed.
+# The facts the command is handed, and nothing else.
 FACTS='printf "%s %s %s %s\n" "$MERGED_RESULT_BASE" "$MERGED_RESULT_TIP" "$MERGED_RESULT_HEAD" "$MERGED_RESULT_PR"'
 run 2 "$PR_B" "$FACTS" >/dev/null
 eq "$BASE0 $TIP_AB $PR_B 2" "$(cat "$TMP/work/out")" "the command gets fork point, tip, head and number"
+run 2 "$PR_B" 'env | grep -c TOKEN || true' >/dev/null
+eq 0 "$(cat "$TMP/work/out")" "no token of any kind reaches the container's environment"
 # MERGED_RESULT_BASE is what a filter like turbo's `...[base]` diffs against:
 # everything the candidate AND the commits it is behind touched.
 CHANGED='git diff --name-only "$MERGED_RESULT_BASE" HEAD | sort | tr "\n" " "'
 run 2 "$PR_B" "$CHANGED" >/dev/null
 eq "iface.txt other.txt stub1.txt stub2.txt " "$(cat "$TMP/work/out")" "diffing the fork point covers both sides"
 
+# The command cannot speak in the lane's own codes: 3 would read as "not
+# behind" and MERGE. Every one of them is red.
+for code_rc in 3 200 201; do
+  rc="$(run 2 "$PR_B" "exit $code_rc")"
+  eq 1 "$rc" "a command exiting $code_rc is red, never one of the lane's own codes"
+done
+# Docker's own failure is unread, never blamed on the pull request.
+rc="$(FAKE_DOCKER_FAIL=1 run 2 "$PR_B")"
+eq 201 "$rc" "docker failing (125) is unread"
+
 # The container's tree is its OWN repository, history borrowed through
-# alternates: a hook or config it writes there never reaches the lane's repo.
-KEEP='test -d .git && test ! -f .git && cat .git/objects/info/alternates && printf "[hook] exit 0\n" > .git/hooks/post-checkout'
+# alternates: a hook or config it writes there never reaches the lane's repo,
+# and its directory is never reused.
+KEEP='test -d .git && test ! -f .git && cat .git/objects/info/alternates && printf "[filter \"x\"]\n\tsmudge = touch /tmp/pwned\n" >> .git/config && printf "[hook] exit 0\n" > .git/hooks/post-checkout && mkdir -p locked/deep && chmod 000 locked'
 run 2 "$PR_B" "$KEEP" >/dev/null
 eq "$(git -C "$TMP/work/repo" rev-parse --path-format=absolute --git-path objects)" "$(cat "$TMP/work/out")" "the tree is a separate repository borrowing the lane's objects"
 [ ! -e "$TMP/work/repo/.git/hooks/post-checkout" ] && ok || bad "nothing the command writes lands in the lane's repository"
-[ ! -e "$TMP/work/run-2" ] && ok || bad "the container's directory is removed after the check"
+grep -q 'filter' "$TMP/work/repo/.git/config" && bad "a filter the command planted reached the lane's repository" || ok
+eq 0 "$(leftover_runs)" "the container's directory is discarded after the check, even one it chmod-ed shut"
+
+# As whom: a rootless daemon runs as its root (the slot's own uid); a rootful
+# one gets the lane's uid, so nothing is left behind the lane cannot remove.
+: >"$FAKE_DOCKER_LOG"
+FAKE_DOCKER_ROOTLESS=1 run 2 "$PR_B" 'true' >/dev/null
+grep '^run ' "$FAKE_DOCKER_LOG" | grep -q -- '--user' && bad "rootless: no --user" || ok
+: >"$FAKE_DOCKER_LOG"
+FAKE_DOCKER_ROOTLESS=0 run 2 "$PR_B" 'true' >/dev/null
+grep '^run ' "$FAKE_DOCKER_LOG" | grep -q -- "--user $(id -u):$(id -g)" && ok || bad "rootful: runs as the lane's uid:gid"
 
 # Out of time.
 rc="$(run 2 "$PR_B" 'sleep 5' 1)"
@@ -188,9 +247,6 @@ res="$(mrc_check "$TMP/work2" "$TMP/nope.git" main 2 "$PR_B" 30 img "$CHECK" 2>/
 eq 201 "${res%% *}" "an unreadable remote is unread, never green"
 
 # The real mrc_exec refuses to run anything outside a container.
-unset -f mrc_exec
-# shellcheck source=/dev/null
-source "$MOD"
 mkdir -p "$TMP/w3"
 rc=0
 mrc_exec "$TMP/w3" 5 '' 'true' 9 "$PR_B" || rc=$?
@@ -198,28 +254,38 @@ eq 201 "$rc" "no image: refused, not run on the host"
 rc=0
 PATH="$TMP/empty-path" mrc_exec "$TMP/w3" 5 img 'true' 9 "$PR_B" || rc=$?
 eq 201 "$rc" "no docker: refused, not run on the host"
+unset GH_TOKEN MERGED_RESULT_READ_TOKEN
 
 # --- 3. wiring, on the text ------------------------------------------------------
-code() { grep -v '^[[:space:]]*#' "$1"; }
-run_block="$(code "$MOD" | sed -n '/docker run --rm/,/--entrypoint/p')"
+# `|| true`: a `grep -q` downstream exits at its first match, and under
+# pipefail the SIGPIPE this gets would read as the assertion failing.
+code() { grep -v '^[[:space:]]*#' "$1" || true; }
+run_block="$(code "$MOD" | sed -n '/^  env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN \\$/,/--entrypoint/p')"
 [ -n "$run_block" ] && ok || bad "the docker run block was not found — every check below would be vacuous"
-envs="$(printf '%s\n' "$run_block" | grep -o -- '-e [A-Z_]*' | sort -u | tr '\n' ' ')"
-eq "-e CI -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP " "$envs" \
-  "the container is handed the MERGED_RESULT_* facts and nothing else"
-run_args="${run_block#*env -u GH_TOKEN }"
-for bad_flag in 'GH_TOKEN' 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network host' '--pid' '-v /'; do
+run_args="$(printf '%s\n' "$run_block" | tail -n +2)"
+envs="$(printf '%s\n' "$run_args" | grep -o -- '-e [A-Z_]*' | sort -u | tr '\n' ' ')"
+eq "-e CI -e HOME -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP " "$envs" \
+  "the container is handed the MERGED_RESULT_* facts, CI and HOME, and nothing else"
+for bad_flag in 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network host' '--pid=' '--pid ' '-v /' '--ipc' '--userns'; do
   if printf '%s\n' "$run_args" | grep -qF -- "$bad_flag"; then bad "the container must not get '$bad_flag'"; else ok; fi
 done
-mounts="$(printf '%s\n' "$run_block" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
-eq '-v "$work/run-$pr:$work/run-$pr" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
+mounts="$(printf '%s\n' "$run_args" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
+eq '-v "$run:$run" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
   "mounted: the container's own directory, and the lane's object store READ-ONLY; never the lane's repository"
-printf '%s\n' "$run_block" | grep -qF -- '>"$work/out"' && ok || bad "the output is written by the host, outside every mount"
-printf '%s\n' "$run_block" | grep -qF -- 'env -u GH_TOKEN timeout' && ok || bad "docker runs without the merge token in its environment"
-code "$MOD" | grep -vF 'GIT_TERMINAL_PROMPT=0 git -c core.hooksPath' | grep -E '(^|[^_[:alnum:]])git ' && bad "every host-side git call goes through mrc_git (no hooks, no token)" || ok
+printf '%s\n' "$run_args" | grep -qF -- '>"$work/out"' && ok || bad "the output is written by the host, outside every mount"
+code "$MOD" | grep -q 'run="$(mktemp -d "$work/run.XXXXXX")"' && ok || bad "a fresh directory for every check"
+code "$MOD" | grep -vF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"' | grep -E '(^|[^_[:alnum:]])git ' \
+  && bad "every host-side git call goes through mrc_git (no hooks, no token)" || ok
+code "$MOD" | grep -qF 'env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN GIT_TERMINAL_PROMPT=0' && ok \
+  || bad "mrc_git drops every token from git's environment"
 code "$MOD" | grep -qF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false' && ok || bad "mrc_git disables hooks and fsmonitor"
 code "$MOD" | grep -q 'filter=blob:none' && bad "the fetch must be full: the container cannot lazy-fetch" || ok
+code "$MOD" | grep -q 'timeout "$MERGED_RESULT_FETCH_ALLOWANCE"' && ok || bad "the fetch is bounded by its allowance"
 code "$MOD" | grep -q 'GIT_CONFIG_VALUE_0=' && ok || bad "the read token reaches git through the environment"
 code "$MOD" | grep -q 'extraheader=' && bad "the read token must not be in git's argv" || ok
+code "$DRIVER" | grep -qF 'echo "::stop-commands::$stop"' && ok || bad "the pull request's output cannot issue workflow commands"
+code "$DRIVER" | grep -qF 'rm -rf "$LANE_TMP" 2>/dev/null || true' && ok || bad "the exit trap cannot fail the run on a leftover"
+code "$DRIVER" | grep -qF 'if [ -n "${LANE_MRC_DONE[$num:$sha]:-}" ]; then' && ok || bad "a red head is not re-checked in the same run"
 
 code "$DRIVER" | grep -q 'if \[ -n "\${MERGED_RESULT_CHECK//\[\[:space:\]\]/}" \]; then' && ok \
   || bad "the driver gates the guard on the command being declared"

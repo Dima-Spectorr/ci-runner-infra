@@ -71,7 +71,9 @@ R="$GITHUB_REPOSITORY"
 LANE_TMP="$(mktemp -d)"
 # A run that ends while a fetch phase is in flight takes its jobs with it, and
 # only then removes what they were writing to. See `merge-lane-fetch.sh`.
-trap 'lane_fetch_kill; rm -rf "$LANE_TMP"' EXIT
+# `|| true` on the removal: the merged-result check can leave files a failed
+# removal would otherwise turn into the run's exit status under `set -e`.
+trap 'lane_fetch_kill; chmod -R u+rwX "$LANE_TMP" 2>/dev/null; rm -rf "$LANE_TMP" 2>/dev/null || true' EXIT
 STATUS_WARN_ONCE="$LANE_TMP/status-surface-warned"
 SUITE_WARN_ONCE="$LANE_TMP/suite-lineage-warned"
 WORKFLOW_WARN_ONCE="$LANE_TMP/workflow-lineage-warned"
@@ -284,6 +286,12 @@ LANE_PASS_BASE=''
 # Pull requests the merged-result check held or updated in this run, number to
 # verdict. Shown in the queue view the same way as the numbered hold.
 declare -A LANE_MRC_HELD=()
+# What the merged-result check concluded for a head in THIS run, `<num>:<sha>`
+# -> verdict. A head held after a red result (its update refused, a fork) is
+# not checked again on the next pass of the same run: the answer for the same
+# head on a tip that moved only by the lane's own merges is not worth another
+# timeout's worth of the lock.
+declare -A LANE_MRC_DONE=()
 
 # `-` for an unknown field, never the empty string: every row is split on tabs
 # further down, tab is IFS whitespace, and an empty field would collapse and
@@ -3424,6 +3432,11 @@ lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file>
 # the candidate was held or updated instead.
 lane_merged_result_guard() {
   local num="$1" sha="$2" tip_date='' tip_epoch='' green='' green_epoch='' spent plan res rc secs verdict would work
+  if [ -n "${LANE_MRC_DONE[$num:$sha]:-}" ]; then
+    echo "lane: #$num NOT merged — the merged-result check already answered '${LANE_MRC_DONE[$num:$sha]}' for ${sha:0:8} in this run; not checked again until the head moves or the next run"
+    LANE_MRC_HELD[$num]="${LANE_MRC_DONE[$num:$sha]}"
+    return 2
+  fi
   if tip_date="$(gh api "repos/$R/commits/$LANE_BASE" --jq '.commit.committer.date' 2>/dev/null)" && [ -n "$tip_date" ]; then
     tip_epoch="$(date -u -d "$tip_date" +%s 2>/dev/null)" || tip_epoch=''
   fi
@@ -3467,8 +3480,14 @@ lane_merged_result_guard() {
   # One line per check, always in the same shape, so the cost and the catch
   # rate can be read straight off the lane's logs.
   echo "lane: merged-result #$num ${sha:0:8} on ${MRC_TIP:0:8} (fork ${MRC_FORK:0:8}): rc=$rc in ${secs}s → $would (mode=$MERGED_RESULT_MODE)"
+  # The output is the pull request's code talking: between stop-commands it
+  # cannot issue a workflow command (a mask, a fake notice, an endgroup).
+  local stop
+  stop="mrc-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')${RANDOM}"
   echo "::group::merged-result #$num output (last 60 lines)"
+  echo "::stop-commands::$stop"
   tail -n 60 "$work/out" 2>/dev/null || true
+  echo "::$stop::"
   echo "::endgroup::"
   if [ "$MERGED_RESULT_MODE" = "report" ]; then
     [ "$would" = merge ] || echo "::notice::lane: merged-result #$num would be '$would' under enforce; report mode merges as before"
@@ -3484,6 +3503,7 @@ lane_merged_result_guard() {
   esac
   # update:behind(...), the strict base's answer, for this one candidate.
   LANE_MRC_HELD[$num]="$verdict"
+  LANE_MRC_DONE[$num:$sha]="$verdict"
   local update_err
   if update_err="$(gh api -X PUT "repos/$R/pulls/$num/update-branch" \
     -f expected_head_sha="$sha" --silent 2>&1)"; then

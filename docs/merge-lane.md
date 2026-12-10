@@ -2148,11 +2148,14 @@ commits it is behind touched, which is the union a pairwise break lives in.
 | red | `update:behind(merged-result-red)`: the branch is updated, its own CI re-runs, one comment per head with the last lines of output | merge, with a notice saying what enforce would have done |
 | out of time | `update:behind(merged-result-timeout)`, never a merge | merge |
 | conflict with the tip | `hold:merged-result-conflict` for this pass | merge (GitHub refuses it anyway) |
-| unreadable (fetch failed, head moved, no image, no docker) | `hold:merged-result-unread`, never merged unchecked | merge |
+| unreadable (fetch failed or over its two minutes, head moved, no image, no docker, docker itself failed with 125) | `hold:merged-result-unread`, never merged unchecked | merge |
 | not enough of the run left | `hold:merged-result-no-time`: checked first on the next pass | merge |
 
 A held or updated candidate does not use up one of the pass's `max-actions`, and
-the rest of the batch goes on. Each check logs one line in a fixed shape, so the
+the rest of the batch goes on. A head that the check found red is not checked
+again in the same run, even when its update was refused (a fork). The command
+cannot answer in the lane's own codes: an exit of 3, 200 or 201 counts as red,
+so a command can never claim "not behind". Each check logs one line in a fixed shape, so the
 cost and the catch rate can be read off the lane's logs:
 
 ```
@@ -2163,7 +2166,8 @@ lane: merged-result #N <head> on <tip> (fork <sha>): rc=<n> in <s>s → <verdict
 the merge App's token, which can write the default branch, and the command runs
 code from the pull request (its package scripts, its compiler plugins). A
 process with the same uid can read the lane's environment through `/proc`. In a
-container it sees its own throwaway repository checked out at the merged commit,
+container it sees its own throwaway repository checked out at the merged commit. That
+repository is a fresh directory for every check and is never reused,
 plus the lane's object store mounted read-only (borrowed through `alternates`,
 so nothing is copied). It sees no token, no docker socket, and no host process.
 The lane's own repository is never mounted writable, because a hook or config
@@ -2171,12 +2175,17 @@ line planted there would run in the lane's next git call. Every host-side git
 call also runs with hooks off and without the token in its environment. The
 output is written by the lane from the container's stdout to a file outside
 every mount, so the container cannot replace it with a link to something the
-lane can read. The network is the runner's default, because a package install
+lane can read. On a rootless daemon (the pool) the container runs as its own root, which is
+the slot's uid. On a rootful one (a GitHub-hosted runner) it runs as the lane's
+uid, so it leaves nothing behind that the lane cannot delete. The output reaches
+the log between `::stop-commands::` markers, so it cannot issue workflow
+commands. The network is the runner's default, because a package install
 needs one. That is the egress the pull request's own CI already has on the same
 host, under the same per-slot metadata fence. In total the check gets no more
-access than the pull request's own CI. The read token that fetches the two commits reaches git
-through `GIT_CONFIG_*` environment variables, never through argv or
-`.git/config`. The fetch is full history, not `--filter=blob:none`, because the
+access than the pull request's own CI. The token that fetches the two commits is the job's own
+`github.token`, which has `contents: read` and also `actions: write`. It reaches
+only the fetch, through `GIT_CONFIG_*` environment variables, never through argv
+or `.git/config`. It is removed from every other git call's environment. The fetch is full history, not `--filter=blob:none`, because the
 container has no credentials for a partial clone's lazy fetches. The self-test
 asserts that the `docker run` line forwards only the `MERGED_RESULT_*` facts.
 
@@ -2190,11 +2199,15 @@ afford. A check that times out becomes an update, which costs the full CI run
 that strict up-to-date would have charged anyway. Turning strict on instead
 costs a full CI run for *every* behind pull request on *every* merge. The check
 costs one compile-level run per merge, and a full CI run only for the
-candidates it finds broken. A check is never started unless its timeout, plus a
-minute for the fetch, still fits in 780 seconds of the run (the job's 15-minute
-ceiling minus two minutes to publish), and the timeout is capped at 600 seconds.
+candidates it finds broken. A check starts only if its timeout, a two-minute fetch allowance
+(enforced) and the 15-second kill grace still fit in 720 seconds of the run. That
+is the job's 15-minute ceiling minus the setup steps and the time to publish. The
+timeout is capped at 600 seconds.
 
-What it does **not** catch: anything the command does not run. A pair that
+What it does **not** catch: anything the command does not run. The check is
+skipped as "covered" when the tip's committer date is older than the
+candidate's first CI run. A tip pushed directly, with an older local committer
+date, can be misread that way (follow-up). A pair that
 breaks a test but still compiles goes through, and so does a tip that moves
 between the check and the merge call (a direct push to the base, since the lane
 holds the lock). `main-health` and the base-health gate remain the backstop.

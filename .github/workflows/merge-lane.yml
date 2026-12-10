@@ -508,9 +508,10 @@ on:
       merged-result-timeout-seconds:
         description: >-
           How long `merged-result-check` may run, image pull included. Out of
-          time is `update:behind`, never a merge. Capped at 600; a check that
-          cannot finish inside the lane job's ceiling is not started (the
-          candidate waits for the next pass).
+          time is `update:behind`, never a merge. Capped at 600. A check is
+          started only if it, a two-minute fetch allowance and the kill grace
+          still fit in 720 seconds of the run; otherwise the candidate waits for
+          the next pass.
         required: false
         default: '300'
         type: string
@@ -805,8 +806,10 @@ jobs:
           MERGED_RESULT_IMAGE: ${{ inputs.merged-result-image }}
           MERGED_RESULT_TIMEOUT: ${{ inputs.merged-result-timeout-seconds }}
           MERGED_RESULT_MODE: ${{ inputs.merged-result-mode }}
-          # Read-only: fetches the tip and the head for the merged-result check.
-          # Handed to git through the environment, never to the container.
+          # The job's own token (contents: read, actions: write): fetches the
+          # tip and the head for the merged-result check. Handed to git through
+          # the environment, never to the container, and removed from every
+          # other git call's environment.
           MERGED_RESULT_READ_TOKEN: ${{ github.token }}
           PRIORITY_PREFIX: ${{ inputs.priority-label-prefix }}
           BASE_HEALTH_GRACE: ${{ inputs.base-health-grace-seconds }}
