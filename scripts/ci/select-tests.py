@@ -809,6 +809,7 @@ def select(root, changed, config, lane_script, depth_override=None):
 
     starts, unmapped, whole_pkgs, reasons = set(), [], set(), []
     go_changed = []
+    go_mod_dirs = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
     for c in changed:
         if c.endswith(".go"):
             go_changed.append(c)
@@ -817,6 +818,12 @@ def select(root, changed, config, lane_script, depth_override=None):
             if c.endswith(TS_EXTS) or c.endswith(".py"):
                 starts.add(c)
                 continue
+            # A non-source file inside a Go module belongs to its Go package
+            # (testdata, embeds) even when a TS/Python file also reads it:
+            # attribute it to BOTH graphs, never only the first that claims it.
+            in_go = go_mod_dirs and owning_dir(c, go_mod_dirs) is not None
+            if in_go:
+                go_changed.append(c)
             snap = re.match(r"^(.*)/__snapshots__/(.+)\.snap$", c)
             if snap and snap.group(1) + "/" + snap.group(2) in fileset:
                 starts.add(snap.group(1) + "/" + snap.group(2))
@@ -834,10 +841,7 @@ def select(root, changed, config, lane_script, depth_override=None):
                 for r in readers:
                     graph.edge(c, r)
                 continue
-            gomod = any(os.path.basename(f) == "go.mod" for f in files)
-            if gomod and owning_dir(c, {os.path.dirname(f) for f in files
-                                        if os.path.basename(f) == "go.mod"}) is not None:
-                go_changed.append(c)
+            if in_go:
                 continue
             pkg = res.package_of(c) if res else None
             if pkg is not None and pkg != "":

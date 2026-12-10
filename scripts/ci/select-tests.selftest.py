@@ -274,6 +274,7 @@ GO = {
     "pkg/b/b.go": "package b\n",
     "cmd/c/main.go": "package main\n",
     "pkg/lone/lone.go": "package lone\n",
+    "web/fixture.test.ts": "import { readFileSync } from 'node:fs';\ntest('f', () => readFileSync('../pkg/a/testdata/in.json'));\n",
     "pkg/guard/guard_test.go": "package guard\n",
 }
 
@@ -305,6 +306,10 @@ def go_cases(root):
     rec = select(root, ["pkg/a/testdata/in.json"], env=env)
     check("Go: testdata is attributed to the package that owns it",
           go_target(rec) and "./pkg/a" in go_target(rec)[0]["files"], rec)
+    rec = select(root, ["pkg/a/testdata/in.json"], env=env)
+    check("Go: testdata a TS test also reads selects the TS reader AND the Go package with its importers",
+          "web/fixture.test.ts" in selected(rec) and go_target(rec) ==
+          [{"tool": "go", "package": ".", "files": ["./cmd/c", "./pkg/a", "./pkg/b"]}], rec)
     cfg = os.path.join(root, "..", "go-select.yml")
     with open(cfg, "w", encoding="utf-8") as fh:
         fh.write("version: 1\nalwaysRun: ['pkg/guard/*_test.go']\n")
