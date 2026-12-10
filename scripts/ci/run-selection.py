@@ -34,6 +34,11 @@ def commands(rec):
     out = []
     for t in rec.get("targets", []):
         tool, pkg, files = t.get("tool"), t.get("package") or ".", t.get("files") or []
+        # The selector refuses these; a hand-edited record must not get past
+        # here with an option dressed as a path (#1806).
+        bad = [f for f in files if f.startswith("-")]
+        if bad:
+            raise SystemExit("run-selection: %r in package %r starts with '-'" % (bad[0], pkg))
         if tool == "vitest":
             cmd = ["npx", "--no-install", "vitest", "run", "--passWithNoTests"] + files
         elif tool == "jest":

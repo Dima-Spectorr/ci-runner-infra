@@ -153,6 +153,15 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
 - The file is parsed with PyYAML when it is importable, otherwise with a strict
   subset parser (mappings of scalars and lists); a construct the subset cannot
   read is an error, never an empty list.
+- **The file is read from the pull request's head**, so a pull request can
+  reshape its own T1. It cannot turn T1 into a pass: it can never produce
+  `none` (only the lane rule can), and it never skips T2. Put
+  `.github/ci-select.yml` under CODEOWNERS beside `.github/workflows/`, so a
+  narrowing edit gets the same review as a workflow edit.
+- **The caller triggers on `pull_request`, never `pull_request_target`.** The
+  selector and T1 run the pull request's own code; under
+  `pull_request_target` that code would run with the base repository's token
+  and secrets.
 
 ---
 

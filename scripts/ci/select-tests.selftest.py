@@ -197,9 +197,30 @@ def ts_cases(root):
     rec = select(root, [A + "routes/users.ts"], lane=os.path.join(root, "nope.sh"))
     check("fail-safe: a missing lane rule is `full`",
           rec["verdict"] == "full" and "fail-safe" in rec["reason"], rec)
+    dash_cases(root)
     rec = select(root, [A + "routes/users.ts"], env={"SELECT_TESTS_GO_CMD": "not json"})
     check("fail-safe: no Go in the diff never consults the Go toolchain",
           rec["verdict"] == "targets", rec)
+
+
+def dash_cases(root):
+    # A test file named like an option would reach the runner as one (#1806).
+    write(root, {"apps/gw/-x.test.ts": "import { h } from './src/h.ts';\n"})
+    try:
+        rec = select(root, ["apps/gw/src/h.ts"])
+        check("fail-safe: a selected file whose name starts with '-' is `full`",
+              rec["verdict"] == "full" and "starts with '-'" in rec["reason"], rec)
+    finally:
+        os.remove(os.path.join(root, "apps/gw/-x.test.ts"))
+    rs = os.path.join(os.path.dirname(SELECTOR), "run-selection.py")
+    sel = os.path.join(root, "..", "dash-selection.json")
+    with open(sel, "w", encoding="utf-8") as fh:
+        json.dump({"verdict": "targets", "targets": [
+            {"tool": "vitest", "package": "apps/gw", "files": ["--reporter=x"]}]}, fh)
+    p = subprocess.run([sys.executable, rs, sel, "--root", root, "--dry-run"],
+                       capture_output=True, text=True, check=False)
+    check("run-selection: refuses a file argument that starts with '-'",
+          p.returncode != 0 and "starts with '-'" in (p.stderr + p.stdout), None)
 
 
 def config_parser_cases():
