@@ -330,6 +330,7 @@ jobs:
     needs: select
     if: needs.select.outputs.verdict == 'targets'
     # dynamic-runner-allowed(t1, #1798): the label is a workflow_call input, scoped by the calling repository
+    # full-history-checkout(t1, #1800): runs the CALLER's commands, which may read blobs through git; a partial clone's lazy fetch failed on a pool (IntegrateIT #40444), so it stays a full clone here
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 30
     permissions:
@@ -339,7 +340,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
 
       - name: Check out the runner
@@ -404,6 +404,7 @@ jobs:
       && (needs.select.outputs.draft != 'true' || inputs.force-full)
       && !inputs.t2-external }}
     # dynamic-runner-allowed(t2, #1798): the label is a workflow_call input, scoped by the calling repository
+    # full-history-checkout(t2, #1800): runs the CALLER's commands, which may read blobs through git; a partial clone's lazy fetch failed on a pool (IntegrateIT #40444), so it stays a full clone here
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 120
     permissions:
@@ -417,7 +418,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
 
       - name: Setup

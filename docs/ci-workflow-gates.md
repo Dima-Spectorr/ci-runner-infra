@@ -715,8 +715,15 @@ the rule RUNNER5 and PIN4 already follow.
 ## `check-checkout-history.sh`
 
 ```
-bash scripts/ci/check-checkout-history.sh [--selftest] [<file>...]
+bash scripts/ci/check-checkout-history.sh [--require-partial-clone] [--selftest] [<file>...]
 ```
+
+**Advisory by default (#1800).** CHECKOUT1 and CHECKOUT2 print as warnings and
+the gate exits 0. A partial clone fetches any other blob lazily from the
+promisor remote. That fetch failed on IntegrateIT's pool for jobs whose called
+scripts read file contents through git, and this gate cannot see into a called
+script. Pass `--require-partial-clone` once every flagged job has run green on
+a partial clone, or declares a full clone. This repository does.
 
 | id | Rule |
 |---|---|

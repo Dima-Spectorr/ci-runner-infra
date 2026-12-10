@@ -1306,7 +1306,7 @@ scripts/ci/check-action-pins.sh  every third-party action pinned to a commit
 scripts/ci/check-workflow-permissions.sh
                                  what a job may do to the repo, stated not inherited
 scripts/ci/check-checkout-history.sh
-                                 a pool job's full-history checkout is a partial clone
+                                 a full-history checkout's partial clone, opt-in per job
 scripts/ci/check-e2e-policy.sh   does a consumer's browser suite report honestly, and fast
 scripts/ci/egress-destinations.sh
                                  where the pool connected out to, diffed against
