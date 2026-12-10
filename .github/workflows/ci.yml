@@ -988,6 +988,20 @@ jobs:
       - name: merge-lane retry decision self-test
         run: bash scripts/ci/merge-lane-retry-decision.selftest.sh
 
+      # The nightly miss check (#1799) is how a consumer learns its fast tier
+      # skipped a test that broke. Its failure is SILENCE — a miss classified
+      # as explained or unattributed files nothing — so every outcome, the
+      # issue dedupe and the JUnit shapes of vitest, jest, pytest and go are
+      # pinned here. A step for the reason above: no new check name.
+      - name: selection-miss self-test
+        run: python3 scripts/ci/selection-miss.selftest.py
+
+      # The measurement a tiered-CI rollout is judged by (runner-hours per PR,
+      # red/superseded share, time-to-first-red, miss rate, T1 saving), pinned
+      # on a hand-computed fixture so a refactor cannot move the numbers.
+      - name: analyze-pr-ci self-test
+        run: python3 scripts/ci/measure/analyze-pr-ci.selftest.py
+
   shell-runner-policy:
     name: Shell — runner policy
     runs-on: ubuntu-latest
