@@ -200,7 +200,10 @@ permissions:
 
 jobs:
   tiered:
-    uses: <org>/ci-runner-infra/.github/workflows/tiered-ci.yml@<40-char-commit-sha> # vX.Y.Z
+    # The first release that ships this workflow replaces the next line with
+    # its real pin (`…/tiered-ci.yml` + 40-char commit SHA + `# vX.Y.Z`);
+    # `docs-pins.selftest.sh` verifies every documented pin against its tag.
+    uses: <tiered-ci.yml at a release commit SHA, with its version comment>
     with:
       runs-on: <Repo>                               # the pool label
       setup-command: pnpm install --frozen-lockfile
