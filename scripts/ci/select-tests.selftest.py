@@ -274,6 +274,7 @@ GO = {
     "pkg/b/b.go": "package b\n",
     "cmd/c/main.go": "package main\n",
     "pkg/lone/lone.go": "package lone\n",
+    "pkg/guard/guard_test.go": "package guard\n",
 }
 
 GO_STUB = r'''
@@ -304,6 +305,12 @@ def go_cases(root):
     rec = select(root, ["pkg/a/testdata/in.json"], env=env)
     check("Go: testdata is attributed to the package that owns it",
           go_target(rec) and "./pkg/a" in go_target(rec)[0]["files"], rec)
+    cfg = os.path.join(root, "..", "go-select.yml")
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write("version: 1\nalwaysRun: ['pkg/guard/*_test.go']\n")
+    rec = select(root, ["pkg/lone/lone.go"], config=os.path.abspath(cfg), env=env)
+    check("Go: an alwaysRun test runs as its package, beside the selected ones",
+          go_target(rec) == [{"tool": "go", "package": ".", "files": ["./pkg/guard", "./pkg/lone"]}], rec)
     rec = select(root, ["pkg/gone/gone.go"], env=env)
     check("Go: a .go file in no package (a removed package) is `full`",
           rec["verdict"] == "full", rec)

@@ -881,6 +881,19 @@ def select(root, changed, config, lane_script, depth_override=None):
                    for k, v in sorted(targets.items())]
     if go_changed:
         out_targets += go_select(root, files, go_changed)
+    # A Go test named by alwaysRun runs as its package directory in its
+    # module's target; dropping it would list it in always_run and run nothing.
+    go_mods = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
+    for t in sorted(a for a in always if a.endswith(".go")):
+        mod = owning_dir(t, go_mods)
+        if mod is None:
+            raise SelectError("alwaysRun: %s is in no Go module" % t)
+        d = os.path.dirname(t[len(mod) + 1:] if mod else t)
+        tgt = next((x for x in out_targets if x["tool"] == "go" and x["package"] == (mod or ".")), None)
+        if tgt is None:
+            tgt = {"tool": "go", "package": mod or ".", "files": []}
+            out_targets.append(tgt)
+        tgt["files"] = sorted(set(tgt["files"]) | {"./" + d if d else "."})
 
     lint = {}
     for c in changed:
