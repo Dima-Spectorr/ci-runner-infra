@@ -762,6 +762,15 @@ jobs:
       - name: lane-decision self-test
         run: bash scripts/ci/lane-decision.selftest.sh
 
+      # The test selector decides what a consumer's FIRST tier runs (#1797).
+      # Its dangerous direction is the narrow one: a selection that misses a
+      # reachable test turns the fast tier green on a change that breaks it.
+      # Every fixture asserts both the tests that must be selected and the
+      # ones that must not, and every error path must come out `full`. The
+      # hosted image ships Go, so the real-toolchain case runs here too.
+      - name: select-tests self-test
+        run: python3 scripts/ci/select-tests.selftest.py
+
       # The lane rule decides how much CI to run; this one decides whether to
       # run it AT ALL, by claiming a lane's inputs are byte-identical to a tree
       # already tested. A wrong verdict here is a green light over code nobody
