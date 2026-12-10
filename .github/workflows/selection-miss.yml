@@ -1,0 +1,241 @@
+name: Selection miss check
+
+# The nightly half of the tiered CI model (#1799, epic #1796). A consumer's
+# nightly full run (T3) on its default branch calls this AFTER its tests, and
+# this turns every failing test that the fast tier (T1) did not select for the
+# pull request that plausibly caused it into a `ci-selection-miss` issue with a
+# proposed `.github/ci-select.yml` line.
+#
+# Selection is measured, not trusted: T1 runs a bounded slice of the suite, so
+# its one dangerous failure is a skipped test that breaks. T2 and T3 still run
+# everything, so a miss costs time, never correctness — and this is what makes
+# that cost visible and self-correcting.
+#
+# WHAT THE CONSUMER MUST PROVIDE
+#
+#   - its tiered pull-request workflow uploads the `ci-selection` artifact
+#     (`docs/ci-selection-record.md`), and
+#   - its nightly uploads the JUnit XML of the full run as an artifact before
+#     calling this, and calls it with `if: ${{ !cancelled() }}` so a red
+#     nightly — the only interesting one — still reaches it.
+#
+# The decision lives in `scripts/ci/selection-miss.py`, driven by
+# `scripts/ci/selection-miss.selftest.py`; nothing here decides anything.
+#
+# No `concurrency:` here: a callee-level group is acquired by the CALLER's run
+# and fails the job in one second with no log when the caller holds a group of
+# the same name (`docs/branch-reaper.md`). Serialising nightlies is the
+# caller's to declare.
+
+on:
+  workflow_call:
+    inputs:
+      junit-artifact:
+        description: >-
+          Glob of the artifact name(s) in THIS run that hold the nightly's JUnit
+          XML, downloaded with `actions/download-artifact` `pattern`. Empty
+          skips the download, for a caller that wrote the files to the
+          workspace of this job some other way.
+        required: false
+        default: 'junit-*'
+        type: string
+      junit-glob:
+        description: >-
+          Glob, relative to the downloaded artifacts, of the JUnit files to
+          read. `**` crosses directories. vitest, jest (jest-junit), pytest
+          (`--junitxml`) and go-junit-report are understood; a test is named
+          by its file, and a Go test by its package directory.
+        required: false
+        default: '**/*.xml'
+        type: string
+      tiered-workflow:
+        description: >-
+          File name of YOUR pull-request workflow that uploads the selection
+          record, for example `pr-check.yml`. Empty searches every
+          pull_request run of the head commit, which costs more API calls.
+        required: false
+        default: ''
+        type: string
+      selection-artifact:
+        description: Name of the selection-record artifact the pull-request workflow uploads.
+        required: false
+        default: ci-selection
+        type: string
+      t3-workflow:
+        description: >-
+          File name of the nightly workflow whose last GREEN run on the default
+          branch starts the window of merged pull requests. Empty means the
+          calling workflow itself, which is almost always right.
+        required: false
+        default: ''
+        type: string
+      since:
+        description: >-
+          An ISO-8601 time that overrides the window start. For a backfill or a
+          manual re-check; leave empty on a schedule.
+        required: false
+        default: ''
+        type: string
+      window-days:
+        description: Window length in days when no green nightly run exists yet.
+        required: false
+        default: 7
+        type: number
+      dry-run:
+        description: >-
+          Print every issue that would be opened or commented on, and file
+          nothing. Use it for the first week on a new repository.
+        required: false
+        default: false
+        type: boolean
+      runs-on:
+        description: >-
+          Where the check runs. It is API calls only — no checkout of your
+          repository, no build — so `ubuntu-latest` is right for a public
+          repository and any small Linux label for a private one. ONE LABEL, OR
+          A JSON ARRAY IN A STRING, never a YAML sequence.
+        required: false
+        default: ubuntu-latest
+        type: string
+      implementation-repository:
+        description: >-
+          Where `scripts/ci/selection-miss.py` lives. A reusable workflow's
+          checkout clones the CALLER, so this names its own repository.
+        required: false
+        default: Dima-Spectorr/ci-runner-infra
+        type: string
+      implementation-ref:
+        description: >-
+          LEAVE IT UNSET. Empty means the commit this workflow file was called
+          at, read from the caller's own `uses:` line, so script and workflow
+          are the same release by construction (#1556).
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  miss:
+    name: Selection miss check
+    # dynamic-runner-allowed(miss, #1799): the label is a workflow_call input, scoped by the calling repository
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read        # the repository tree, to resolve test names to paths
+      actions: read         # workflow runs and the selection-record artifacts
+      pull-requests: read   # the pull requests merged in the window
+      issues: write         # the `ci-selection-miss` label, issues and comments
+    steps:
+      - name: Resolve the callee's own commit
+        id: callee
+        env:
+          READ_TOKEN: ${{ github.token }} # read-only: the caller file and a tag; never the gh CLI, which acts as the App
+          IMPLEMENTATION_REPOSITORY: ${{ inputs.implementation-repository }}
+          IMPLEMENTATION_REF: ${{ inputs.implementation-ref }}
+          CALLEE_PATH: .github/workflows/selection-miss.yml
+        run: |
+          set -euo pipefail
+          die() {
+            echo "::error title=reusable workflow::cannot pin this workflow to its own commit: $*. Refusing to fall back to the default branch (#1555)."
+            exit 1
+          }
+          api=${GITHUB_API_URL:-https://api.github.com}
+          fetch() { # <accept> <url>
+            # The token reaches curl on stdin (-K -), never in argv: argv is
+            # readable through /proc/<pid>/cmdline, and on a host shared by
+            # several repositories that is another repository's job (#1640).
+            # printf is a builtin, so the token is in no process's argv.
+            printf 'header = "Authorization: Bearer %s"\n' "$READ_TOKEN" |
+              curl -sSfL --retry 3 --retry-delay 2 -K - -H "Accept: $1" "$2"
+          }
+          ref=$IMPLEMENTATION_REF
+          from="input implementation-ref"
+          if [ -z "$ref" ]; then
+            caller=${GITHUB_WORKFLOW_REF:-}
+            if [ -z "$caller" ] || [ -z "${GITHUB_WORKFLOW_SHA:-}" ]; then die "GITHUB_WORKFLOW_REF or GITHUB_WORKFLOW_SHA is unset"; fi
+            path=${caller#"$GITHUB_REPOSITORY"/}
+            path=${path%%@*}
+            [ "$path" != "${caller%%@*}" ] || die "GITHUB_WORKFLOW_REF '$caller' names no file in $GITHUB_REPOSITORY"
+            body=$(fetch application/vnd.github.raw "$api/repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_WORKFLOW_SHA") ||
+              die "cannot read the calling workflow $path at $GITHUB_WORKFLOW_SHA"
+            refs=$(printf '%s\n' "$body" | awk -v want="$IMPLEMENTATION_REPOSITORY/$CALLEE_PATH" \
+              -v self="$GITHUB_REPOSITORY" -v repo="$IMPLEMENTATION_REPOSITORY" \
+              -v here="$GITHUB_WORKFLOW_SHA" -v local_path="./$CALLEE_PATH" '
+              {
+                line = $0
+                sub(/^[ \t]*(-[ \t]+)?/, "", line)
+                if (line !~ /^uses:[ \t]/) next
+                sub(/^uses:[ \t]+/, "", line)
+                gsub(/["\047]/, "", line)
+                sub(/[ \t].*$/, "", line)
+                if (line == local_path && tolower(repo) == tolower(self)) { print here; next }
+                at = index(line, "@")
+                if (at && tolower(substr(line, 1, at - 1)) == tolower(want)) print substr(line, at + 1)
+              }' | sort -u)
+            n=$(printf '%s' "$refs" | grep -c . || true)
+            [ "$n" = 1 ] || die "$path at $GITHUB_WORKFLOW_SHA has $n distinct uses: refs for $IMPLEMENTATION_REPOSITORY/$CALLEE_PATH (need exactly 1): $(printf '%s' "$refs" | tr '\n' ' ')"
+            ref=$refs
+            from="$path"
+          fi
+          if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$ref
+          else
+            sha=$(fetch application/vnd.github.sha "$api/repos/$IMPLEMENTATION_REPOSITORY/commits/$ref") ||
+              die "cannot resolve ref '$ref' in $IMPLEMENTATION_REPOSITORY"
+          fi
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "ref '$ref' resolved to '$sha', not a commit sha"
+          echo "callee: implementation $IMPLEMENTATION_REPOSITORY@$sha, pinned by $from (ref $ref)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the checker's implementation
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.implementation-repository }}
+          ref: ${{ steps.callee.outputs.sha }}
+          path: .selection-miss
+          persist-credentials: false
+
+      # The fleet's self-hosted images do not ship `gh`; see `scripts/ci/ensure-gh.sh`.
+      - name: Ensure the GitHub CLI
+        run: bash .selection-miss/scripts/ci/ensure-gh.sh
+        env:
+          GH_DOWNLOAD_TOKEN: ${{ github.token }}
+
+      - name: Download the nightly's JUnit results
+        if: inputs.junit-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.junit-artifact }}
+          path: junit
+
+      # Every input reaches the script as an environment variable; none is
+      # expanded into the shell.
+      - name: Check failing tests against the selection records
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JUNIT_GLOB: ${{ inputs.junit-glob }}
+          JUNIT_FROM_ARTIFACT: ${{ inputs.junit-artifact != '' }}
+          TIERED_WORKFLOW: ${{ inputs.tiered-workflow }}
+          SELECTION_ARTIFACT: ${{ inputs.selection-artifact }}
+          T3_WORKFLOW: ${{ inputs.t3-workflow }}
+          SINCE: ${{ inputs.since }}
+          WINDOW_DAYS: ${{ inputs.window-days }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          wf=$T3_WORKFLOW
+          if [ -z "$wf" ]; then
+            ref=${GITHUB_WORKFLOW_REF%%@*}
+            wf=${ref##*/}
+          fi
+          glob=$JUNIT_GLOB
+          if [ "$JUNIT_FROM_ARTIFACT" = true ]; then glob="junit/$glob"; fi
+          args=(--repo "$GITHUB_REPOSITORY" --junit "$glob" --t3-workflow "$wf"
+            --tiered-workflow "$TIERED_WORKFLOW" --artifact "$SELECTION_ARTIFACT"
+            --window-days "$WINDOW_DAYS"
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          if [ -n "$SINCE" ]; then args+=(--since "$SINCE"); fi
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          python3 .selection-miss/scripts/ci/selection-miss.py "${args[@]}"

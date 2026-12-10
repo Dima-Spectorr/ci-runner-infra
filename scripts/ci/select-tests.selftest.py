@@ -110,6 +110,9 @@ TS = {
     "apps/api/src/fixtures/users-data.csv": "id,name\n1,x\n",
     "apps/api/src/fixtures/orphan.yaml": "k: v\n",
     "apps/api/src/__snapshots__/app.test.ts.snap": "// snapshot\n",
+    "apps/gw/package.json": '{"name": "@fx/gw", "scripts": {"test": "npm run generate && node --test \\"src/**/*.test.ts\\""}}\n',
+    "apps/gw/src/h.ts": "export const h = 1;\n",
+    "apps/gw/src/h.test.ts": "import { test } from 'node:test';\nimport { h } from './h.ts';\ntest('h', () => h);\n",
     ".github/ci-select.yml": "version: 1\ndepth: 2\nalwaysRun:\n  - '**/*.guard.test.ts'   # scanners read the tree, not imports\nhubs: [apps/api/src/test-support/**]\n",
 }
 
@@ -129,6 +132,10 @@ def ts_cases(root):
                             "src/routes/users.test.ts", "src/repo.guard.test.ts"])} in rec["targets"], rec)
     check("TS: lint lists only the changed file, package-relative",
           rec["lint"] == [{"package": "apps/api", "files": ["src/routes/users.ts"]}], rec)
+
+    rec = select(root, ["apps/gw/src/h.ts"])
+    check("TS: a package whose test script is `node --test` gets the built-in runner",
+          {"tool": "node-test", "package": "apps/gw", "files": ["src/h.test.ts"]} in rec["targets"], rec)
 
     rec = select(root, ["packages/lib/src/a.ts"])
     expect("TS: `import type` and a barrel re-export are edges; depth 2 stops there",
@@ -268,6 +275,7 @@ GO = {
     "cmd/c/main.go": "package main\n",
     "pkg/lone/lone.go": "package lone\n",
     "web/fixture.test.ts": "import { readFileSync } from 'node:fs';\ntest('f', () => readFileSync('../pkg/a/testdata/in.json'));\n",
+    "pkg/guard/guard_test.go": "package guard\n",
 }
 
 GO_STUB = r'''
@@ -302,6 +310,12 @@ def go_cases(root):
     check("Go: testdata a TS test also reads selects the TS reader AND the Go package with its importers",
           "web/fixture.test.ts" in selected(rec) and go_target(rec) ==
           [{"tool": "go", "package": ".", "files": ["./cmd/c", "./pkg/a", "./pkg/b"]}], rec)
+    cfg = os.path.join(root, "..", "go-select.yml")
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write("version: 1\nalwaysRun: ['pkg/guard/*_test.go']\n")
+    rec = select(root, ["pkg/lone/lone.go"], config=os.path.abspath(cfg), env=env)
+    check("Go: an alwaysRun test runs as its package, beside the selected ones",
+          go_target(rec) == [{"tool": "go", "package": ".", "files": ["./pkg/guard", "./pkg/lone"]}], rec)
     rec = select(root, ["pkg/gone/gone.go"], env=env)
     check("Go: a .go file in no package (a removed package) is `full`",
           rec["verdict"] == "full", rec)

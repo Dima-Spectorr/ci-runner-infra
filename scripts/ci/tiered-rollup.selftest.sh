@@ -58,6 +58,8 @@ cat >"$WORK/sel.json" <<'JSON'
   {"tool": "vitest", "package": "apps/api", "files": ["src/a.test.ts"]},
   {"tool": "jest", "package": "web", "files": []},
   {"tool": "go", "package": ".", "files": ["./pkg/a"]},
+  {"tool": "node-test", "package": "svc/gw", "files": ["src/a.test.ts"]},
+  {"tool": "node-test", "package": "svc/bo", "files": []},
   {"tool": "pytest", "package": ".", "files": ["tests/test_a.py"]}]}
 JSON
 out=$(python3 "$HERE/run-selection.py" "$WORK/sel.json" --dry-run 2>&1)
@@ -68,6 +70,8 @@ check_line() { # <desc> <expected substring>
 check_line "vitest target runs its files from its package" "(cd apps/api && npx --no-install vitest run --passWithNoTests src/a.test.ts)"
 check_line "jest with no files runs the whole package" "(cd web && npx --no-install jest --passWithNoTests)"
 check_line "go target tests its package dirs" "(cd . && go test ./pkg/a)"
+check_line "node-test target runs its files with the built-in runner" "(cd svc/gw && node --test src/a.test.ts)"
+check_line "node-test with no files runs the package's own test script" "(cd svc/bo && npm test)"
 check_line "pytest target runs its files" "(cd . && python3 -m pytest tests/test_a.py)"
 echo '{"verdict": "targets", "targets": [{"tool": "unknown", "package": "x", "files": ["a"]}]}' >"$WORK/unk.json"
 if python3 "$HERE/run-selection.py" "$WORK/unk.json" --dry-run >/dev/null 2>&1; then

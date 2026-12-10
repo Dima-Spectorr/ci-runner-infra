@@ -10,6 +10,7 @@
 #
 #   vitest  npx --no-install vitest run --passWithNoTests <files...>
 #   jest    npx --no-install jest --passWithNoTests --runTestsByPath <files...>
+#   node-test  node --test <files...>   (no files: npm test, the package's own run)
 #   go      go test <package dirs...>
 #   pytest  python3 -m pytest <files...>
 #
@@ -38,6 +39,8 @@ def commands(rec):
         elif tool == "jest":
             cmd = ["npx", "--no-install", "jest", "--passWithNoTests"]
             cmd += (["--runTestsByPath"] + files) if files else []
+        elif tool == "node-test":
+            cmd = (["node", "--test"] + files) if files else ["npm", "test"]
         elif tool == "go":
             cmd = ["go", "test"] + (files or ["./..."])
         elif tool == "pytest":
