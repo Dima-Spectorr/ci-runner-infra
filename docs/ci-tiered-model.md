@@ -248,6 +248,7 @@ nothing about the merge path changes.
 | `t2-command` / `t2-matrix` | one is required (none with `t2-external`) | today's run; the matrix is `[{name, command}]` |
 | `t2-external` | `false` | the caller runs T2 itself — see below |
 | `force-full` | `false` | skip selection; lets a draft run T2 |
+| `go-version-file` | `''` | a `go.mod` path: select, T1 and T2 install that Go (`actions/setup-go`, no Actions cache) first. **Required for Go**: the pool image has no Go, and selection runs with `GOTOOLCHAIN=local`, so without it every Go change is `full` |
 | `config` | `.github/ci-select.yml` | |
 | `lane-code-inputs` | `''` | `LANE_CODE_INPUTS` for the lane rule |
 

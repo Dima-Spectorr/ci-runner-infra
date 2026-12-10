@@ -110,6 +110,15 @@ on:
         required: false
         default: false
         type: boolean
+      go-version-file:
+        description: >-
+          A go.mod (or .go-version) path. When set, select, T1 and every T2 leg
+          install that Go with actions/setup-go before running. The pool image
+          ships no Go, and go list cannot fetch a newer toolchain from a pool
+          subnet, so without it a Go change is always a full verdict.
+        required: false
+        default: ''
+        type: string
       config:
         description: Path of the repository's selection declaration.
         required: false
@@ -251,6 +260,15 @@ jobs:
           path: .tiered-ci-impl
           persist-credentials: false
 
+      - name: Set up Go
+        if: inputs.go-version-file != ''
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          # No Actions cache: pool hosts keep GOMODCACHE on the host, and the
+          # cache step fails outright when go.sum is not at the repository root.
+          cache: false
+
       - name: Select
         id: select
         env:
@@ -260,6 +278,10 @@ jobs:
           FORCE_FULL: ${{ inputs.force-full }}
           CONFIG: ${{ inputs.config }}
           LANE_CODE_INPUTS: ${{ inputs.lane-code-inputs }}
+          # Never download a toolchain mid-selection: a pool subnet cannot reach
+          # the Go proxy, and a Go older than go.mod then fails at once (full)
+          # instead of hanging on the fetch. go-version-file installs the right one.
+          GOTOOLCHAIN: local
         run: |
           set -euo pipefail
           impl=.tiered-ci-impl/scripts/ci
@@ -356,6 +378,15 @@ jobs:
           name: ci-selection
           path: ${{ runner.temp }}/selection
 
+      - name: Set up Go
+        if: inputs.go-version-file != ''
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          # No Actions cache: pool hosts keep GOMODCACHE on the host, and the
+          # cache step fails outright when go.sum is not at the repository root.
+          cache: false
+
       - name: Setup
         if: inputs.setup-command != ''
         env:
@@ -419,6 +450,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Set up Go
+        if: inputs.go-version-file != ''
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          # No Actions cache: pool hosts keep GOMODCACHE on the host, and the
+          # cache step fails outright when go.sum is not at the repository root.
+          cache: false
 
       - name: Setup
         if: inputs.setup-command != ''
