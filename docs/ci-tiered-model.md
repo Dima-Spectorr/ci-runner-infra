@@ -132,6 +132,8 @@ testGlobs:                     # replaces the defaults below when given
   - "**/*.test.ts"
 exclude:                       # added to the default excludes
   - "generated/**"
+goTags:                        # Go build tags for `go list` and `go test`
+  - integration
 ```
 
 Globs are repository-relative with `/` separators: `*` stays inside one path
@@ -148,6 +150,14 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
 - **`hubs`** is for files whose change genuinely reaches everything — a shared
   test server that boots every route, a global setup. Listing one is cheaper
   than raising `depth` for the whole repository.
+- **`goTags`** is for Go packages whose every file sits behind a build tag
+  (`//go:build integration`). Without the tag `go list` does not see the
+  package, so a change there is `full`. With it, the package is selected and
+  T1 runs `go test -tags <tags>`. Names only: letters, digits, `_` and `.`.
+- **UI suites (Playwright and similar) are not selected.** A browser test
+  reaches the app over HTTP, not by import, so no graph links them. They stay
+  in T2, which runs after every green T1. To run one in T1 as well, name it in
+  `alwaysRun`.
 - **Unknown keys are an error (`full`)**, because the likeliest unknown key is a
   typo of a widening one (`alwaysrun:`), and ignoring it would narrow silently.
 - The file is parsed with PyYAML when it is importable, otherwise with a strict

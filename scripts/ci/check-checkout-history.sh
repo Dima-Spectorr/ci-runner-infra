@@ -105,6 +105,9 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# The tree a `uses: ./…` resolves against, and the manifests already checked.
+LOCAL_ROOT="$REPO_ROOT"
+LOCAL_SEEN="|"
 
 fail=0
 REQUIRE_PARTIAL=0
@@ -306,6 +309,17 @@ def where(index, step):
     return "%s (%s)" % (text, str(label).strip()) if str(label).strip() else text
 
 
+def local_uses(steps):
+    # A `uses: ./path` step runs a local action on THIS job's runner; the
+    # shell side opens its manifest, wherever it lives (#1805).
+    if not isinstance(steps, list):
+        return
+    for step in steps:
+        uses = step.get("uses") if isinstance(step, dict) else None
+        if isinstance(uses, str) and uses.strip().startswith("./"):
+            out("#USES", uses.strip())
+
+
 def scan_steps(subject, reach, steps):
     if not isinstance(steps, list):
         return
@@ -333,6 +347,7 @@ if isinstance(jobs, dict):
     for job_id, job in jobs.items():
         if not isinstance(job, dict) or "steps" not in job:
             continue  # a `uses:` call — its callee is checked where it lives
+        local_uses(job.get("steps"))
         reach = job_reach(job)
         if reach == "hosted":
             continue
@@ -340,6 +355,7 @@ if isinstance(jobs, dict):
 elif isinstance(runs, dict) and str(runs.get("using", "")).strip().lower() == "composite":
     out("#DOC", "composite")
     scan_steps("composite", "composite", runs.get("steps"))
+    local_uses(runs.get("steps"))
 else:
     # A JavaScript or Docker action manifest, or a fragment: no checkout step
     # this gate could read.
@@ -465,6 +481,28 @@ check_file() {
   done <<EOF
 $(printf '%s\n' "$records" | grep '^#CO	')
 EOF
+
+  # A local action outside `.github/actions` is not discovered by `main`; it
+  # is opened here, at the point of use, as `check-action-pins.sh` does.
+  # LOCAL_SEEN holds every manifest already checked, so a cycle ends.
+  local lref cand manifest
+  while IFS=$'\t' read -r _ lref; do
+    [ -n "${lref:-}" ] || continue
+    lref="${lref#./}"
+    lref="${lref%/}"
+    manifest=""
+    for cand in "$LOCAL_ROOT/$lref/action.yml" "$LOCAL_ROOT/$lref/action.yaml"; do
+      [ -f "$cand" ] && { manifest="$cand"; break; }
+    done
+    [ -n "$manifest" ] || continue
+    case "$LOCAL_SEEN" in
+      *"|$manifest|"*) continue ;;
+    esac
+    LOCAL_SEEN="$LOCAL_SEEN$manifest|"
+    check_file "$manifest"
+  done <<EOF
+$(printf '%s\n' "$records" | grep '^#USES	')
+EOF
 }
 
 # SC2031: `fail` is read after the self-test's subshells wrote their own copies.
@@ -481,7 +519,7 @@ selftest() {
     local name="$1" want="$2" body="$3"
     local got out_text
     printf '%s\n' "$body" > "$tmp/wf.yml"
-    out_text="$(fail=0; REQUIRE_PARTIAL="${EXPECT_MODE:-1}"; check_file "$tmp/wf.yml" 2>&1)"
+    out_text="$(fail=0; LOCAL_ROOT="$tmp"; LOCAL_SEEN="|"; REQUIRE_PARTIAL="${EXPECT_MODE:-1}"; check_file "$tmp/wf.yml" 2>&1)"
     got="$(printf '%s\n' "$out_text" | sed -n 's/.*::error::\[\([A-Z0-9]*\)\].*/\1/p' | sort -u | tr '\n' ' ')"
     got="$(printf '%s' "$got" | sed 's/ *$//')"
     if [ "$got" != "$want" ]; then
@@ -688,6 +726,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0'
+
+  # A local action outside `.github/actions` is opened where it is used, even
+  # from a hosted job: the manifest is the composite, and its reach is its own.
+  mkdir -p "$tmp/tools/co" "$tmp/tools/loop"
+  printf '%s\n' 'runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0' > "$tmp/tools/co/action.yml"
+  expect "a local composite outside .github/actions is read" "CHECKOUT1" \
+'on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./tools/co'
+  printf '%s\n' 'runs:
+  using: composite
+  steps:
+    - uses: ./tools/loop' > "$tmp/tools/loop/action.yml"
+  expect "a local action that calls itself ends" "" \
+'on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./tools/loop'
 
   # A composite runs on its caller's runner — on this fleet, usually a pool.
   expect "full history in a composite action" "CHECKOUT1" \
@@ -933,6 +999,9 @@ EOF
   fi
 
   local f
+  for f in "${files[@]}"; do
+    LOCAL_SEEN="$LOCAL_SEEN$f|"
+  done
   for f in "${files[@]}"; do
     check_file "$f"
   done

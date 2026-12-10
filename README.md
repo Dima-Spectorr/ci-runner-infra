@@ -1297,6 +1297,7 @@ scripts/ci/select-tests.py       changed files -> the tests to run first (T1);
 scripts/ci/run-selection.py      runs a selection's targets with their runner
 scripts/ci/tiered-rollup.sh      when a tiered run adds up to green (unit-tested)
 .github/workflows/tiered-ci.yml  the reusable T0 -> T1 -> T2 workflow
+.github/workflows/ci-measure.yml  weekly CI metric per fleet repository (CI_MEASURE_REPOS)
 .github/workflows/selection-miss.yml
                                  nightly: did a full run fail a test T1 skipped?
 scripts/ci/measure/              repo-agnostic PR CI cost collector + analyzer

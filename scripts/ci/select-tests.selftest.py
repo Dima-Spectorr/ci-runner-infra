@@ -297,14 +297,18 @@ GO = {
     "pkg/lone/lone.go": "package lone\n",
     "web/fixture.test.ts": "import { readFileSync } from 'node:fs';\ntest('f', () => readFileSync('../pkg/a/testdata/in.json'));\n",
     "pkg/guard/guard_test.go": "package guard\n",
+    "pkg/integ/integ_test.go": "//go:build integration\n\npackage integ\n",
 }
 
 GO_STUB = r'''
-import json, os
+import json, os, sys
 root = os.getcwd()
 m = "example.invalid/fx"
 pk = [("pkg/a", []), ("pkg/b", [m + "/pkg/a", "fmt"]), ("cmd/c", [m + "/pkg/b"]),
       ("pkg/lone", [])]
+# Like `go list`: a package whose every file is tagged exists only with the tag.
+if "-tags" in sys.argv and "integration" in sys.argv[sys.argv.index("-tags") + 1].split(","):
+    pk.append(("pkg/integ", [m + "/pkg/a"]))
 for d, imps in pk:
     print(json.dumps({"ImportPath": m + "/" + d, "Dir": os.path.join(root, d),
                       "Imports": imps, "XTestImports": []}))
@@ -337,6 +341,32 @@ def go_cases(root):
     rec = select(root, ["pkg/lone/lone.go"], config=os.path.abspath(cfg), env=env)
     check("Go: an alwaysRun test runs as its package, beside the selected ones",
           go_target(rec) == [{"tool": "go", "package": ".", "files": ["./pkg/guard", "./pkg/lone"]}], rec)
+    rec = select(root, ["pkg/integ/integ_test.go"], env=env)
+    check("Go: a package behind a build tag is `full` without goTags",
+          rec["verdict"] == "full", rec)
+    tcfg = os.path.join(root, "..", "go-tags.yml")
+    with open(tcfg, "w", encoding="utf-8") as fh:
+        fh.write("version: 1\ngoTags: [integration]\n")
+    rec = select(root, ["pkg/integ/integ_test.go"], config=os.path.abspath(tcfg), env=env)
+    check("Go: goTags selects the tagged package and carries the tags",
+          go_target(rec) == [{"tool": "go", "package": ".", "files": ["./pkg/integ"],
+                              "tags": "integration"}], rec)
+    rec = select(root, ["pkg/a/a.go"], config=os.path.abspath(tcfg), env=env)
+    check("Go: with goTags a tagged importer is reached too",
+          "./pkg/integ" in go_target(rec)[0]["files"], rec)
+    sel = os.path.join(root, "..", "go-tags-selection.json")
+    with open(sel, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    rs = os.path.join(os.path.dirname(SELECTOR), "run-selection.py")
+    p = subprocess.run([sys.executable, rs, sel, "--root", root, "--dry-run"],
+                       capture_output=True, text=True, check=False)
+    check("run-selection: go test gets -tags from the target",
+          p.returncode == 0 and "go test -tags integration" in p.stdout, None)
+    with open(tcfg, "w", encoding="utf-8") as fh:
+        fh.write("version: 1\ngoTags: ['-toolexec=x']\n")
+    rec = select(root, ["pkg/a/a.go"], config=os.path.abspath(tcfg), env=env)
+    check("fail-safe: a goTags entry that is not a tag name is `full`",
+          rec["verdict"] == "full" and "goTags" in rec["reason"], rec)
     rec = select(root, ["pkg/gone/gone.go"], env=env)
     check("Go: a .go file in no package (a removed package) is `full`",
           rec["verdict"] == "full", rec)

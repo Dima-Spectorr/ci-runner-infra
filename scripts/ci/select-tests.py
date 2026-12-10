@@ -68,7 +68,8 @@ from collections import deque
 SELECTOR_VERSION = "1.0.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
-CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude"}
+CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags"}
+GO_TAG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 
 TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 JS_TO_TS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
@@ -246,6 +247,12 @@ def validate_config(data):
             raise SelectError("ci-select.yml: %s must be a list of glob strings" % k)
         for g in v:
             glob_re(g)
+    tags = data.get("goTags")
+    if tags is not None:
+        # Build tags reach `go list -tags` and `go test -tags`: a name, never
+        # an argument (#1805).
+        if not isinstance(tags, list) or not all(isinstance(t, str) and GO_TAG_RE.match(t) for t in tags):
+            raise SelectError("ci-select.yml: goTags must be a list of Go build-tag names")
     return data
 
 
@@ -683,7 +690,7 @@ def py_package(rel, files):
 # closure over intra-module imports, test imports included. A .go file that
 # maps to no package means a package was removed — its importers cannot be
 # found from the current graph, so the answer is `full`.
-def go_select(root, files, changed):
+def go_select(root, files, changed, tags=()):
     mods = sorted({os.path.dirname(f) for f in files
                    if f == "go.mod" or f.endswith("/go.mod")}, key=len, reverse=True)
     if not mods:
@@ -700,7 +707,10 @@ def go_select(root, files, changed):
         # canned `go`; unset, the real toolchain answers. A missing `go` is an
         # error, and an error is `full`.
         go = json.loads(os.environ.get("SELECT_TESTS_GO_CMD") or '["go"]')
-        out = run(go + ["list", "-e", "-json", "./..."], mroot)
+        # goTags: a package whose every file is behind a build tag is absent
+        # from `go list` without it, and a change there would be `full`.
+        tag_args = ["-tags", ",".join(tags)] if tags else []
+        out = run(go + ["list", "-e", "-json"] + tag_args + ["./..."], mroot)
         pkgs = []
         dec = json.JSONDecoder()
         i = 0
@@ -748,7 +758,10 @@ def go_select(root, files, changed):
                     q.append(imp)
         rev = {v: k for k, v in dir_to_pkg.items()}
         dirs = sorted("./" + rev[ip] if rev[ip] else "." for ip in seen)
-        targets.append({"tool": "go", "package": mod or ".", "files": dirs})
+        tgt = {"tool": "go", "package": mod or ".", "files": dirs}
+        if tags:
+            tgt["tags"] = ",".join(tags)
+        targets.append(tgt)
     return targets
 
 
@@ -884,7 +897,7 @@ def select(root, changed, config, lane_script, depth_override=None):
     out_targets = [{"tool": k[0], "package": k[1] or ".", "files": sorted(v)}
                    for k, v in sorted(targets.items())]
     if go_changed:
-        out_targets += go_select(root, files, go_changed)
+        out_targets += go_select(root, files, go_changed, config.get("goTags") or ())
     # A Go test named by alwaysRun runs as its package directory in its
     # module's target; dropping it would list it in always_run and run nothing.
     go_mods = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
@@ -896,6 +909,8 @@ def select(root, changed, config, lane_script, depth_override=None):
         tgt = next((x for x in out_targets if x["tool"] == "go" and x["package"] == (mod or ".")), None)
         if tgt is None:
             tgt = {"tool": "go", "package": mod or ".", "files": []}
+            if config.get("goTags"):
+                tgt["tags"] = ",".join(config["goTags"])
             out_targets.append(tgt)
         tgt["files"] = sorted(set(tgt["files"]) | {"./" + d if d else "."})
 

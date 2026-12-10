@@ -11,7 +11,7 @@
 #   vitest  npx --no-install vitest run --passWithNoTests <files...>
 #   jest    npx --no-install jest --passWithNoTests --runTestsByPath <files...>
 #   node-test  node --test <files...>   (no files: npm test, the package's own run)
-#   go      go test <package dirs...>
+#   go      go test [-tags <goTags>] <package dirs...>
 #   pytest  python3 -m pytest <files...>
 #
 # An empty `files` list runs the whole package (the selector could not narrow
@@ -47,7 +47,7 @@ def commands(rec):
         elif tool == "node-test":
             cmd = (["node", "--test"] + files) if files else ["npm", "test"]
         elif tool == "go":
-            cmd = ["go", "test"] + (files or ["./..."])
+            cmd = ["go", "test"] + (["-tags", t["tags"]] if t.get("tags") else []) + (files or ["./..."])
         elif tool == "pytest":
             cmd = ["python3", "-m", "pytest"] + files
         else:
