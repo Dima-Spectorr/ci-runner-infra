@@ -73,7 +73,7 @@ LANE_TMP="$(mktemp -d)"
 # only then removes what they were writing to. See `merge-lane-fetch.sh`.
 # `|| true` on the removal: the merged-result check can leave files a failed
 # removal would otherwise turn into the run's exit status under `set -e`.
-trap 'lane_fetch_kill; chmod -R u+rwX "$LANE_TMP" 2>/dev/null; rm -rf "$LANE_TMP" 2>/dev/null || true' EXIT
+trap 'lane_fetch_kill; chmod -R u+rwX "$LANE_TMP" 2>/dev/null || true; rm -rf "$LANE_TMP" 2>/dev/null || true' EXIT
 STATUS_WARN_ONCE="$LANE_TMP/status-surface-warned"
 SUITE_WARN_ONCE="$LANE_TMP/suite-lineage-warned"
 WORKFLOW_WARN_ONCE="$LANE_TMP/workflow-lineage-warned"
@@ -3414,7 +3414,7 @@ mrc_marker() { printf '<!-- merge-lane:merged-result:%s -->' "$1"; }
 lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file>
   local num="$1" sha="$2" verdict="$3" tip="$4" out="$5" bodies tail
   bodies="$(gh api "repos/$R/issues/$num/comments?per_page=100" --paginate --jq '.[].body' 2>/dev/null)" || bodies=''
-  if printf '%s\n' "$bodies" | grep -qF -- "$(mrc_marker "$sha")"; then return 0; fi
+  if printf '%s\n' "$bodies" | grep -cF -- "$(mrc_marker "$sha")" >/dev/null; then return 0; fi
   # The output is the pull request's own code talking. Inside a `~~~~` fence a
   # mention notifies nobody; a line that would close the fence is dropped.
   tail="$(tail -n 30 "$out" 2>/dev/null | grep -v '^[[:space:]]*~~~' | cut -c1-300)"
@@ -3496,8 +3496,11 @@ lane_merged_result_guard() {
   case "$verdict" in
     merge) return 0 ;;
     hold:*)
-      echo "::warning::lane: #$num NOT merged — $verdict. The merged result could not be built or read, so it is held for this pass; never merged unchecked."
+      echo "::warning::lane: #$num NOT merged — $verdict. The merged result could not be built or read, so it is held for the rest of this run; never merged unchecked."
       LANE_MRC_HELD[$num]="$verdict"
+      # Not re-tried in this run: a command that burns its timeout and then
+      # answers `unread` must not take the run's ceiling from everyone else.
+      LANE_MRC_DONE[$num:$sha]="$verdict"
       return 2
       ;;
   esac
@@ -3540,6 +3543,16 @@ lane_take_action() {
       # that window is a hold the lane must honour, and `sha=` cannot see either.
       # One call per merge, never per candidate. Anything but `ok` skips this
       # pull request for the pass (return 2) and the batch goes on.
+      # AND NOT IF THE MERGED RESULT IS RED (`merged-result-check`, #1820). Off,
+      # and nothing read, unless the caller declared the command. A hold or an
+      # update is return 2: not merged, not counted, the batch goes on.
+      # FIRST, before the fresh read below: the check can take minutes, and a
+      # label removed or a draft flipped while it ran must still be seen.
+      if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
+        local mrc_rc=0
+        lane_merged_result_guard "$action_num" "$action_sha" || mrc_rc=$?
+        [ "$mrc_rc" -eq 0 ] || return 2
+      fi
       local fresh=() premerge
       mapfile -t fresh < <(LANE_SNAP='' gh api "repos/$R/pulls/$action_num" \
         --jq '.state, (.draft|tostring), .head.sha, ((.labels // []) | map(.name) | join(","))' 2>/dev/null)
@@ -3574,14 +3587,6 @@ lane_take_action() {
         local numbered_rc=0
         lane_numbered_guard "$action_num" "$action_sha" || numbered_rc=$?
         [ "$numbered_rc" -eq 0 ] || return 2
-      fi
-      # AND NOT IF THE MERGED RESULT IS RED (`merged-result-check`, #1820). Off,
-      # and nothing read, unless the caller declared the command. A hold or an
-      # update is return 2: not merged, not counted, the batch goes on.
-      if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
-        local mrc_rc=0
-        lane_merged_result_guard "$action_num" "$action_sha" || mrc_rc=$?
-        [ "$mrc_rc" -eq 0 ] || return 2
       fi
       local merge_err
       if merge_err="$(gh api -X PUT "repos/$R/pulls/$action_num/merge" \

@@ -228,7 +228,7 @@ eq 0 "$(leftover_runs)" "the container's directory is discarded after the check,
 # one gets the lane's uid, so nothing is left behind the lane cannot remove.
 : >"$FAKE_DOCKER_LOG"
 FAKE_DOCKER_ROOTLESS=1 run 2 "$PR_B" 'true' >/dev/null
-grep '^run ' "$FAKE_DOCKER_LOG" | grep -q -- '--user' && bad "rootless: no --user" || ok
+grep '^run ' "$FAKE_DOCKER_LOG" | grep -c -- '--user 0:0' >/dev/null && ok || bad "rootless: runs as the container's root (the slot's uid), whatever the image's USER"
 : >"$FAKE_DOCKER_LOG"
 FAKE_DOCKER_ROOTLESS=0 run 2 "$PR_B" 'true' >/dev/null
 grep '^run ' "$FAKE_DOCKER_LOG" | grep -q -- "--user $(id -u):$(id -g)" && ok || bad "rootful: runs as the lane's uid:gid"
@@ -284,18 +284,19 @@ code "$MOD" | grep -q 'timeout "$MERGED_RESULT_FETCH_ALLOWANCE"' && ok || bad "t
 code "$MOD" | grep -q 'GIT_CONFIG_VALUE_0=' && ok || bad "the read token reaches git through the environment"
 code "$MOD" | grep -q 'extraheader=' && bad "the read token must not be in git's argv" || ok
 code "$DRIVER" | grep -qF 'echo "::stop-commands::$stop"' && ok || bad "the pull request's output cannot issue workflow commands"
-code "$DRIVER" | grep -qF 'rm -rf "$LANE_TMP" 2>/dev/null || true' && ok || bad "the exit trap cannot fail the run on a leftover"
+code "$DRIVER" | grep -qF 'chmod -R u+rwX "$LANE_TMP" 2>/dev/null || true; rm -rf "$LANE_TMP" 2>/dev/null || true' && ok || bad "the exit trap cannot fail the run on a leftover (chmod and rm both guarded)"
 code "$DRIVER" | grep -qF 'if [ -n "${LANE_MRC_DONE[$num:$sha]:-}" ]; then' && ok || bad "a red head is not re-checked in the same run"
 
 code "$DRIVER" | grep -q 'if \[ -n "\${MERGED_RESULT_CHECK//\[\[:space:\]\]/}" \]; then' && ok \
   || bad "the driver gates the guard on the command being declared"
 code "$DRIVER" | grep -q 'lane_merged_result_guard "\$action_num" "\$action_sha" || mrc_rc=\$?' && ok \
   || bad "the guard runs in the merge arm"
-# It runs AFTER the numbered hold and BEFORE the merge call.
-order="$(code "$DRIVER" | grep -n -e 'lane_numbered_guard "\$action_num"' -e 'lane_merged_result_guard "\$action_num"' \
-  -e 'repos/\$R/pulls/\$action_num/merge"' | cut -d: -f1 | tr '\n' ' ')"
-read -r o1 o2 o3 <<<"$order"
-if [ -n "${o3:-}" ] && [ "$o1" -lt "$o2" ] && [ "$o2" -lt "$o3" ]; then ok; else bad "guard order: numbered hold, merged-result, merge call (got lines '$order')"; fi
+# It runs BEFORE the fresh pre-merge read (a label or draft change made while
+# it ran must still be seen), which runs before the numbered hold and the call.
+order="$(code "$DRIVER" | grep -n -e 'lane_merged_result_guard "\$action_num"' -e 'local fresh=() premerge' \
+  -e 'lane_numbered_guard "\$action_num"' -e 'repos/\$R/pulls/\$action_num/merge"' | cut -d: -f1 | tr '\n' ' ')"
+read -r o1 o2 o3 o4 <<<"$order"
+if [ -n "${o4:-}" ] && [ "$o1" -lt "$o2" ] && [ "$o2" -lt "$o3" ] && [ "$o3" -lt "$o4" ]; then ok; else bad "order: merged-result, fresh read, numbered hold, merge call (got lines '$order')"; fi
 code "$DRIVER" | grep -q 'update-branch' && ok || bad "red becomes an update"
 
 for input in merged-result-check merged-result-image merged-result-timeout-seconds merged-result-mode; do

@@ -159,7 +159,7 @@ lane_merged_result_mode() {
 # mrc_git — every host-side git call: no hooks, no fsmonitor, and without the
 # merge App's token (or the job's own) in its environment.
 mrc_git() {
-  env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN GIT_TERMINAL_PROMPT=0 \
+  env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 \
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
 }
 
@@ -269,7 +269,12 @@ mrc_exec() {
     echo "docker is not available on this runner; the check runs only inside a container" >"$work/out"
     return 201
   fi
-  if ! docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+  # Bounded: a hung daemon must not hold the lane to the job's kill. Rootless
+  # runs as the container's root (the slot's uid), explicitly — an image whose
+  # own USER is non-root would map to a subuid that cannot enter the run dir.
+  if timeout 20 docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -c rootless >/dev/null; then
+    as=(--user 0:0)
+  else
     as=(--user "$(id -u):$(id -g)")
   fi
   name="merge-lane-mrc-${GITHUB_RUN_ID:-local}-$pr-$$"
@@ -289,7 +294,7 @@ mrc_exec() {
     -e MERGED_RESULT_PR="$pr" \
     --entrypoint sh "$image" -c "$cmd" >"$work/out" 2>&1 || rc=$?
   # The CLI dying does not stop the container; this does.
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  timeout 20 docker rm -f "$name" >/dev/null 2>&1 || true
   # The command must never be able to speak in the lane's own codes: 3 would
   # read as "not behind" and merge. Those are red. Docker's own failure (125:
   # no image, daemon down) is unread, never blamed on the pull request.

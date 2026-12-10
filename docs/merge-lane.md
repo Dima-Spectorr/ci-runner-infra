@@ -2126,8 +2126,9 @@ this more likely, because each pull request runs fewer tests.
       merged-result-mode: report   # measure first; `enforce` (the default) acts
 ```
 
-Immediately before the merge call, after the numbered-file hold, a candidate is
-checked when **all** of these hold:
+Just before the merge call a candidate is checked when **all** of these hold. The
+check runs before the fresh pre-merge read of labels, draft state and head, so a
+hold placed while it ran is still honoured:
 
 - the command is declared (unset: nothing is read and nothing changes);
 - the base does **not** require branches to be up to date (on a strict base a
@@ -2148,7 +2149,7 @@ commits it is behind touched, which is the union a pairwise break lives in.
 | red | `update:behind(merged-result-red)`: the branch is updated, its own CI re-runs, one comment per head with the last lines of output | merge, with a notice saying what enforce would have done |
 | out of time | `update:behind(merged-result-timeout)`, never a merge | merge |
 | conflict with the tip | `hold:merged-result-conflict` for this pass | merge (GitHub refuses it anyway) |
-| unreadable (fetch failed or over its two minutes, head moved, no image, no docker, docker itself failed with 125) | `hold:merged-result-unread`, never merged unchecked | merge |
+| unreadable (fetch failed or over its two minutes, head moved, no image, no docker, docker itself failed with 125) | `hold:merged-result-unread` for the rest of the run, never merged unchecked | merge |
 | not enough of the run left | `hold:merged-result-no-time`: checked first on the next pass | merge |
 
 A held or updated candidate does not use up one of the pass's `max-actions`, and
