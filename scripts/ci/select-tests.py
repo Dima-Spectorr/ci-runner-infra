@@ -899,6 +899,13 @@ def select(root, changed, config, lane_script, depth_override=None):
             out_targets.append(tgt)
         tgt["files"] = sorted(set(tgt["files"]) | {"./" + d if d else "."})
 
+    # A selected file whose name starts with `-` would reach vitest, jest or
+    # pytest as an option, not a path (#1806). Run everything instead.
+    for t in out_targets:
+        for f in t["files"]:
+            if f.startswith("-"):
+                raise SelectError("selected file %r starts with '-'" % f)
+
     lint = {}
     for c in changed:
         if c in fileset and c.endswith(LINT_EXTS):

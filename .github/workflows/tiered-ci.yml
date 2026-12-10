@@ -293,12 +293,22 @@ jobs:
             # narrow against, so the full-affected tier is the run.
             printf '{"schema": 1, "verdict": "full", "reason": "event %s has no pull-request base", "changed_files": [], "targets": []}\n' "$EVENT" >"$rec"
           else
+            started=$SECONDS
             python3 "$impl/select-tests.py" --root . --config "$CONFIG" \
               --base "origin/$BASE_REF" --lane-decision "$impl/lane-decision.sh" \
               --output "$rec" >/dev/null
+            # The selector is meant to cost seconds (#1805). Past 30 s it is
+            # eating the time T1 saves: say so where the run is read.
+            took=$((SECONDS - started))
+            echo "select-tests took ${took}s"
+            if [ "$took" -gt 30 ]; then
+              echo "::warning title=tiered-ci::select-tests took ${took}s (budget 30s); profile it on this workspace"
+            fi
           fi
           verdict=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$rec")
-          reason=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reason"])' "$rec")
+          # The reason quotes file names from the pull request: strip control
+          # characters before it reaches a workflow command or the summary.
+          reason=$(python3 -c 'import json,re,sys; print(re.sub(r"[\x00-\x1f\x7f]", " ", json.load(open(sys.argv[1]))["reason"]))' "$rec")
           case "$verdict" in none | targets | full) ;; *) verdict=full ;; esac
           echo "verdict=$verdict" >>"$GITHUB_OUTPUT"
           echo "draft=$DRAFT" >>"$GITHUB_OUTPUT"
@@ -308,7 +318,7 @@ jobs:
             echo
             echo "$reason"
             echo
-            python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); [print("- %s in %s: %d file(s)%s" % (t["tool"], t["package"], len(t.get("files") or []), "" if t.get("files") else " (whole package)")) for t in r.get("targets", [])]' "$rec"
+            python3 -c 'import json,re,sys; r=json.load(open(sys.argv[1])); [print("- %s in %s: %d file(s)%s" % (t["tool"], re.sub(r"[\x00-\x1f\x7f]", " ", t["package"]), len(t.get("files") or []), "" if t.get("files") else " (whole package)")) for t in r.get("targets", [])]' "$rec"
           } >>"$GITHUB_STEP_SUMMARY"
 
       # The per-run selection record (#1799): what was selected, what was
@@ -485,6 +495,11 @@ jobs:
       t1: ${{ needs.t1.result }}
       run-t2: ${{ steps.rollup.outputs.run-t2 }}
     steps:
+      # A persistent self-hosted workspace keeps the last run's copy; when the
+      # checkout below is skipped, the Decide step must find nothing (#1806).
+      - name: Clear a previous run's roll-up rule
+        run: rm -rf .tiered-ci-impl
+
       - name: Check out the roll-up rule
         if: needs.select.outputs.callee-sha != ''
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
