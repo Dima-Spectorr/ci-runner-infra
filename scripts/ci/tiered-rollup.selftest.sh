@@ -49,6 +49,17 @@ expect fail "an unknown result is never green" success targets success neutral f
 expect fail "an unknown verdict is never green" success partial success success false false
 expect fail "an empty verdict is never green" success "" success success false false
 
+# --- t2-external: the caller owns T2; this roll-up proves T0+T1 only -----------
+expect ok "external: targets, T1 green" success targets success skipped false false true
+expect ok "external: full, T1 skipped by design" success full skipped skipped false false true
+expect ok "external: none" success none skipped skipped false false true
+expect fail "external: T1 red" success targets failure skipped false false true
+expect fail "external: T1 skipped on targets" success targets skipped skipped false false true
+expect fail "external: T1 cancelled" success targets cancelled skipped false false true
+expect fail "external: this workflow's T2 ran anyway" success targets success success false false true
+expect fail "external: selection failed" failure targets success skipped false false true
+expect fail "external: unknown verdict" success partial success skipped false false true
+
 # --- run-selection.py: the T1 driver runs what was selected, and refuses what
 # it cannot run rather than skipping it ------------------------------------------
 WORK=$(mktemp -d)

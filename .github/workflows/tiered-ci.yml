@@ -101,6 +101,15 @@ on:
         required: false
         default: false
         type: boolean
+      t2-external:
+        description: >-
+          The caller runs T2 itself (jobs too varied for one runs-on and a
+          command list). This workflow then runs T0 + T1 only and its roll-up
+          proves those; gate each T2 job on the run-t2 output and fold them
+          into the caller's own required roll-up (docs/ci-tiered-model.md).
+        required: false
+        default: false
+        type: boolean
       config:
         description: Path of the repository's selection declaration.
         required: false
@@ -137,6 +146,15 @@ on:
       rollup:
         description: The roll-up line, ok:<reason> or fail:<reason>.
         value: ${{ jobs.rollup.outputs.rollup }}
+      t1:
+        description: T1's job result - success, failure, cancelled or skipped.
+        value: ${{ jobs.rollup.outputs.t1 }}
+      run-t2:
+        description: >-
+          true when T2 should run - selection succeeded, the verdict is full or
+          T1 is green, and the pull request is not a draft (unless force-full).
+          With t2-external, gate the caller's T2 jobs on it.
+        value: ${{ jobs.rollup.outputs.run-t2 }}
 
 permissions:
   contents: read
@@ -287,9 +305,17 @@ jobs:
         env:
           T2_COMMAND: ${{ inputs.t2-command }}
           T2_MATRIX: ${{ inputs.t2-matrix }}
+          T2_EXTERNAL: ${{ inputs.t2-external }}
         run: |
           set -euo pipefail
-          if [ -n "$T2_MATRIX" ]; then
+          if [ "$T2_EXTERNAL" = true ]; then
+            if [ -n "$T2_MATRIX$T2_COMMAND" ]; then
+              echo "::error title=tiered-ci::t2-external is set, so this workflow runs no T2 - drop t2-command / t2-matrix rather than leave a T2 that never runs"
+              exit 1
+            fi
+            # A placeholder leg: the t2 job is skipped, but its matrix must parse.
+            m='[{"name":"external","command":"true"}]'
+          elif [ -n "$T2_MATRIX" ]; then
             m=$(jq -c 'if type == "array" and length > 0 and all(.[]; (.name | type) == "string" and (.command | type) == "string") then . else error("t2-matrix must be a non-empty array of {name, command}") end' <<<"$T2_MATRIX")
           elif [ -n "$T2_COMMAND" ]; then
             m=$(jq -cn --arg c "$T2_COMMAND" '[{name: "full-affected", command: $c}]')
@@ -375,7 +401,8 @@ jobs:
       ${{ !cancelled() && needs.select.result == 'success'
       && (needs.select.outputs.verdict == 'full'
           || (needs.select.outputs.verdict == 'targets' && needs.t1.result == 'success'))
-      && (needs.select.outputs.draft != 'true' || inputs.force-full) }}
+      && (needs.select.outputs.draft != 'true' || inputs.force-full)
+      && !inputs.t2-external }}
     # dynamic-runner-allowed(t2, #1798): the label is a workflow_call input, scoped by the calling repository
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 120
@@ -415,6 +442,8 @@ jobs:
       contents: read
     outputs:
       rollup: ${{ steps.rollup.outputs.rollup }}
+      t1: ${{ needs.t1.result }}
+      run-t2: ${{ steps.rollup.outputs.run-t2 }}
     steps:
       - name: Check out the roll-up rule
         if: needs.select.outputs.callee-sha != ''
@@ -434,8 +463,15 @@ jobs:
           T2: ${{ needs.t2.result }}
           DRAFT: ${{ needs.select.outputs.draft }}
           FORCE_FULL: ${{ inputs.force-full }}
+          T2_EXTERNAL: ${{ inputs.t2-external }}
         run: |
           set -euo pipefail
+          run_t2=false
+          if [ "$SELECT" = success ] && { [ "$VERDICT" = full ] || { [ "$VERDICT" = targets ] && [ "$T1" = success ]; }; } \
+            && { [ "${DRAFT:-false}" != true ] || [ "$FORCE_FULL" = true ]; }; then
+            run_t2=true
+          fi
+          echo "run-t2=$run_t2" >>"$GITHUB_OUTPUT"
           if [ ! -f .tiered-ci-impl/scripts/ci/tiered-rollup.sh ]; then
             echo "::error title=tiered-ci::the selection job never resolved this workflow's own commit ($SELECT); nothing can be proved"
             echo "rollup=fail:selection did not run" >>"$GITHUB_OUTPUT"
@@ -443,9 +479,9 @@ jobs:
           fi
           # shellcheck source=/dev/null
           source .tiered-ci-impl/scripts/ci/tiered-rollup.sh
-          line=$(tiered_rollup "$SELECT" "$VERDICT" "$T1" "$T2" "${DRAFT:-false}" "$FORCE_FULL")
+          line=$(tiered_rollup "$SELECT" "$VERDICT" "$T1" "$T2" "${DRAFT:-false}" "$FORCE_FULL" "$T2_EXTERNAL")
           echo "rollup=$line" >>"$GITHUB_OUTPUT"
-          echo "select=$SELECT verdict=$VERDICT t1=$T1 t2=$T2 draft=${DRAFT:-false} force=$FORCE_FULL -> $line"
+          echo "select=$SELECT verdict=$VERDICT t1=$T1 t2=$T2 draft=${DRAFT:-false} force=$FORCE_FULL external=$T2_EXTERNAL run-t2=$run_t2 -> $line"
           case "$line" in
             ok:*) echo "::notice title=tiered-ci::${line#ok:}" ;;
             *)
