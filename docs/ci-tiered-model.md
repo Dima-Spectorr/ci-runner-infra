@@ -205,10 +205,7 @@ permissions:
 
 jobs:
   tiered:
-    # The first release that ships this workflow replaces the next line with
-    # its real pin (`…/tiered-ci.yml` + 40-char commit SHA + `# vX.Y.Z`);
-    # `docs-pins.selftest.sh` verifies every documented pin against its tag.
-    uses: <tiered-ci.yml at a release commit SHA, with its version comment>
+    uses: Dima-Spectorr/ci-runner-infra/.github/workflows/tiered-ci.yml@210c2f27d563c8ad49f5f8c086e35024053669d8 # v5.173.0
     with:
       runs-on: <Repo>                               # the pool label
       setup-command: pnpm install --frozen-lockfile
@@ -273,7 +270,7 @@ them into its own required check:
 ```yaml
 jobs:
   tiers:
-    uses: <tiered-ci.yml at a release commit SHA, with its version comment>
+    uses: Dima-Spectorr/ci-runner-infra/.github/workflows/tiered-ci.yml@210c2f27d563c8ad49f5f8c086e35024053669d8 # v5.173.0
     with:
       runs-on: <your pool label>
       t2-external: true
@@ -315,13 +312,13 @@ lane rule:
       - id: select
         run: |
           set -euo pipefail
-          sha=<40-char-commit-sha>
-          base="https://raw.githubusercontent.com/<org>/ci-runner-infra/$sha/scripts/ci"
+          sha=210c2f27d563c8ad49f5f8c086e35024053669d8   # v5.173.0
+          base="https://raw.githubusercontent.com/Dima-Spectorr/ci-runner-infra/$sha/scripts/ci"
           curl -fsSL -o /tmp/lane-decision.sh "$base/lane-decision.sh"
           curl -fsSL -o /tmp/select-tests.py "$base/select-tests.py"
           sha256sum -c - <<'SUMS'
-          <sha256>  /tmp/lane-decision.sh
-          <sha256>  /tmp/select-tests.py
+          41353ace4703a96b200d74920c03e401bfed65203fd697fe04e797756eaee5cc  /tmp/lane-decision.sh
+          479e62f79d100436fe0040f05950e361c5635bd094dbc0978021288491be7689  /tmp/select-tests.py
           SUMS
           python3 /tmp/select-tests.py --base "origin/$GITHUB_BASE_REF" \
             --lane-decision /tmp/lane-decision.sh --output ci-selection.json >/dev/null

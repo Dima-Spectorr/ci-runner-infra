@@ -156,10 +156,7 @@ jobs:
   selection-miss:
     needs: test
     if: ${{ !cancelled() && needs.test.result == 'failure' }}
-    # The first release that ships this workflow replaces the next line with
-    # its real pin (`…/selection-miss.yml` + 40-char commit SHA + `# vX.Y.Z`);
-    # `docs-pins.selftest.sh` verifies every documented pin against its tag.
-    uses: <selection-miss.yml at a release commit SHA, with its version comment>
+    uses: Dima-Spectorr/ci-runner-infra/.github/workflows/selection-miss.yml@210c2f27d563c8ad49f5f8c086e35024053669d8 # v5.173.0
     permissions:
       contents: read
       actions: read
