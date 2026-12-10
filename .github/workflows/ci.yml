@@ -1108,6 +1108,17 @@ jobs:
       - name: action pins
         run: bash scripts/ci/check-action-pins.sh
 
+      # `fetch-depth: 0` on a pool job downloads every version of every file the
+      # repository ever held, when `--affected` and a merge base only walk the
+      # commit graph. Measured on IntegrateIT: ~0.8 min x ~14k jobs, ~190
+      # runner-hours, 7% of the pool (#1800). `filter: blob:none` keeps the
+      # graph and fetches only the checked-out tree's contents.
+      - name: checkout history self-test
+        run: bash scripts/ci/check-checkout-history.sh --selftest
+
+      - name: checkout history
+        run: bash scripts/ci/check-checkout-history.sh
+
       # The other half of that rule. Pinning decides what code ARRIVES on a
       # pool; this decides what it may do once it runs. Omit `permissions:` and
       # a job does not get nothing — it gets the repository default, a value in

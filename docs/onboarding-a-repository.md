@@ -579,6 +579,33 @@ a documentation-only pull request should not claim a slot in order to discover
 it has nothing to do. Four adoption requirements, in order, in
 [`ci-lane-model.md`](ci-lane-model.md).
 
+### Check out the commit graph, not every blob
+
+A pool job that needs history — `--affected`, `pnpm --filter
+"...[origin/main]"`, a merge base — takes it as a **partial clone**. This is the
+default checkout for such a job on the fleet:
+
+```yaml
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+```
+
+Every one of those commands walks the commit graph, and `filter: blob:none`
+keeps the graph whole; what it skips is the contents of every file at every
+commit that is not checked out — which nothing reads, and which a plain
+`fetch-depth: 0` downloads on every job. Measured on IntegrateIT: ~0.8 min of
+checkout per pool job, ~14k jobs over 500 pull requests, **~190 runner-hours —
+7% of the pool** (#1800). entity-platform already runs this shape. A job that
+only diffs against its base needs less still: `fetch-depth: 2`
+([catalog §4.5](ci-optimization-catalog.md#45-checkout-cost)).
+
+Copy `scripts/ci/check-checkout-history.sh` in with the other workflow gates
+([`ci-workflow-gates.md`](ci-workflow-gates.md)); it fails a pool job's
+`fetch-depth: 0` that has no `filter:`, and says how to declare the rare job
+that really does read old file contents.
+
 ## 7. If the repository has browser tests
 
 Copy `scripts/ci/check-e2e-policy.sh` in alongside the other two workflow gates
