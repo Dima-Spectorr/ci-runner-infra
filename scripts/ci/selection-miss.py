@@ -42,6 +42,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import subprocess
 import sys
 import zipfile
@@ -58,6 +59,14 @@ LABEL = "ci-selection-miss"
 LABEL_COLOR = "d93f0b"
 MARKER = "ci-selection-miss"
 CALL_TIMEOUT = 120  # seconds per gh call; one stalled socket must not hang the nightly
+# A selection record is uploaded by a PULL REQUEST run, so everything in it is
+# the pull request author's text. Caps keep a forged artifact from exhausting
+# the nightly; `safe_path` keeps it from breaking out of a code fence in the
+# issue this check files.
+MAX_ARTIFACT_BYTES = 5 * 1024 * 1024
+MAX_RECORD_BYTES = 1024 * 1024
+MAX_JUNIT_TOTAL_BYTES = 512 * 1024 * 1024
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f`'\"<>]")
 
 # Extensions an import graph can see. A changed file outside these reaches a
 # test by being READ, which is what `alwaysRun` is for.
@@ -69,6 +78,35 @@ READER_HINTS = ("guard", "scan", "contract", "policy", "lint", "drift", "snapsho
 # --------------------------------------------------------------------------
 # Pure logic
 # --------------------------------------------------------------------------
+
+def safe_path(p):
+    """p, or None when it carries anything that could escape Markdown or YAML."""
+    return p if p and not _UNSAFE.search(p) else None
+
+
+def safe_title(t):
+    """A PR title for a table cell: no pipes, no backticks, no live @mention."""
+    t = _UNSAFE.sub(" ", t or "").replace("|", "/")
+    return t.replace("@", "@\u200b")
+
+
+def normalise_record(rec):
+    """A parsed record, or None when it is not the documented shape."""
+    if not isinstance(rec, dict):
+        return None
+    out = dict(rec)
+    for k in ("changed_files", "tests", "always_run", "unmapped"):
+        v = rec.get(k)
+        out[k] = [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+    t = rec.get("targets")
+    out["targets"] = [dict(x) for x in t if isinstance(x, dict)] if isinstance(t, list) else []
+    for x in out["targets"]:
+        f = x.get("files")
+        x["files"] = [y for y in f if isinstance(y, str)] if isinstance(f, list) else []
+    if not isinstance(rec.get("verdict"), str):
+        out["verdict"] = None
+    return out
+
 
 def clean_path(raw):
     """A reported path, normalised to forward slashes with no `./` or URL scheme."""
@@ -308,7 +346,7 @@ def proposal(test, misses):
     changed = []
     for r in misses:
         changed += [clean_path(f) for f in ((r.get("record") or {}).get("changed_files") or [])]
-    code = [f for f in changed if f.endswith(CODE_EXT) and f != test]
+    code = [f for f in changed if safe_path(f) and f.endswith(CODE_EXT) and f != test]
     base = posixpath.basename(test).lower()
     if not code or any(r["kind"] == "none-miss" for r in misses) or any(h in base for h in READER_HINTS):
         return ("alwaysRun", test, 'alwaysRun:\n  - "%s"' % test)
@@ -364,12 +402,12 @@ def render_issue(decision, run_url=""):
     lines += ["| PR | verdict | outcome |", "|---|---|---|"]
     for r in decision["prs"]:
         rec = r.get("record") or {}
-        lines.append("| #%s %s | `%s` | %s |" % (r["number"], (r.get("title") or "").replace("|", "/"),
-                                                rec.get("verdict"), r["kind"]))
+        lines.append("| #%s %s | `%s` | %s |" % (r["number"], safe_title(r.get("title")),
+                                                safe_path(str(rec.get("verdict"))), r["kind"]))
     for r in decision.get("others") or []:
         lines.append("| #%s %s | `%s` | %s (not the miss) |" % (
-            r["number"], (r.get("title") or "").replace("|", "/"),
-            (r.get("record") or {}).get("verdict"), r["kind"]))
+            r["number"], safe_title(r.get("title")),
+            safe_path(str((r.get("record") or {}).get("verdict"))), r["kind"]))
     lines += ["", "### Proposed `.github/ci-select.yml` entry", "", "```yaml", line, "```", ""]
     if key == "alwaysRun":
         lines.append("The change reached this test without an import the selector can follow "
@@ -479,10 +517,16 @@ class Github:
             for a in (arts or {}).get("artifacts") or []:
                 if a.get("expired"):
                     continue
+                if int(a.get("size_in_bytes") or 0) > MAX_ARTIFACT_BYTES:
+                    raise ValueError("artifact %s is %s bytes" % (a["id"], a.get("size_in_bytes")))
                 blob = self.raw("repos/%s/actions/artifacts/%d/zip" % (self.repo, a["id"]))
+                if len(blob) > MAX_ARTIFACT_BYTES:
+                    raise ValueError("artifact %s download is %d bytes" % (a["id"], len(blob)))
                 with zipfile.ZipFile(io.BytesIO(blob)) as z:
-                    names = [n for n in z.namelist() if n.endswith("ci-selection.json")] or z.namelist()
-                    return json.loads(z.read(names[0]).decode("utf-8"))
+                    info = z.getinfo("ci-selection.json")  # the exact entry, no fallback
+                    if info.file_size > MAX_RECORD_BYTES:
+                        raise ValueError("ci-selection.json is %d bytes" % info.file_size)
+                    return normalise_record(json.loads(z.read(info).decode("utf-8")))
         return None
 
     def ensure_label(self):
@@ -512,11 +556,18 @@ class Github:
         return self.api("repos/%s/issues/%d/comments" % (self.repo, number), "POST", {"body": body})
 
 
+def by_bot(item):
+    """Markers count only when a bot wrote them: anyone can comment the marker
+    text by hand, and a hand-written one would otherwise suppress a report."""
+    user = item.get("user") or {}
+    return user.get("type") == "Bot" or str(user.get("login", "")).endswith("[bot]")
+
+
 def file_decision(gh, decision, existing, run_url, dry_run):
     title, body = render_issue(decision, run_url)
     mark = marker_for(decision["test"])
     occ = occurrence_marker(decision["test"], decision["prs"])
-    issue = next((i for i in existing if mark in (i.get("body") or "")), None)
+    issue = next((i for i in existing if by_bot(i) and mark in (i.get("body") or "")), None)
     if issue is None:
         if dry_run:
             print("--- would OPEN: %s\n%s\n" % (title, body))
@@ -525,7 +576,8 @@ def file_decision(gh, decision, existing, run_url, dry_run):
         existing.append(made)
         print("opened #%s %s" % (made["number"], title))
         return "opened"
-    seen = occ in (issue.get("body") or "") or any(occ in (c.get("body") or "") for c in gh.comments(issue["number"]))
+    seen = occ in (issue.get("body") or "") or any(
+        by_bot(c) and occ in (c.get("body") or "") for c in gh.comments(issue["number"]))
     if seen:
         print("already recorded on #%s: %s" % (issue["number"], decision["test"]))
         return "seen"
@@ -568,14 +620,23 @@ def main(argv=None):
 
     failing = set()
     files = sorted({f for g in a.junit for f in glob.glob(g, recursive=True)})
+    total = 0
     for f in files:
         try:
-            if os.path.getsize(f) > MAX_JUNIT_BYTES:
-                print("warning: %s: larger than %d bytes, skipped" % (f, MAX_JUNIT_BYTES), file=sys.stderr)
+            size = os.path.getsize(f)
+            if size > MAX_JUNIT_BYTES or total + size > MAX_JUNIT_TOTAL_BYTES:
+                print("warning: %s: over the size budget, skipped" % f, file=sys.stderr)
                 continue
+            total += size
             with open(f, encoding="utf-8") as fh:
-                failing.update(parse_junit(fh.read(), index))
-        except (OSError, ElementTree.ParseError) as e:
+                text = fh.read()
+            # JUnit needs no DTD; refusing one closes entity expansion
+            # whatever expat version the runner ships.
+            if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                print("warning: %s: declares a DTD or entity, skipped" % f, file=sys.stderr)
+                continue
+            failing.update(parse_junit(text, index))
+        except (OSError, ElementTree.ParseError, ValueError) as e:
             print("warning: %s: %s" % (f, e), file=sys.stderr)
     if a.failed_list:
         with open(a.failed_list, encoding="utf-8") as fh:
@@ -598,7 +659,7 @@ def main(argv=None):
         for p in prs:
             try:
                 p["record"] = gh.selection_record(p["head_sha"], a.tiered_workflow, a.artifact)
-            except (GhError, zipfile.BadZipFile, ValueError) as e:
+            except Exception as e:  # noqa: BLE001 - one bad record must not stop the check
                 print("warning: #%d: no record (%s)" % (p["number"], e), file=sys.stderr)
                 p["record"] = None
             if p["record"] is None:

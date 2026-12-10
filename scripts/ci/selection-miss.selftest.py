@@ -217,12 +217,12 @@ class FakeGh:
         return self.comments_by.get(n, [])
 
     def create_issue(self, title, body):
-        i = {"number": 100 + len(self.issues), "title": title, "body": body}
+        i = {"number": 100 + len(self.issues), "title": title, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"}}
         self.issues.append(i)
         return i
 
     def comment(self, n, body):
-        self.comments_by.setdefault(n, []).append({"body": body})
+        self.comments_by.setdefault(n, []).append({"body": body, "user": {"login": "github-actions[bot]", "type": "Bot"}})
 
 
 gh = FakeGh()
@@ -235,6 +235,30 @@ with redirect_stdout(io.StringIO()):
           sm.file_decision(gh, miss2, gh.open_issues(), "", False), "commented")
     check("and that comment is then deduped too", sm.file_decision(gh, miss2, gh.open_issues(), "", False), "seen")
 check("exactly one issue exists", len(gh.issues), 1)
+
+# A marker typed by a person is not a record: it must not suppress a report.
+gh3 = FakeGh()
+with redirect_stdout(io.StringIO()):
+    sm.file_decision(gh3, miss, gh3.open_issues(), "", False)
+    gh3.comments_by[100] = [{"body": sm.occurrence_marker(T, miss2["prs"]), "user": {"login": "someone", "type": "User"}}]
+    check("a hand-written marker does not dedupe", sm.file_decision(gh3, miss2, gh3.open_issues(), "", False), "commented")
+    forged = [dict(i, user={"login": "someone", "type": "User"}) for i in gh3.issues]
+    check("an issue a person opened with the marker is not ours", sm.file_decision(gh3, miss, forged, "", True), "would-open")
+
+# A record is the pull request author's text: it may not escape the fences.
+evil = rec("targets", API_TARGET, changed=["apps/api/src/deep/x\n```\n@everyone.ts", "apps/api/src/users.ts"])
+dec = sm.attribute(T, [pr(3, evil)])
+_, body = sm.render_issue(dec, "")
+check("a changed path carrying a fence or newline never reaches the proposal",
+      "@everyone" not in body.split("<details>")[0], True)
+t = sm.safe_title("fix @team `x` | y")
+check("a PR title cannot mention, fence or split a table cell",
+      ("@team" not in t, "`" not in t, "|" not in t), (True, True, True))
+check("a record that is not an object is no record", sm.normalise_record(["x"]), None)
+check("a record's list fields are coerced to lists of strings",
+      sm.normalise_record({"verdict": "targets", "tests": "a", "targets": [{"files": [1, "b"]}, 5]}),
+      {"verdict": "targets", "tests": [], "changed_files": [], "always_run": [], "unmapped": [],
+       "targets": [{"files": ["b"]}]})
 gh2 = FakeGh()
 with redirect_stdout(io.StringIO()):
     check("dry run files nothing", sm.file_decision(gh2, miss, [], "", True), "would-open")
