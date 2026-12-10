@@ -107,7 +107,11 @@ def analyze(prs, runs, jobs, selection=None, issues=None, t1_re=r"\bT1\b", t2_re
                 k = "green"
             elif failed:
                 k = "red:" + first_group(failed[0]["name"])
-                if any(x["head_sha"] == r["head_sha"] and x.get("conclusion") == "success" for x in later):
+                # Flaky = the SAME workflow went green on the same sha later. A green
+                # run of another workflow (a PR guard, a drift check) on that sha
+                # says nothing about this one: counting it filed real reds as flaky.
+                if any(x["head_sha"] == r["head_sha"] and x.get("name") == r.get("name")
+                       and x.get("conclusion") == "success" for x in later):
                     k = "red-then-green-same-sha (flaky?)"
                 first = min((j["completed_at"] for j in failed if j.get("completed_at")), default=None)
                 if first:

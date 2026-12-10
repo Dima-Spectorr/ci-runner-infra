@@ -85,6 +85,15 @@ check("T1 saving net of T1 overhead", s["t1_saved_hours"], round(20 / 60, 1))
 check("no records: no selection section", "selection" in an.analyze(PRS, RUNS, JOBS), False)
 check("render mentions the miss rate", "miss rate 0.5" in an.render(rep), True)
 
+# A red run followed by a green run of ANOTHER workflow on the same sha is a
+# plain red, not flaky: only the same workflow going green proves a flake.
+guard = dict(run(16, "e", "success", 50), name="PR guard")
+rep2 = an.analyze(PRS, [run(15, "e", "failure", 45), guard],
+                  {"15": [job("T1 impact", 46, 2, "failure")], "16": [job("guard", 50, 1)]})
+check("another workflow's green does not make a red flaky",
+      "red-then-green-same-sha (flaky?)" in rep2["outcomes"], False)
+check("...it stays a plain red", rep2["outcomes"]["red:T1 impact"]["runs"], 1)
+
 if FAIL:
     print("analyze-pr-ci: %d failed, %d passed" % (FAIL, PASS))
     sys.exit(1)
