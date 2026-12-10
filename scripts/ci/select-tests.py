@@ -13,7 +13,7 @@
 #       "verdict": "none" | "targets" | "full",
 #       "reason": "...",
 #       "changed_files": [...],
-#       "targets": [{"tool": "vitest|jest|go|pytest|unknown",
+#       "targets": [{"tool": "vitest|jest|node-test|go|pytest|unknown",
 #                    "package": "<dir, repo-relative, '.' for the root>",
 #                    "files": ["<relative to package>", ...]}],
 #       "tests": ["<repo-relative test file>", ...],
@@ -540,11 +540,19 @@ def _strings_in(v):
             yield from _strings_in(x)
 
 
+NODE_TEST_RE = re.compile(r"(^|[\s;&|(])node(\s+--?[\w-]+(=\S+)?)*\s+--test\b")
+
+
 def ts_tool(resolver, pkg):
     for d in (pkg, ""):
         data = resolver.pkg_dirs.get(d) if d is not None else None
         if not data:
             continue
+        # The package's own `test` script names its runner most reliably;
+        # `node --test` (the built-in runner) has no dependency to find.
+        script = str((data.get("scripts") or {}).get("test") or "")
+        if NODE_TEST_RE.search(script):
+            return "node-test"
         blob = json.dumps({k: data.get(k) for k in
                            ("dependencies", "devDependencies", "scripts")})
         if "vitest" in blob:

@@ -110,6 +110,9 @@ TS = {
     "apps/api/src/fixtures/users-data.csv": "id,name\n1,x\n",
     "apps/api/src/fixtures/orphan.yaml": "k: v\n",
     "apps/api/src/__snapshots__/app.test.ts.snap": "// snapshot\n",
+    "apps/gw/package.json": '{"name": "@fx/gw", "scripts": {"test": "npm run generate && node --test \\"src/**/*.test.ts\\""}}\n',
+    "apps/gw/src/h.ts": "export const h = 1;\n",
+    "apps/gw/src/h.test.ts": "import { test } from 'node:test';\nimport { h } from './h.ts';\ntest('h', () => h);\n",
     ".github/ci-select.yml": "version: 1\ndepth: 2\nalwaysRun:\n  - '**/*.guard.test.ts'   # scanners read the tree, not imports\nhubs: [apps/api/src/test-support/**]\n",
 }
 
@@ -129,6 +132,10 @@ def ts_cases(root):
                             "src/routes/users.test.ts", "src/repo.guard.test.ts"])} in rec["targets"], rec)
     check("TS: lint lists only the changed file, package-relative",
           rec["lint"] == [{"package": "apps/api", "files": ["src/routes/users.ts"]}], rec)
+
+    rec = select(root, ["apps/gw/src/h.ts"])
+    check("TS: a package whose test script is `node --test` gets the built-in runner",
+          {"tool": "node-test", "package": "apps/gw", "files": ["src/h.test.ts"]} in rec["targets"], rec)
 
     rec = select(root, ["packages/lib/src/a.ts"])
     expect("TS: `import type` and a barrel re-export are edges; depth 2 stops there",
