@@ -1,0 +1,455 @@
+# =============================================================================
+# tiered-ci.yml — T0 lane → T1 impact → T2 full-affected, one roll-up
+#
+# The published contract is docs/ci-tiered-model.md; epic #1796, issue #1798.
+#
+# WHY A REUSABLE WORKFLOW
+#
+#   Measured on IntegrateIT on 2026-12-10 (500 merged pull requests, 2,644
+#   runner-hours): 47% of runner time went to runs that never merged — test
+#   shards that kept burning after a changed-file test had already failed
+#   (679 h) and runs superseded by a newer push (281 h). Every repository in
+#   the fleet selects tests its own way, and none of them orders the cheap,
+#   high-signal subset first. This file does, once, for every consumer:
+#
+#     select  (T0 + selection, GitHub-hosted, no pool slot)
+#       lane-decision.sh, then select-tests.py → ci-selection.json (uploaded:
+#       the per-run selection record, #1799)
+#     t1      (pool) the selected tests + lint of the changed files
+#     t2      (pool) EXACTLY what the consumer runs today — its own command or
+#             its own shard matrix — and only after T1 is green
+#     rollup  skipped-only-when-expected (scripts/ci/tiered-rollup.sh)
+#
+#   Nothing is weakened: T2 is the consumer's existing run. A superseding push
+#   now cancels a cheap T1 instead of nine test shards, and a red T1 never
+#   starts T2 at all.
+#
+# THE REQUIRED CHECK KEEPS ITS NAME
+#
+#   A callee's checks are named "<caller job> / <callee job>", so no job here
+#   can BE a consumer's existing required check. The consumer keeps a
+#   five-line job with the old name that `needs:` the call and reads its
+#   result (docs/ci-tiered-model.md § "The caller") — the ruleset and the merge
+#   lane's `required-checks` do not change.
+#
+# WHAT THIS WORKFLOW DOES NOT DECLARE
+#
+#   No `concurrency:` — a callee's group cancels its CALLER (zero steps, no
+#   log). Cancel-on-supersede belongs on the consumer's workflow, keyed on the
+#   head ref, which is where every fleet repository already has it.
+# =============================================================================
+name: tiered-ci
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: >-
+          Pool label for T1 and T2 — one label, or a JSON array in a string
+          (`'["self-hosted", "linux"]'`), never a YAML sequence. Must be a
+          Linux runner.
+        required: true
+        type: string
+      select-runs-on:
+        description: >-
+          Where the selection and the roll-up run. Default GitHub-hosted, so a
+          documentation-only pull request claims no pool slot at all.
+        required: false
+        default: ubuntu-latest
+        type: string
+      setup-command:
+        description: >-
+          Run before T1 and before every T2 leg, in the consumer's checkout
+          (dependency install, toolchain setup). Empty runs nothing.
+        required: false
+        default: ''
+        type: string
+      t1-command:
+        description: >-
+          Runs the selected tests. Empty uses scripts/ci/run-selection.py
+          (vitest, jest, go test, pytest per target). A custom command reads
+          the selection from the file named by CI_SELECTION.
+        required: false
+        default: ''
+        type: string
+      t1-lint-command:
+        description: >-
+          Lints the changed files. It reads CI_LINT_FILES, a file listing them
+          one per line, repository-relative. Empty skips T1 lint; full lint
+          stays in T2.
+        required: false
+        default: ''
+        type: string
+      t2-command:
+        description: >-
+          What the repository runs today (build, type-check, lint, test). Used
+          when t2-matrix is empty. One of the two is required.
+        required: false
+        default: ''
+        type: string
+      t2-matrix:
+        description: >-
+          A JSON array of objects with `name` and `command`, one T2 leg each —
+          for repositories that shard today. Overrides t2-command.
+        required: false
+        default: ''
+        type: string
+      force-full:
+        description: >-
+          Skip the selection and run T2 (wire it to a workflow_dispatch
+          force_full_ci input). Also lets a draft pull request run T2.
+        required: false
+        default: false
+        type: boolean
+      config:
+        description: Path of the repository's selection declaration.
+        required: false
+        default: .github/ci-select.yml
+        type: string
+      lane-code-inputs:
+        description: >-
+          Passed to the lane rule as LANE_CODE_INPUTS (docs/ci-lane-model.md):
+          documents a test reads. Space- or newline-separated globs.
+        required: false
+        default: ''
+        type: string
+      implementation-repository:
+        description: >-
+          Where scripts/ci/select-tests.py lives. A reusable workflow's
+          checkout clones the CALLER, so this workflow names its own
+          repository to find its own scripts.
+        required: false
+        default: Dima-Spectorr/ci-runner-infra
+        type: string
+      implementation-ref:
+        description: >-
+          LEAVE IT UNSET. Empty means the commit the caller's `uses:` line
+          pinned, so workflow and scripts are one release; when that cannot be
+          determined the run FAILS rather than falling back to the default
+          branch (#1555).
+        required: false
+        default: ''
+        type: string
+    outputs:
+      verdict:
+        description: none, targets or full — the selector's verdict.
+        value: ${{ jobs.select.outputs.verdict }}
+      rollup:
+        description: The roll-up line, ok:<reason> or fail:<reason>.
+        value: ${{ jobs.rollup.outputs.rollup }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: T0 lane and T1 selection
+    # dynamic-runner-allowed(select, #1798): the label is a workflow_call input, scoped by the calling repository
+    runs-on: ${{ startsWith(inputs.select-runs-on, '[') && fromJSON(inputs.select-runs-on) || inputs.select-runs-on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.select.outputs.verdict }}
+      callee-sha: ${{ steps.callee.outputs.sha }}
+      t2-matrix: ${{ steps.matrix.outputs.matrix }}
+      draft: ${{ steps.select.outputs.draft }}
+    steps:
+      - name: Resolve the callee's own commit
+        id: callee
+        env:
+          READ_TOKEN: ${{ github.token }} # read-only: the caller file and a tag; never the gh CLI, which acts as the App
+          IMPLEMENTATION_REPOSITORY: ${{ inputs.implementation-repository }}
+          IMPLEMENTATION_REF: ${{ inputs.implementation-ref }}
+          CALLEE_PATH: .github/workflows/tiered-ci.yml
+        run: |
+          set -euo pipefail
+          die() {
+            echo "::error title=reusable workflow::cannot pin this workflow to its own commit: $*. Refusing to fall back to the default branch (#1555)."
+            exit 1
+          }
+          api=${GITHUB_API_URL:-https://api.github.com}
+          fetch() { # <accept> <url>
+            # The token reaches curl on stdin (-K -), never in argv: argv is
+            # readable through /proc/<pid>/cmdline, and on a host shared by
+            # several repositories that is another repository's job (#1640).
+            # printf is a builtin, so the token is in no process's argv.
+            printf 'header = "Authorization: Bearer %s"\n' "$READ_TOKEN" |
+              curl -sSfL --retry 3 --retry-delay 2 -K - -H "Accept: $1" "$2"
+          }
+          ref=$IMPLEMENTATION_REF
+          from="input implementation-ref"
+          if [ -z "$ref" ]; then
+            caller=${GITHUB_WORKFLOW_REF:-}
+            if [ -z "$caller" ] || [ -z "${GITHUB_WORKFLOW_SHA:-}" ]; then die "GITHUB_WORKFLOW_REF or GITHUB_WORKFLOW_SHA is unset"; fi
+            path=${caller#"$GITHUB_REPOSITORY"/}
+            path=${path%%@*}
+            [ "$path" != "${caller%%@*}" ] || die "GITHUB_WORKFLOW_REF '$caller' names no file in $GITHUB_REPOSITORY"
+            body=$(fetch application/vnd.github.raw "$api/repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_WORKFLOW_SHA") ||
+              die "cannot read the calling workflow $path at $GITHUB_WORKFLOW_SHA"
+            refs=$(printf '%s\n' "$body" | awk -v want="$IMPLEMENTATION_REPOSITORY/$CALLEE_PATH" \
+              -v self="$GITHUB_REPOSITORY" -v repo="$IMPLEMENTATION_REPOSITORY" \
+              -v here="$GITHUB_WORKFLOW_SHA" -v local_path="./$CALLEE_PATH" '
+              {
+                line = $0
+                sub(/^[ \t]*(-[ \t]+)?/, "", line)
+                if (line !~ /^uses:[ \t]/) next
+                sub(/^uses:[ \t]+/, "", line)
+                gsub(/["\047]/, "", line)
+                sub(/[ \t].*$/, "", line)
+                if (line == local_path && tolower(repo) == tolower(self)) { print here; next }
+                at = index(line, "@")
+                if (at && tolower(substr(line, 1, at - 1)) == tolower(want)) print substr(line, at + 1)
+              }' | sort -u)
+            n=$(printf '%s' "$refs" | grep -c . || true)
+            [ "$n" = 1 ] || die "$path at $GITHUB_WORKFLOW_SHA has $n distinct uses: refs for $IMPLEMENTATION_REPOSITORY/$CALLEE_PATH (need exactly 1): $(printf '%s' "$refs" | tr '\n' ' ')"
+            ref=$refs
+            from="$path"
+          fi
+          if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$ref
+          else
+            sha=$(fetch application/vnd.github.sha "$api/repos/$IMPLEMENTATION_REPOSITORY/commits/$ref") ||
+              die "cannot resolve ref '$ref' in $IMPLEMENTATION_REPOSITORY"
+          fi
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "ref '$ref' resolved to '$sha', not a commit sha"
+          echo "callee: implementation $IMPLEMENTATION_REPOSITORY@$sha, pinned by $from (ref $ref)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Full history for the merge base, file contents only for the checked
+      # out tree (#1800): the graph is what the diff needs, not old blobs.
+      - name: Check out the pull request
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check out the selector
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.implementation-repository }}
+          ref: ${{ steps.callee.outputs.sha }}
+          path: .tiered-ci-impl
+          persist-credentials: false
+
+      - name: Select
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+          FORCE_FULL: ${{ inputs.force-full }}
+          CONFIG: ${{ inputs.config }}
+          LANE_CODE_INPUTS: ${{ inputs.lane-code-inputs }}
+        run: |
+          set -euo pipefail
+          impl=.tiered-ci-impl/scripts/ci
+          rec="$RUNNER_TEMP/ci-selection.json"
+          if [ "$FORCE_FULL" = true ]; then
+            printf '%s\n' '{"schema": 1, "verdict": "full", "reason": "force-full requested", "changed_files": [], "targets": []}' >"$rec"
+          elif [ "$EVENT" != pull_request ] || [ -z "$BASE_REF" ]; then
+            # Push, schedule, dispatch, merge queue: there is no pull request to
+            # narrow against, so the full-affected tier is the run.
+            printf '{"schema": 1, "verdict": "full", "reason": "event %s has no pull-request base", "changed_files": [], "targets": []}\n' "$EVENT" >"$rec"
+          else
+            python3 "$impl/select-tests.py" --root . --config "$CONFIG" \
+              --base "origin/$BASE_REF" --lane-decision "$impl/lane-decision.sh" \
+              --output "$rec" >/dev/null
+          fi
+          verdict=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$rec")
+          reason=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reason"])' "$rec")
+          case "$verdict" in none | targets | full) ;; *) verdict=full ;; esac
+          echo "verdict=$verdict" >>"$GITHUB_OUTPUT"
+          echo "draft=$DRAFT" >>"$GITHUB_OUTPUT"
+          echo "::notice title=tiered-ci::verdict $verdict — $reason"
+          {
+            echo "### Test selection: \`$verdict\`"
+            echo
+            echo "$reason"
+            echo
+            python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); [print("- %s in %s: %d file(s)%s" % (t["tool"], t["package"], len(t.get("files") or []), "" if t.get("files") else " (whole package)")) for t in r.get("targets", [])]' "$rec"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # The per-run selection record (#1799): what was selected, what was
+      # skipped and why, and which selector decided it. The nightly miss check
+      # reads these to measure the selection instead of trusting it.
+      - name: Upload the selection record
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-selection
+          path: ${{ runner.temp }}/ci-selection.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: T2 legs
+        id: matrix
+        env:
+          T2_COMMAND: ${{ inputs.t2-command }}
+          T2_MATRIX: ${{ inputs.t2-matrix }}
+        run: |
+          set -euo pipefail
+          if [ -n "$T2_MATRIX" ]; then
+            m=$(jq -c 'if type == "array" and length > 0 and all(.[]; (.name | type) == "string" and (.command | type) == "string") then . else error("t2-matrix must be a non-empty array of {name, command}") end' <<<"$T2_MATRIX")
+          elif [ -n "$T2_COMMAND" ]; then
+            m=$(jq -cn --arg c "$T2_COMMAND" '[{name: "full-affected", command: $c}]')
+          else
+            echo "::error title=tiered-ci::neither t2-command nor t2-matrix is set — T2 is what the repository runs today and cannot be empty"
+            exit 1
+          fi
+          echo "matrix=$m" >>"$GITHUB_OUTPUT"
+
+  t1:
+    name: T1 impact
+    needs: select
+    if: needs.select.outputs.verdict == 'targets'
+    # dynamic-runner-allowed(t1, #1798): the label is a workflow_call input, scoped by the calling repository
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check out the runner
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.implementation-repository }}
+          ref: ${{ needs.select.outputs.callee-sha }}
+          path: .tiered-ci-impl
+          persist-credentials: false
+
+      - name: Fetch the selection record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-selection
+          path: ${{ runner.temp }}/selection
+
+      - name: Setup
+        if: inputs.setup-command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+
+      - name: Lint the changed files
+        if: inputs.t1-lint-command != ''
+        env:
+          T1_LINT_COMMAND: ${{ inputs.t1-lint-command }}
+        run: |
+          set -euo pipefail
+          sel="$RUNNER_TEMP/selection/ci-selection.json"
+          CI_LINT_FILES="$RUNNER_TEMP/lint-files.txt"
+          export CI_LINT_FILES
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); [print(("" if l["package"] == "." else l["package"] + "/") + f) for l in r.get("lint", []) for f in l["files"]]' "$sel" >"$CI_LINT_FILES"
+          if [ -s "$CI_LINT_FILES" ]; then
+            bash -euo pipefail -c "$T1_LINT_COMMAND"
+          else
+            echo "no lintable file changed"
+          fi
+
+      - name: Run the selected tests
+        env:
+          T1_COMMAND: ${{ inputs.t1-command }}
+        run: |
+          set -euo pipefail
+          CI_SELECTION="$RUNNER_TEMP/selection/ci-selection.json"
+          export CI_SELECTION
+          if [ -n "$T1_COMMAND" ]; then
+            bash -euo pipefail -c "$T1_COMMAND"
+          else
+            python3 .tiered-ci-impl/scripts/ci/run-selection.py "$CI_SELECTION"
+          fi
+
+  t2:
+    name: T2 full-affected (${{ matrix.name }})
+    needs: [select, t1]
+    # Only after T1 is green (or T1 was skipped because the verdict is full),
+    # and not on a draft unless force-full asked for it. `!cancelled()` and not
+    # `always()`: a superseded run must not keep starting legs.
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success'
+      && (needs.select.outputs.verdict == 'full'
+          || (needs.select.outputs.verdict == 'targets' && needs.t1.result == 'success'))
+      && (needs.select.outputs.draft != 'true' || inputs.force-full) }}
+    # dynamic-runner-allowed(t2, #1798): the label is a workflow_call input, scoped by the calling repository
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.t2-matrix) }}
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Setup
+        if: inputs.setup-command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+
+      - name: Run
+        env:
+          T2_LEG: ${{ matrix.command }}
+        run: bash -euo pipefail -c "$T2_LEG"
+
+  rollup:
+    name: Roll-up
+    needs: [select, t1, t2]
+    if: ${{ !cancelled() }}
+    # dynamic-runner-allowed(rollup, #1798): the label is a workflow_call input, scoped by the calling repository
+    runs-on: ${{ startsWith(inputs.select-runs-on, '[') && fromJSON(inputs.select-runs-on) || inputs.select-runs-on }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rollup: ${{ steps.rollup.outputs.rollup }}
+    steps:
+      - name: Check out the roll-up rule
+        if: needs.select.outputs.callee-sha != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.implementation-repository }}
+          ref: ${{ needs.select.outputs.callee-sha }}
+          path: .tiered-ci-impl
+          persist-credentials: false
+
+      - name: Decide
+        id: rollup
+        env:
+          SELECT: ${{ needs.select.result }}
+          VERDICT: ${{ needs.select.outputs.verdict }}
+          T1: ${{ needs.t1.result }}
+          T2: ${{ needs.t2.result }}
+          DRAFT: ${{ needs.select.outputs.draft }}
+          FORCE_FULL: ${{ inputs.force-full }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .tiered-ci-impl/scripts/ci/tiered-rollup.sh ]; then
+            echo "::error title=tiered-ci::the selection job never resolved this workflow's own commit ($SELECT); nothing can be proved"
+            echo "rollup=fail:selection did not run" >>"$GITHUB_OUTPUT"
+            exit 1
+          fi
+          # shellcheck source=/dev/null
+          source .tiered-ci-impl/scripts/ci/tiered-rollup.sh
+          line=$(tiered_rollup "$SELECT" "$VERDICT" "$T1" "$T2" "${DRAFT:-false}" "$FORCE_FULL")
+          echo "rollup=$line" >>"$GITHUB_OUTPUT"
+          echo "select=$SELECT verdict=$VERDICT t1=$T1 t2=$T2 draft=${DRAFT:-false} force=$FORCE_FULL -> $line"
+          case "$line" in
+            ok:*) echo "::notice title=tiered-ci::${line#ok:}" ;;
+            *)
+              echo "::error title=tiered-ci::${line#fail:}"
+              exit 1
+              ;;
+          esac
