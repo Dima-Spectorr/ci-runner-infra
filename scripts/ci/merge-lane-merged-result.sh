@@ -19,9 +19,10 @@
 # from the pull request (its package scripts, its compiler plugins), and a
 # process of the same uid can read the lane's environment through /proc. Inside
 # a container it sees one directory — the merged tree — and nothing else: no
-# token, no docker socket, no host process. That is no more than the pull
-# request's own CI already gets, which is the bar. `merge-lane.selftest.sh`
-# asserts the `docker run` line forwards nothing but the MERGED_RESULT_* facts.
+# token, no docker socket, no host process, and the lane's own repository only
+# read-only. That is no more than the pull request's own CI already gets,
+# which is the bar. `merge-lane-merged-result.selftest.sh` asserts the
+# `docker run` line forwards nothing but the MERGED_RESULT_* facts.
 #
 # Everything that DECIDES is a pure function below, exercised by
 # `merge-lane-merged-result.selftest.sh`; what touches git and docker is kept
@@ -134,38 +135,59 @@ lane_merged_result_mode() {
 # ---------------------------------------------------------------------------
 # THE MECHANICS — git and docker. Exercised against a real local repository by
 # the selftest, with `mrc_exec` replaced so no container is needed there.
+#
+# THE BOUNDARY, ON DISK. <work> holds three things, and only one is the
+# container's:
+#   <work>/repo      the lane's own repository: fetches, the merge. NEVER
+#                    mounted writable — a hook or a config line planted there
+#                    would run in the lane's next git call. The container sees
+#                    only its object store, read-only, so the tree below can
+#                    borrow history without a copy.
+#   <work>/run-<pr>  the container's: a throwaway repository whose objects come
+#                    from the store above through `alternates`, checked out at
+#                    the merged commit. Mounted read-write; nothing on the host
+#                    reads from it again, it is only removed.
+#   <work>/out       the command's output, written by the HOST from the
+#                    container's stdout. Outside every mount, so the container
+#                    cannot turn it into a link to the lane's environment.
 # ---------------------------------------------------------------------------
 
-# mrc_git_auth — run git with the read token as an extra header, through the
+# mrc_git — every host-side git call: no hooks, no fsmonitor, and without the
+# merge App's token in its environment.
+mrc_git() {
+  env -u GH_TOKEN GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+
+# mrc_git_auth — mrc_git with the read token as an extra header, through the
 # environment (GIT_CONFIG_*), never in argv or in .git/config: argv is readable
-# by other uids on a shared host, and the tree is later handed to the command.
+# by other uids on a shared host.
 mrc_git_auth() {
   if [ -n "${MERGED_RESULT_READ_TOKEN:-}" ]; then
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader \
       GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$MERGED_RESULT_READ_TOKEN" | base64 | tr -d '\n')" \
-      GIT_TERMINAL_PROMPT=0 git "$@"
+      mrc_git "$@"
   else
-    GIT_TERMINAL_PROMPT=0 git "$@"
+    mrc_git "$@"
   fi
 }
 
 # mrc_prepare <work> <remote> <base-branch> <pr> <head-sha>
 #
-# Builds the merged result in <work>/tree: the base branch's tip as fetched now,
-# with <head-sha> merged in. Sets MRC_TIP and MRC_FORK (the merge base of head
-# and tip — what the command diffs against to find everything the candidate AND
-# the commits it is behind touched). One repository per run in <work>/repo, so
-# the second candidate of a batch fetches only what changed.
+# Builds the merged result in <work>/run-<pr>/tree: the base branch's tip as
+# fetched now, with <head-sha> merged in. Sets MRC_TIP and MRC_FORK (the merge
+# base of head and tip — what the command diffs against to find everything the
+# candidate AND the commits it is behind touched). One repository per run in
+# <work>/repo, so the second candidate of a batch fetches only what changed.
 #
 # 0 built · 200 conflict · 201 unread (fetch failed, or the pull request's head
 # is no longer <head-sha>) · 3 not behind (the head already contains the tip, so
 # the merged result IS the head its CI tested).
 mrc_prepare() {
-  local work="$1" remote="$2" base="$3" pr="$4" head="$5" repo got
-  repo="$work/repo"
+  local work="$1" remote="$2" base="$3" pr="$4" head="$5" repo got wt run merged objects
+  repo="$work/repo" wt="$work/wt-$pr" run="$work/run-$pr"
   MRC_TIP='' MRC_FORK=''
   if [ ! -d "$repo/.git" ]; then
-    mkdir -p "$repo" && git -C "$repo" init -q && git -C "$repo" remote add origin "$remote" || return 201
+    mkdir -p "$repo" && mrc_git -C "$repo" init -q && mrc_git -C "$repo" remote add origin "$remote" || return 201
   fi
   # Full history, deliberately: no `--filter=blob:none`. The command runs in a
   # container with no credentials, so a partial clone's lazy fetch would fail
@@ -175,35 +197,49 @@ mrc_prepare() {
     echo "lane: merged-result #$pr: fetch failed: $(tr '\n' ' ' <"$work/fetch.err" | cut -c1-300)" >&2
     return 201
   fi
-  got="$(git -C "$repo" rev-parse "refs/lane/head-$pr" 2>/dev/null)" || return 201
+  got="$(mrc_git -C "$repo" rev-parse "refs/lane/head-$pr" 2>/dev/null)" || return 201
   if [ "$got" != "$head" ]; then
     echo "lane: merged-result #$pr: head moved (${head:0:8} -> ${got:0:8}) since the walk" >&2
     return 201
   fi
-  MRC_TIP="$(git -C "$repo" rev-parse refs/lane/tip 2>/dev/null)" || return 201
-  MRC_FORK="$(git -C "$repo" merge-base "$MRC_TIP" "$head" 2>/dev/null)" || return 201
+  MRC_TIP="$(mrc_git -C "$repo" rev-parse refs/lane/tip 2>/dev/null)" || return 201
+  MRC_FORK="$(mrc_git -C "$repo" merge-base "$MRC_TIP" "$head" 2>/dev/null)" || return 201
   if [ "$MRC_FORK" = "$MRC_TIP" ]; then return 3; fi
 
-  rm -rf "$work/tree-$pr"
-  git -C "$repo" worktree prune 2>/dev/null || true
-  git -C "$repo" worktree add -q --detach "$work/tree-$pr" "$MRC_TIP" 2>"$work/wt.err" || return 201
+  # The merge, on the host, in a worktree nothing else ever sees.
+  rm -rf "$wt" "$run"
+  mrc_git -C "$repo" worktree prune 2>/dev/null || true
+  mrc_git -C "$repo" worktree add -q --detach "$wt" "$MRC_TIP" 2>"$work/wt.err" || return 201
   if ! GIT_AUTHOR_NAME=merge-lane GIT_AUTHOR_EMAIL=merge-lane@invalid \
     GIT_COMMITTER_NAME=merge-lane GIT_COMMITTER_EMAIL=merge-lane@invalid \
-    git -C "$work/tree-$pr" merge -q --no-ff --no-edit "$head" >"$work/merge.out" 2>&1; then
-    git -C "$work/tree-$pr" merge --abort 2>/dev/null || true
+    mrc_git -C "$wt" merge -q --no-ff --no-edit "$head" >"$work/merge.out" 2>&1; then
+    mrc_git -C "$wt" merge --abort 2>/dev/null || true
+    mrc_git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
     return 200
   fi
+  merged="$(mrc_git -C "$wt" rev-parse HEAD)" || return 201
+  mrc_git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
+
+  # The container's own repository: history borrowed, read-only, from the store.
+  mkdir -p "$run/tree" && mrc_git -C "$run/tree" init -q || return 201
+  # The path as git itself spells it, so the line resolves for git.
+  objects="$(mrc_git -C "$repo" rev-parse --path-format=absolute --git-path objects)" || return 201
+  printf '%s\n' "$objects" >"$run/tree/.git/objects/info/alternates"
+  mrc_git -C "$run/tree" update-ref refs/heads/merged "$merged" || return 201
+  mrc_git -C "$run/tree" checkout -q merged 2>"$work/co.err" || return 201
   return 0
 }
 
 # mrc_exec <work> <timeout> <image> <command> <pr> <head>
 #
-# Runs the command on <work>/tree inside a container, with the output in
-# <work>/out. The whole of <work> is mounted at the SAME path, because the
-# tree is a git worktree whose `.git` names its repository by absolute path —
-# so git inside the container works on the merged result. The container gets
-# the MERGED_RESULT_* facts and nothing else: no token, no socket, no host
-# path beyond <work>. Returns the command's exit code; 124/137 when out of time.
+# Runs the command on <work>/run-<pr>/tree inside a container; its output lands
+# in <work>/out, written by this shell. Mounted: <work>/run-<pr> read-write, and
+# the lane repository's object store read-only, both at the same path so the
+# `alternates` line resolves. The container gets the MERGED_RESULT_* facts and
+# nothing else: no token, no socket, no other host path. Its network is the
+# runner's default — a package install needs one — which is the egress the pull
+# request's own CI already has on the same host (the per-slot metadata fence
+# applies to both). Returns the command's exit code; 124/137 when out of time.
 mrc_exec() {
   local work="$1" timeout="$2" image="$3" cmd="$4" pr="$5" head="$6" name rc
   if [ -z "$image" ]; then
@@ -216,9 +252,11 @@ mrc_exec() {
   fi
   name="merge-lane-mrc-${GITHUB_RUN_ID:-local}-$pr-$$"
   rc=0
-  timeout --kill-after=15 "$timeout" docker run --rm --name "$name" \
+  env -u GH_TOKEN timeout --kill-after=15 "$timeout" docker run --rm --name "$name" \
     --security-opt no-new-privileges \
-    -v "$work:$work" -w "$work/tree-$pr" \
+    -v "$work/run-$pr:$work/run-$pr" \
+    -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" \
+    -w "$work/run-$pr/tree" \
     -e CI=true \
     -e MERGED_RESULT_BASE="$MRC_FORK" \
     -e MERGED_RESULT_TIP="$MRC_TIP" \
@@ -232,17 +270,21 @@ mrc_exec() {
 
 # mrc_check <work> <remote> <base> <pr> <head> <timeout> <image> <command>
 #
-# Prepare, then run. Prints `<rc> <seconds> <tip> <fork>` — the exit code mrc_exec (or
-# mrc_prepare) produced, and how long the whole of it took. rc 3 is "not
-# behind", which the caller reads as `covered`.
+# Prepare, then run. Prints `<rc> <seconds> <tip> <fork>` — the exit code
+# mrc_exec (or mrc_prepare) produced, and how long the whole of it took. rc 3 is
+# "not behind", which the caller reads as `covered`. The container's directory
+# is removed afterwards (best effort: a rootful daemon leaves root-owned files
+# on an ephemeral runner, which nothing reads again).
 mrc_check() {
   local work="$1" remote="$2" base="$3" pr="$4" head="$5" timeout="$6" image="$7" cmd="$8" t0 rc=0
   t0="$(date +%s)"
   mkdir -p "$work"
+  rm -f "$work/out"
   : >"$work/out"
   mrc_prepare "$work" "$remote" "$base" "$pr" "$head" || rc=$?
   if [ "$rc" -eq 0 ]; then
     mrc_exec "$work" "$timeout" "$image" "$cmd" "$pr" "$head" || rc=$?
   fi
+  rm -rf "$work/run-$pr" 2>/dev/null || true
   echo "$rc $(($(date +%s) - t0)) ${MRC_TIP:--} ${MRC_FORK:--}"
 }

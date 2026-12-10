@@ -126,7 +126,7 @@ g push -q "$REMOTE" "$BASE0:refs/heads/main" "$PR_A:refs/pull/1/head" "$PR_B:ref
 # same facts in the environment and the same working directory.
 mrc_exec() {
   local work="$1" timeout="$2" _image="$3" cmd="$4" pr="$5" head="$6" rc=0
-  (cd "$work/tree-$pr" && MERGED_RESULT_BASE="$MRC_FORK" MERGED_RESULT_TIP="$MRC_TIP" \
+  (cd "$work/run-$pr/tree" && MERGED_RESULT_BASE="$MRC_FORK" MERGED_RESULT_TIP="$MRC_TIP" \
     MERGED_RESULT_HEAD="$head" MERGED_RESULT_PR="$pr" \
     timeout --kill-after=2 "$timeout" sh -c "$cmd") >"$work/out" 2>&1 || rc=$?
   return "$rc"
@@ -134,7 +134,7 @@ mrc_exec() {
 
 run() { # <pr> <head> [command] [timeout] -> "<rc>"
   local res
-  res="$(mrc_check "$TMP/work" "$REMOTE" main "$1" "$2" "${4:-30}" img "${3:-$CHECK}" 2>"$TMP/err")"
+  res="$(mrc_check "$TMP/work" "$REMOTE" main "$1" "$2" "${4:-30}" img "${3:-$CHECK}" 2>"$TMP/err")"; [ -z "${MRC_DEBUG:-}" ] || cat "$TMP/err" "$TMP/work/co.err" "$TMP/work/wt.err" >&2 2>/dev/null
   printf '%s' "${res%% *}"
 }
 
@@ -165,6 +165,14 @@ eq "$BASE0 $TIP_AB $PR_B 2" "$(cat "$TMP/work/out")" "the command gets fork poin
 CHANGED='git diff --name-only "$MERGED_RESULT_BASE" HEAD | sort | tr "\n" " "'
 run 2 "$PR_B" "$CHANGED" >/dev/null
 eq "iface.txt other.txt stub1.txt stub2.txt " "$(cat "$TMP/work/out")" "diffing the fork point covers both sides"
+
+# The container's tree is its OWN repository, history borrowed through
+# alternates: a hook or config it writes there never reaches the lane's repo.
+KEEP='test -d .git && test ! -f .git && cat .git/objects/info/alternates && printf "[hook] exit 0\n" > .git/hooks/post-checkout'
+run 2 "$PR_B" "$KEEP" >/dev/null
+eq "$(git -C "$TMP/work/repo" rev-parse --path-format=absolute --git-path objects)" "$(cat "$TMP/work/out")" "the tree is a separate repository borrowing the lane's objects"
+[ ! -e "$TMP/work/repo/.git/hooks/post-checkout" ] && ok || bad "nothing the command writes lands in the lane's repository"
+[ ! -e "$TMP/work/run-2" ] && ok || bad "the container's directory is removed after the check"
 
 # Out of time.
 rc="$(run 2 "$PR_B" 'sleep 5' 1)"
@@ -198,10 +206,17 @@ run_block="$(code "$MOD" | sed -n '/docker run --rm/,/--entrypoint/p')"
 envs="$(printf '%s\n' "$run_block" | grep -o -- '-e [A-Z_]*' | sort -u | tr '\n' ' ')"
 eq "-e CI -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP " "$envs" \
   "the container is handed the MERGED_RESULT_* facts and nothing else"
+run_args="${run_block#*env -u GH_TOKEN }"
 for bad_flag in 'GH_TOKEN' 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network host' '--pid' '-v /'; do
-  if printf '%s\n' "$run_block" | grep -qF -- "$bad_flag"; then bad "the container must not get '$bad_flag'"; else ok; fi
+  if printf '%s\n' "$run_args" | grep -qF -- "$bad_flag"; then bad "the container must not get '$bad_flag'"; else ok; fi
 done
-printf '%s\n' "$run_block" | grep -qF -- '-v "$work:$work"' && ok || bad "only the work directory is mounted"
+mounts="$(printf '%s\n' "$run_block" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
+eq '-v "$work/run-$pr:$work/run-$pr" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
+  "mounted: the container's own directory, and the lane's object store READ-ONLY; never the lane's repository"
+printf '%s\n' "$run_block" | grep -qF -- '>"$work/out"' && ok || bad "the output is written by the host, outside every mount"
+printf '%s\n' "$run_block" | grep -qF -- 'env -u GH_TOKEN timeout' && ok || bad "docker runs without the merge token in its environment"
+code "$MOD" | grep -vF 'GIT_TERMINAL_PROMPT=0 git -c core.hooksPath' | grep -E '(^|[^_[:alnum:]])git ' && bad "every host-side git call goes through mrc_git (no hooks, no token)" || ok
+code "$MOD" | grep -qF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false' && ok || bad "mrc_git disables hooks and fsmonitor"
 code "$MOD" | grep -q 'filter=blob:none' && bad "the fetch must be full: the container cannot lazy-fetch" || ok
 code "$MOD" | grep -q 'GIT_CONFIG_VALUE_0=' && ok || bad "the read token reaches git through the environment"
 code "$MOD" | grep -q 'extraheader=' && bad "the read token must not be in git's argv" || ok

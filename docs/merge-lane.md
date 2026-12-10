@@ -2163,9 +2163,18 @@ lane: merged-result #N <head> on <tip> (fork <sha>): rc=<n> in <s>s → <verdict
 the merge App's token, which can write the default branch, and the command runs
 code from the pull request (its package scripts, its compiler plugins). A
 process with the same uid can read the lane's environment through `/proc`. In a
-container it sees one directory, the merged tree, and nothing else: no token, no
-docker socket, no host process. That is no more access than the pull request's
-own CI already has. The read token that fetches the two commits reaches git
+container it sees its own throwaway repository checked out at the merged commit,
+plus the lane's object store mounted read-only (borrowed through `alternates`,
+so nothing is copied). It sees no token, no docker socket, and no host process.
+The lane's own repository is never mounted writable, because a hook or config
+line planted there would run in the lane's next git call. Every host-side git
+call also runs with hooks off and without the token in its environment. The
+output is written by the lane from the container's stdout to a file outside
+every mount, so the container cannot replace it with a link to something the
+lane can read. The network is the runner's default, because a package install
+needs one. That is the egress the pull request's own CI already has on the same
+host, under the same per-slot metadata fence. In total the check gets no more
+access than the pull request's own CI. The read token that fetches the two commits reaches git
 through `GIT_CONFIG_*` environment variables, never through argv or
 `.git/config`. The fetch is full history, not `--filter=blob:none`, because the
 container has no credentials for a partial clone's lazy fetches. The self-test
