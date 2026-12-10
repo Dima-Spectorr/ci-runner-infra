@@ -143,7 +143,7 @@ permissions:
 
 jobs:
   select:
-    name: T0 lane and T1 selection
+    name: Select tests
     # dynamic-runner-allowed(select, #1798): the label is a workflow_call input, scoped by the calling repository
     runs-on: ${{ startsWith(inputs.select-runs-on, '[') && fromJSON(inputs.select-runs-on) || inputs.select-runs-on }}
     timeout-minutes: 10
