@@ -519,7 +519,14 @@ gh_token() {
     return 1
   fi
   [ "$hdr" = /dev/null ] || rm -f -- "$hdr"
-  printf '%s' "${resp%$'\n'*}" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  # The token goes out with NO newline after it. sed ends the line it prints
+  # whenever GitHub's body ends in a newline, and with-expiry then wrote
+  # "token\n\nexpiry": gh_token_cached read the expiry as "\n<epoch>", stored 0,
+  # and never reused a token -- two mints a job on every host, the busy hours'
+  # quota exhaustion on 2026-12-10. Measured on a live host, not inferred.
+  local tok
+  tok=$(printf '%s' "${resp%$'\n'*}" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  printf '%s' "$tok"
   if [ "$want_exp" = with-expiry ]; then
     local at exp
     at=$(printf '%s' "${resp%$'\n'*}" | sed -n 's/.*"expires_at"[[:space:]]*:[[:space:]]*"\([0-9TZ:.+-]*\)".*/\1/p')

@@ -3547,6 +3547,58 @@ else
   bad "the slot loop does not reuse its down-scoped token -- every registration and every delete mints one, an extra call of the one installation's hourly budget each (#1674)"
 fi
 
+# --- the REAL mint's output reaches the cache intact ---------------------------
+#
+# token_cache_behaves stubs gh_token, so it never saw what the real one prints.
+# On 2026-12-10 the real one printed "token\n\nexpiry" whenever GitHub's body
+# ended in a newline; the cache read the expiry as 0 and minted on every call --
+# two mints a job on every host. Here gh_token itself runs, with only the key
+# read, the signer and the network stubbed, against a body shaped the way GitHub
+# sends it: several lines, newline-terminated.
+token_mint_output_behaves() { # <file>
+  local f="$1" fns
+  fns=$(for n in gh_token gh_token_cached gh_token_forget; do extract_fn "$f" "$n"; done)
+  case "$fns" in *'gh_token() {'*'gh_token_cached() {'*'gh_token_forget() {'*) : ;; *) return 1 ;; esac
+  (
+    # shellcheck disable=SC2034  # read by the eval'd bodies
+    REPO=global-repo KEY_SECRET=k APP_ID=1 INSTALL_ID=2 CURL_TIMEOUTS=()
+    # shellcheck disable=SC2317,SC2329  # the stubs are called by the eval'd bodies
+    log() { :; }
+    # shellcheck disable=SC2317,SC2329
+    safe_for_log() { printf %s "$1"; }
+    # shellcheck disable=SC2317,SC2329
+    rate_limit_note() { return 1; }
+    # shellcheck disable=SC2317,SC2329
+    gcloud() { printf 'KEY'; }
+    # shellcheck disable=SC2317,SC2329
+    openssl() { cat >/dev/null; printf 'sig'; }
+    # shellcheck disable=SC2317,SC2329  # a GitHub-shaped body: several lines, newline-terminated
+    curl() {
+      printf '{\n  "token": "ghs_t",\n  "expires_at": "%s",\n  "permissions": {"administration": "write"}\n}\n\n201' \
+        "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)"
+    }
+    eval "$fns"
+    local out
+    out=$(gh_token register alpha with-expiry) || exit 1
+    # Exactly two lines: the token, then a whole epoch.
+    [ "${out%%$'\n'*}" = ghs_t ] || exit 1
+    case "${out#*$'\n'}" in '' | *[!0-9]*) exit 1 ;; esac
+    # And through the cache: the second ask is served from memory.
+    gh_token_cached register alpha || exit 1
+    [ "$GH_TOK" = ghs_t ] && [ "$GH_TOK_FRESH" = 1 ] && [ "${GH_TOK_REG_EXP:-0}" -gt "$(date +%s)" ] || exit 1
+    gh_token_cached register alpha || exit 1
+    [ "$GH_TOK" = ghs_t ] && [ "$GH_TOK_FRESH" = 0 ] || exit 1
+    exit 0
+  )
+}
+
+if token_mint_output_behaves "$SCRIPT"; then
+  ok
+else
+  bad "the real token mint's output does not reach the cache as token-then-expiry -- the cache stores expiry 0 and mints twice a job (2026-12-10)"
+fi
+mutate "the token line keeps sed's newline" "s@^  printf '%s' \"\$tok\"\$@  printf '%s\\\\n' \"\$tok\"@" token_mint_output_behaves
+
 mutate "the cache ignores the repository"     's@ && \[ "\${!r:-}" = "\$repo" \]@@' token_cache_behaves
 mutate "no margin before expiry"              's@-lt \$((\${!e:-0} - 300))@-lt "${!e:-0}"@' token_cache_behaves
 mutate "the scopes share one entry"           's@^    run-status) k=RUN ;;$@    run-status) k=REG ;;@' token_cache_behaves
