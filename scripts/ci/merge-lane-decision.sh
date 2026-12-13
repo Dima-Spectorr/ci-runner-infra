@@ -498,6 +498,76 @@ lane_base_fix_count() {
 }
 
 # ---------------------------------------------------------------------------
+# lane_base_dispatch_verdict — should the lane RUN a push-only base-health
+# check on this candidate, so the candidate can show the fix? (#1830, #1761)
+#
+#   lane_base_dispatch_verdict <verdict> <behind> <bucket> <spent> \
+#                              <same-repo> <workflow-id> <run>
+#
+# THE DEADLOCK THIS ENDS. The stand-in above needs a REQUIRED check failing on
+# the red tip. On IntegrateIT the required checks never run on a push to main,
+# so that list is empty whenever `main-health` alone is red, and every fix read
+# `wait:base-red fixes=0/1` until a person merged it by hand: 2026-12-01 (seven
+# hours), 2026-12-11 and 2026-12-13. Nothing the head reports can ever count,
+# because the check that is red never runs on a pull request.
+#
+# So the lane runs it there. The driver dispatches the workflow that produced
+# the failing check-run on the BASE, on the candidate's head branch; its
+# check-run lands on the head sha, and a later pass counts it with the ordinary
+# rule — `success` on the head, nothing else. No new counting rule: a red
+# result keeps the candidate out exactly as a red required check would.
+#
+# <verdict> is the candidate's verdict BEFORE `lane_base_fix_verdict`, <behind>
+# its distance from the red tip, <bucket> the head's state for the push-only
+# check (`absent` = no check-run of that name), <spent> non-empty when this
+# pass already dispatched (or found one in flight) for another candidate,
+# <same-repo> `yes` / `no` / empty-for-unread, <workflow-id> the workflow that
+# produced the base's failing check-run (empty when not found), and <run> the
+# status of that workflow's newest run on the head sha (`none` when there is
+# none, empty when unread).
+#
+# Prints one of:
+#   none                not a fix candidate in any other respect; say nothing
+#   dispatch            run the workflow on the head
+#   wait:running        a run of it is already in flight on this head
+#   wait:ran            it ran on this head and still reported no such check
+#   wait:spent          another candidate took this pass's one dispatch
+#   refuse:fork         a fork's head: never dispatched, repair by hand
+#   refuse:no-workflow  the base's check-run names no workflow the lane can run
+#   refuse:unread       a read it needed failed
+#
+# Ordered cheapest-first, and every gate fails CLOSED: anything unread is a
+# refusal, never a dispatch. ONE dispatch a pass — the pool is shared, and the
+# lane merges one fix a pass on a red base anyway. A fork head is never run:
+# that would execute a stranger's code with this repository's secrets.
+# ---------------------------------------------------------------------------
+lane_base_dispatch_verdict() {
+  local verdict="${1:-}" behind="${2:-}" bucket="${3:-}" spent="${4:-}"
+  local same="${5:-}" wf="${6:-}" run="${7:-}"
+
+  [ "${verdict%%:*}" = "merge" ] || { echo none; return 0; }
+  [ "$behind" = "0" ] || { echo none; return 0; }
+  case "$bucket" in
+    pending) echo wait:running; return 0 ;;
+    absent) ;;
+    *) echo none; return 0 ;;
+  esac
+  [ -z "$spent" ] || { echo wait:spent; return 0; }
+  case "$same" in
+    yes) ;;
+    no) echo refuse:fork; return 0 ;;
+    *) echo refuse:unread; return 0 ;;
+  esac
+  [[ "$wf" =~ ^[0-9]+$ ]] || { echo refuse:no-workflow; return 0; }
+  case "$run" in
+    none) echo dispatch ;;
+    completed) echo wait:ran ;;
+    '') echo refuse:unread ;;
+    *) echo wait:running ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # lane_batch_size — how many of one pass's ranking the lane may act on.
 #
 #   lane_batch_size <strict> <max_actions> <acted> <base_red>

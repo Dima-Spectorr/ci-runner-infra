@@ -583,6 +583,60 @@ fixcount "merge:base-fix fixes=2/2" \
 fixcount "wait:base-red fixes=1/2 " \
   "a skipped base-health check that ran on PRs is still not a pass (#1443)" \
   'success ci\nsuccess generic-binary\nskipped lint\n' $'ci\nlint' ci "$REQ"
+# #1830: once the lane has RUN the push-only check on the head, its result is
+# counted by the ordinary rule, with no required check failing on the base.
+fixcount "merge:base-fix fixes=1/1" \
+  "a dispatched base-health run that passed on the head merges, nothing standing in" \
+  'success ci\nsuccess generic-binary\nsuccess main-health\n' main-health "" "$REQ"
+fixcount "wait:base-red fixes=0/1 " \
+  "a dispatched base-health run that FAILED on the head still waits (fail closed)" \
+  'success ci\nsuccess generic-binary\nfailed main-health\n' main-health "" "$REQ"
+
+# ---------------------------------------------------------------------------
+# #1830 / #1761 — RUN THE PUSH-ONLY CHECK ON THE FIX, ONCE, NEVER ON A FORK.
+# args: verdict behind bucket spent same-repo workflow-id run. Exact match:
+# every answer is a single word, and a prefix would let `wait:ran` pass for
+# `wait:running`.
+dispatch() {
+  local want="$1" desc="$2" got
+  shift 2
+  got=$(lane_base_dispatch_verdict "$@")
+  if [ "$got" = "$want" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  args: %s\n  want: %s\n  got:  %s\n' "$desc" "$*" "$want" "$got"
+  fi
+}
+dispatch dispatch "green, up to date, same repository, never run on the head: dispatch" \
+  "merge:ready" 0 absent "" yes 42 none
+dispatch wait:running "a run of it already queued on this head: no second dispatch" \
+  "merge:ready" 0 absent "" yes 42 queued
+dispatch wait:running "a run of it in progress on this head: no second dispatch" \
+  "merge:ready" 0 absent "" yes 42 in_progress
+dispatch wait:ran "a completed run on this head that reported nothing: not dispatched again" \
+  "merge:ready" 0 absent "" yes 42 completed
+dispatch wait:running "the check already reporting pending on the head is running, not re-dispatched" \
+  "merge:ready" 0 pending "" yes 42 none
+dispatch refuse:fork "a fork's head is never run" "merge:ready" 0 absent "" no 42 none
+dispatch refuse:unread "an unread head repository is not a same-repository head" \
+  "merge:ready" 0 absent "" "" 42 none
+dispatch refuse:no-workflow "no workflow behind the base's check-run: nothing to dispatch" \
+  "merge:ready" 0 absent "" yes "" none
+dispatch refuse:no-workflow "a garbled workflow id is not dispatched" \
+  "merge:ready" 0 absent "" yes "x1" none
+dispatch refuse:unread "an unread run list is not 'no run'" "merge:ready" 0 absent "" yes 42 ""
+dispatch wait:spent "one dispatch a pass: a second eligible candidate waits" \
+  "merge:ready" 0 absent 1 yes 42 none
+dispatch none "a candidate behind the red tip is not run" "merge:ready" 1 absent "" yes 42 none
+dispatch none "an unread comparison is not up to date" "merge:ready" "" absent "" yes 42 none
+dispatch none "a candidate not green on its required checks is not run" \
+  "wait:pending" 0 absent "" yes 42 none
+dispatch none "a candidate that must update first is not run" "update:behind" 0 absent "" yes 42 none
+dispatch none "a check that already failed on the head is not re-run" \
+  "merge:ready" 0 failed "" yes 42 none
+dispatch none "a check that passed on the head needs nothing" "merge:ready" 0 success "" yes 42 none
+dispatch none "an unread head state is not absent" "merge:ready" 0 "" "" yes 42 none
 
 # How many of the ranking a pass may act on. args: strict max acted red.
 batch() {

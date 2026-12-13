@@ -686,7 +686,9 @@ jobs:
       contents: read
       # One write, and not a merge: re-running the failed jobs of a red
       # base-health run once (#1529, `lane_base_rerun_failed`), with the run's
-      # own token so the App is not asked for Actions write.
+      # own token so the App is not asked for Actions write. The same grant
+      # dispatches a push-only base-health workflow on a fix candidate's
+      # branch (#1830, `lane_base_dispatch_fix`).
       actions: write
 
     steps:

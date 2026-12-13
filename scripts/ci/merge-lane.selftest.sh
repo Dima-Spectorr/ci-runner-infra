@@ -1733,6 +1733,28 @@ ends_the_run_after_a_base_fix() {
   matches "$code" '^    if \[ -n "\$LANE_BASE_FIX_MERGED" \]; then$'
 }
 
+# A PUSH-ONLY CHECK IS RUN ON THE FIX WHEN NOTHING CAN STAND IN (#1830, #1761).
+# The decision is `lane_base_dispatch_verdict`, tested case by case in the
+# decision selftest, and the function's behaviour is run against a stub `gh`
+# below; these assert the walk wires it in, from the deciding walk only, with
+# the run's own token, and once a pass.
+runs_the_push_only_check_on_the_fix() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" '^      if \[ "\$\{verdict#wait:base-red fixes=\}" != "\$verdict" \]; then$' || return 1
+  matches "$code" '^        lane_base_dispatch_fix "\$num" "\$sha" "\$head_states" "\$pre_verdict" "\$red_behind" "\$base_sha"$' || return 1
+  matches "$code" '^      local red_behind="\$behind" fixed=0 pre_verdict="\$verdict"$'
+}
+dispatches_only_from_the_deciding_walk() {
+  matches "$(code_of "$1")" '^  \[ "\$LANE_WALK_ROLE" = decide \] \|\| return 0$'
+}
+dispatches_with_the_run_token() {
+  matches "$(code_of "$1")" "GH_TOKEN=\"\\\$LANE_RERUN_TOKEN\" LANE_SNAP='' LANE_REPLAY='' gh api -X POST \"repos/\\\$R/actions/workflows/\\\$wf/dispatches\" -f ref=\"\\\$ref\""
+}
+dispatches_once_a_pass() {
+  matches "$(code_of "$1")" "^  LANE_BASE_DISPATCH_SPENT=''$"
+}
+
 # THE BASE-HEALTH GATE READS ITS OWN LIST, AND FALLS BACK TO THE STRICT ONE.
 # `BASE_HEALTH_CHECKS` exists so a repository whose required suite takes half an
 # hour can arm the gate against a cheap post-merge job instead. Two things have
@@ -2250,6 +2272,10 @@ check reads_the_required_checks_behind_a_push_only_failure "$DRIVER" "a red base
 check hands_the_required_failures_to_the_count "$DRIVER" "the required checks failing on the base are read and never counted, so a push-only base-health check still refuses every repair (#1482)"
 check stands_in_only_for_an_absent_non_required_check "$DECISION" "the required checks stand in for a check that ran on the head, or for a required one, so a pull request that failed it merges onto the break (#1482)"
 check announces_the_base_fix "$DRIVER" "a merge onto a red base is not announced, so an operator cannot tell a base fix from the halt being broken"
+check runs_the_push_only_check_on_the_fix "$DRIVER" "a fix for a push-only base-health check is never run on, so it waits fixes=0/1 until a person merges it (#1830)"
+check dispatches_only_from_the_deciding_walk "$DRIVER" "a fetch job can dispatch, so one pass starts the workflow once per job"
+check dispatches_with_the_run_token "$DRIVER" "the base-health dispatch does not use the run's own token"
+check dispatches_once_a_pass "$DRIVER" "the one-dispatch-a-pass marker is never cleared, so a red base dispatches once a run"
 check ends_the_run_after_a_base_fix "$DRIVER" "the run carries on after a base fix, onto a tip whose health has not been reported"
 check reads_its_own_list_on_the_base_tip "$DRIVER" "the base-health gate reads the merge list instead of its own, so arming it costs a full required suite on every push to the base"
 check falls_back_to_the_required_list "$DRIVER" "an unset base-health list resolves to nothing rather than to the required checks, and a gate reading an empty list passes on a base that is on fire"
@@ -2633,6 +2659,18 @@ mutate "the stand-in covers a check that ran and failed on the head" "$DECISION"
   's@\[ "\${seen\[\$name\]:-}" = "absent" \] && @[ "${seen[$name]:-}" != "success" ] \&\& @' stands_in_only_for_an_absent_non_required_check
 mutate "the stand-in covers a required check" "$DECISION" \
   's@ && \[ -z "\${req\[\$name\]+x}" \]@@' stands_in_only_for_an_absent_non_required_check
+mutate "a fix wait is never offered a base-health run" "$DRIVER" \
+  '/^        lane_base_dispatch_fix "\$num" /d' runs_the_push_only_check_on_the_fix
+mutate "the base-health run is offered to every wait, not just a fixes= one" "$DRIVER" \
+  's@^      if \[ "\${verdict#wait:base-red fixes=}" != "\$verdict" \]; then$@      if true; then@' runs_the_push_only_check_on_the_fix
+mutate "the dispatch decides on the fix verdict instead of the one before it" "$DRIVER" \
+  's@ pre_verdict="\$verdict"$@ pre_verdict=""@' runs_the_push_only_check_on_the_fix
+mutate "a fetch job may dispatch" "$DRIVER" \
+  '/^  \[ "\$LANE_WALK_ROLE" = decide \] || return 0$/d' dispatches_only_from_the_deciding_walk
+mutate "the dispatch acts as the App" "$DRIVER" \
+  's@GH_TOKEN="\$LANE_RERUN_TOKEN" LANE_SNAP=..@LANE_SNAP=..@' dispatches_with_the_run_token
+mutate "the one-dispatch-a-pass marker is not cleared at the top of a pass" "$DRIVER" \
+  "/^  LANE_BASE_DISPATCH_SPENT=''$/d" dispatches_once_a_pass
 mutate "the base fix merges without a word" "$DRIVER" \
   '/merging it as the base fix"$/d' announces_the_base_fix
 mutate "a base fix is not recorded" "$DRIVER" \
@@ -4291,6 +4329,127 @@ behavioural_base_rerun_cases() {
   _rr_case "a refused re-run is a warning and the pass goes on" rerun main-health 1 main-health refuse
   rm -rf "$fix"
 }
+
+# #1830 / #1761: a push-only base-health check is RUN on the first eligible fix
+# candidate — once, by the run's own token, never on a fork — and the row says
+# why whenever it is not. Runs the shipped function and the shipped decision
+# against a stub `gh`, so what is tested is what the lane does.
+# shellcheck disable=SC2034  # every fixture variable is read by the evalled driver.
+behavioural_base_dispatch_cases() {
+  local fix
+  fix="$(mktemp -d)"
+  # shellcheck disable=SC2034  # read by the evalled driver function.
+  local R="owner/repo" GH_TOKEN=app-token
+  eval "$(sed -n "/^lane_base_dispatch_fix() {/,/^}/p; /^lane_name_in() {/,/^}/p; /^LANE_BASE_REPAIR_BY_HAND=/p" "$DRIVER")"
+  eval "$(sed -n "/^lane_base_dispatch_verdict() {/,/^}/p" "$DECISION")"
+  if ! declare -F lane_base_dispatch_fix >/dev/null 2>&1 || ! declare -F lane_base_dispatch_verdict >/dev/null 2>&1 \
+    || ! declare -F lane_name_in >/dev/null 2>&1; then
+    echo "FAIL lane_base_dispatch_fix could not be lifted, so no dispatch case ran"
+    rm -rf "$fix"
+    return
+  fi
+  # shellcheck disable=SC2317,SC2329  # reached through the evalled function.
+  gh() {
+    printf '%s %s\n' "$GH_TOKEN" "$*" >>"$fix/calls"
+    case "$*" in
+      *'-X POST'*'/actions/workflows/'*'/dispatches'*)
+        [ ! -f "$fix/refuse" ] || { echo "HTTP 422: Workflow does not have 'workflow_dispatch' trigger"; return 1; } ;;
+      *'/pulls/'*) cat "$fix/head" ;;
+      *'/check-runs?check_name='*) echo 555 ;;
+      *'actions/runs?check_suite_id=555'*) printf '42\tmain-health\n' ;;
+      *'actions/workflows/42/runs?head_sha='*) cat "$fix/run" ;;
+      *) echo "dispatch stub: unexpected gh call '$*'" >&2; return 1 ;;
+    esac
+  }
+  # shellcheck disable=SC2034  # read by the evalled function through dynamic scope.
+  local LANE_WALK_ROLE DRY_RUN LANE_RERUN_TOKEN LANE_BASE_DISPATCH_SPENT LANE_BASE_DISPATCH_WF LANE_BASE_DISPATCH_NOTE
+  local -a REQUIRED=(ci generic-binary) LANE_BASE_FAILING=(main-health)
+  # _bd_reset: a fresh pass. _bd_case <label> <want: dispatch|none> <note ERE>
+  #   <pre-verdict> <head-states> [fork|refuse|dry|fetch]
+  # The run fixture is `$fix/run` (`none` unless a case writes another).
+  _bd_reset() {
+    LANE_WALK_ROLE=decide DRY_RUN=false LANE_RERUN_TOKEN=run-token
+    LANE_BASE_DISPATCH_SPENT='' LANE_BASE_DISPATCH_WF=''
+    echo none >"$fix/run"
+  }
+  _bd_case() {
+    rm -f "$fix/refuse"
+    : >"$fix/calls"
+    printf 'fix-branch\nowner/repo\nowner/repo\n' >"$fix/head"
+    [ "${6:-}" = fork ] && printf 'fix-branch\nstranger/repo\nowner/repo\n' >"$fix/head"
+    [ "${6:-}" = refuse ] && : >"$fix/refuse"
+    [ "${6:-}" = dry ] && DRY_RUN=true
+    [ "${6:-}" = fetch ] && LANE_WALK_ROLE=fetch
+    printf '%b' "$5" >"$fix/states"
+    local got=none
+    lane_base_dispatch_fix 7 headsha1111 "$fix/states" "$4" 0 basesha2222 >"$fix/out" 2>&1
+    grep -q 'dispatches' "$fix/calls" && got=dispatch
+    if [ "$got" = "$2" ] && [[ "$LANE_BASE_DISPATCH_NOTE" =~ $3 ]]; then
+      printf 'PASS %s\n' "$1"
+    else
+      printf 'FAIL %s — %s, note "%s", want %s /%s/; output: %s\n' "$1" "$got" "$LANE_BASE_DISPATCH_NOTE" "$2" "$3" "$(tr '\n' ' ' <"$fix/out")"
+    fi
+  }
+  local GREEN='success ci\nsuccess generic-binary\nabsent main-health\n'
+  _bd_reset
+  _bd_case "green, up to date, same repository: the base-health workflow is dispatched" dispatch "dispatched on the head" "merge:ready" "$GREEN"
+  if grep -q '^run-token .*-X POST repos/owner/repo/actions/workflows/42/dispatches -f ref=fix-branch' "$fix/calls" \
+    && ! grep -q '^app-token .*-X POST' "$fix/calls" && grep -q "dispatched 'main-health' on #7 (fix-branch @ headsha1)" "$fix/out"; then
+    echo "PASS the dispatch names the head branch, uses the run's own token and says so"
+  else
+    echo "FAIL the dispatch must POST ref=<head branch> with LANE_RERUN_TOKEN and log it; calls: $(tr '\n' ' ' <"$fix/calls") output: $(tr '\n' ' ' <"$fix/out")"
+  fi
+  _bd_case "a second eligible candidate in the same pass is not dispatched" none "another candidate" "merge:ready" "$GREEN"
+  if [ ! -s "$fix/calls" ]; then echo "PASS a spent pass makes no API call"; else
+    echo "FAIL a spent pass still called the API: $(tr '\n' ' ' <"$fix/calls")"
+  fi
+  _bd_reset
+  echo in_progress >"$fix/run"
+  _bd_case "a run already in flight on the head sha: no second dispatch" none "running on head" "merge:ready" "$GREEN"
+  _bd_reset
+  echo completed >"$fix/run"
+  _bd_case "a run that completed on the head without the check: not dispatched again" none "repair by hand" "merge:ready" "$GREEN"
+  _bd_reset
+  _bd_case "the check pending on the head is running, with no read at all" none "running on head" "merge:ready" \
+    'success ci\nsuccess generic-binary\npending main-health\n'
+  _bd_reset
+  _bd_case "a fork's head is never dispatched, and the row says why" none "fork" "merge:ready" "$GREEN" fork
+  if ! grep -q 'check-runs\|workflows' "$fix/calls" && grep -q 'repair by hand' "$fix/out"; then
+    echo "PASS a fork reads no workflow and names the manual repair"
+  else
+    echo "FAIL a fork must stop at the head read and name the manual repair; calls: $(tr '\n' ' ' <"$fix/calls") output: $(tr '\n' ' ' <"$fix/out")"
+  fi
+  _bd_reset
+  _bd_case "a workflow with no workflow_dispatch trigger is reported, and the lane waits" dispatch "cannot be dispatched" "merge:ready" "$GREEN" refuse
+  if grep -q "no 'workflow_dispatch' trigger" "$fix/out"; then echo "PASS a 422 names the missing trigger"; else
+    echo "FAIL a refused dispatch must name the missing trigger; output: $(tr '\n' ' ' <"$fix/out")"
+  fi
+  _bd_reset
+  _bd_case "a dry run only says what it would dispatch" none "dry-run" "merge:ready" "$GREEN" dry
+  _bd_reset
+  _bd_case "a fetch job never dispatches" none "^$" "merge:ready" "$GREEN" fetch
+  _bd_reset
+  _bd_case "a head where the check already passed needs nothing" none "^$" "merge:ready" \
+    'success ci\nsuccess generic-binary\nsuccess main-health\n'
+  _bd_reset
+  _bd_case "a candidate whose required checks are not green is not run" none "^$" "wait:pending" "$GREEN"
+  _bd_reset
+  LANE_BASE_FAILING=(main-health nightly-health)
+  _bd_case "two push-only checks red: the one the head has not passed is the one run" dispatch "'nightly-health' dispatched" \
+    "merge:ready" 'success ci\nsuccess generic-binary\nsuccess main-health\nabsent nightly-health\n'
+  LANE_BASE_FAILING=(main-health)
+  rm -rf "$fix"
+}
+
+_bd_out="$(behavioural_base_dispatch_cases)"
+while IFS= read -r _bd_line; do
+  case "$_bd_line" in
+    PASS\ *) ok ;;
+    FAIL\ *) bad "behavioural base dispatch: ${_bd_line#FAIL }" ;;
+    '') : ;;
+    *) bad "behavioural base dispatch: unparseable result line '$_bd_line'" ;;
+  esac
+done <<<"$_bd_out"
 
 _rr_out="$(behavioural_base_rerun_cases)"
 while IFS= read -r _rr_line; do

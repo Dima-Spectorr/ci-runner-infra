@@ -1701,6 +1701,43 @@ one, the lane does not try to prevent it. It **bounds** it, with two things:
    waits. The log says `lane: '<name>' is not a required check — … passing the
    required checks failing on the base: <names>`.
 
+   **When no required check is red, the lane runs the base-health check on the
+   fix itself (#1830, #1761).** A consumer whose required checks never run on a
+   push to the base has nothing to stand in: the stand-in list is empty
+   whenever the push-only summary alone is red, and every fix used to read
+   `wait:base-red fixes=0/1` until a person merged it (three times in
+   December 2026). So for the **first** candidate in a pass that is otherwise
+   everything a base fix needs — every required check green, `behind_by` 0
+   against the red tip, and a head branch in **this** repository — and whose
+   head has no check-run of the failing name, the lane dispatches the workflow
+   that produced the failing check-run on the base (found from that check-run's
+   suite, never from a file name) on the candidate's head branch:
+   `POST /repos/{o}/{r}/actions/workflows/{id}/dispatches` with `ref=<branch>`.
+   Its check-run lands on the head sha, and a later pass counts it by the
+   ordinary rule: `success` merges the candidate as `base-fix`; a red result
+   keeps it out like any other failing check. Nothing new is counted.
+
+   - **One dispatch a pass**, and never twice for one head: a run of that
+     workflow on the head sha in any status means no new dispatch. While it
+     runs the row reads `wait` / `base-red fixes=0/1 — base-health '<name>'
+     running on head`; other candidates read `… being run on another
+     candidate this pass`.
+   - **Never on a fork's head** — that would run a stranger's code with this
+     repository's secrets. The row and log say so.
+   - The workflow **must have a `workflow_dispatch` trigger**, and its job must
+     tolerate running on a non-base ref (a consumer's `main-health` guards its
+     base-only steps with `github.ref`). Without the trigger the dispatch is
+     refused with 422; the log names the workflow and the lane waits as before.
+   - Same token and grant as the re-run below: the calling job's own
+     `GITHUB_TOKEN` with **`actions: write`**. A `workflow_dispatch` is one of
+     the two events a `GITHUB_TOKEN` may start a run with.
+   - Logged as `lane: dispatched '<workflow>' on #N (<branch> @ <sha>) to show
+     the base fix`. Every case the lane cannot dispatch (fork, no trigger,
+     a refused or unread call, a run that reported nothing) names why and the
+     manual repair: run that workflow on the fix's branch from the Actions tab
+     — the lane then counts its result on the next pass — or merge the green
+     fix by hand.
+
    The log says `lane: base is red; #N is green on <checks> against the current
    tip <sha> — merging it as the base fix`, the queue row reads `merge` /
    `base-fix`, and every other candidate reads `wait` / `base-red …` with the
