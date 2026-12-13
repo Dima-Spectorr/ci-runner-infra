@@ -1898,6 +1898,162 @@ lane_base_fix_passed() {
 }
 
 # ---------------------------------------------------------------------------
+# lane_base_dispatch_fix — run a push-only base-health check on a fix candidate.
+#
+#   lane_base_dispatch_fix <num> <sha> <states-file> <pre-verdict> <behind> <red-sha>
+#
+# Sets LANE_BASE_DISPATCH_NOTE: the row's reason, empty when there is nothing
+# to say. The decision is `lane_base_dispatch_verdict`, tested case by case in
+# the decision selftest; this function only gathers its facts and acts on it.
+#
+# WHY (#1830, #1761). IntegrateIT's `main-health` runs on a push to main and
+# never on a pull request, and its required checks never run on a push. When
+# `main-health` alone is red, nothing a head reports can show the fix — so the
+# lane dispatched nothing, counted 0/1 forever, and a person merged by hand
+# (2026-12-01, -11, -13). The lane now dispatches the workflow that produced
+# the failing check-run on the base, on the candidate's head branch. The
+# check-run lands on the head sha and is counted on a later pass by the
+# ordinary rule: `success` merges, anything else keeps it out.
+#
+# The workflow is found from the base's own failing check-run (check-run →
+# its suite → the workflow run of that suite), never from a file name. Before
+# dispatching, any run of that workflow on this head sha, in any status, means
+# no second dispatch: GitHub keeps the state across passes, not this file.
+#
+# The POST uses the run's own GITHUB_TOKEN (LANE_RERUN_TOKEN), the same token
+# and the same `actions: write` grant as `lane_base_rerun_failed`. A
+# `workflow_dispatch` is one of the two events a GITHUB_TOKEN may start a run
+# with. Never in a fetch job: those only record reads, and a dispatch there
+# would go out once per job.
+# ---------------------------------------------------------------------------
+LANE_BASE_DISPATCH_NOTE=''
+LANE_BASE_DISPATCH_SPENT=''
+# `<base-sha>\t<check name>\t<workflow id>\t<workflow name>` of the last lookup,
+# so a pass asks the base once however many candidates it walks.
+LANE_BASE_DISPATCH_WF=''
+LANE_BASE_REPAIR_BY_HAND="repair by hand: run that workflow on the fix's branch (Actions → Run workflow), or merge the green fix yourself — docs/merge-lane.md, 'A push-only base-health check'"
+lane_base_dispatch_fix() {
+  local num="$1" sha="$2" states="$3" verdict="$4" behind="$5" red="$6"
+  local name='' n b rest bucket='' plan same='' ref='' wf='' wfname='' run='' line='' enc suite err
+  local -a head=()
+  LANE_BASE_DISPATCH_NOTE=''
+  [ "$LANE_WALK_ROLE" = decide ] || return 0
+  # The failing base-health check a head cannot report: not required, and not
+  # already green on this head (that one is counted, nothing to run).
+  for n in "${LANE_BASE_FAILING[@]}"; do
+    lane_name_in "$n" "${REQUIRED[@]}" && continue
+    bucket=''
+    if [ -r "$states" ]; then
+      while read -r b rest; do
+        if [ "$rest" = "$n" ]; then bucket="$b"; fi
+      done <"$states"
+    fi
+    [ "$bucket" = success ] && continue
+    name="$n"
+    break
+  done
+  [ -n "$name" ] || return 0
+
+  # Asked first with the facts that cost a read assumed favourable, so those
+  # reads are spent only on a candidate the free facts already admit.
+  plan="$(lane_base_dispatch_verdict "$verdict" "$behind" "$bucket" "$LANE_BASE_DISPATCH_SPENT" yes 1 none)"
+  if [ "$plan" = dispatch ]; then
+    # Live, never the snapshot or a recording: the head repository is not in
+    # either, and a dispatch decided on a stale answer is the one to avoid.
+    if mapfile -t head < <(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/pulls/$num" \
+      --jq '.head.ref, (.head.repo.full_name // ""), .base.repo.full_name' 2>/dev/null) \
+      && [ "${#head[@]}" -eq 3 ] && [ -n "${head[0]}" ] && [ -n "${head[2]}" ]; then
+      ref="${head[0]}"
+      # A deleted fork has no head repository, which compares unequal: a fork.
+      if [ "${head[1]}" = "${head[2]}" ]; then same=yes; else same=no; fi
+    fi
+    if [ "$same" = yes ]; then
+      if [ "${LANE_BASE_DISPATCH_WF%%$'\t'*}" = "$red" ] \
+        && [ "$(cut -f2 <<<"$LANE_BASE_DISPATCH_WF")" = "$name" ]; then
+        wf="$(cut -f3 <<<"$LANE_BASE_DISPATCH_WF")"
+        wfname="$(cut -f4 <<<"$LANE_BASE_DISPATCH_WF")"
+      else
+        # check-run → its suite → the workflow run of that suite. A check-run
+        # no Actions workflow produced (another App's) finds no run: no workflow.
+        enc="$(jq -rn --arg s "$name" '$s|@uri')"
+        suite=''
+        if suite="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/commits/$red/check-runs?check_name=$enc&filter=latest&per_page=1" \
+          --jq '.check_runs[0].check_suite.id // ""' 2>/dev/null)" \
+          && { ! [[ "$suite" =~ ^[0-9]+$ ]] || line="$(LANE_SNAP='' LANE_REPLAY='' gh api \
+            "repos/$R/actions/runs?check_suite_id=$suite&per_page=1" \
+            --jq '.workflow_runs[0] // empty | "\(.workflow_id)\t\(.name)"' 2>/dev/null)"; }; then
+          wf="${line%%$'\t'*}"
+          wfname="${line#*$'\t'}"
+          [[ "$wf" =~ ^[0-9]+$ ]] || wf=''
+          LANE_BASE_DISPATCH_WF="$red"$'\t'"$name"$'\t'"$wf"$'\t'"$wfname"
+        else
+          same=''
+          echo "lane: could not read which workflow produced '$name' on ${red:0:8}"
+        fi
+      fi
+      if [ -n "$wf" ] && [ "$same" = yes ]; then
+        run="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/actions/workflows/$wf/runs?head_sha=$sha&per_page=1" \
+          --jq '.workflow_runs[0].status // "none"' 2>/dev/null)" || run=''
+      fi
+    fi
+    plan="$(lane_base_dispatch_verdict "$verdict" "$behind" "$bucket" "$LANE_BASE_DISPATCH_SPENT" "$same" "$wf" "$run")"
+  fi
+
+  local wfl="'${wfname:-the workflow behind $name}'"
+  case "$plan" in
+    none) return 0 ;;
+    dispatch)
+      LANE_BASE_DISPATCH_SPENT=1
+      if [ "$DRY_RUN" = "true" ]; then
+        echo "lane: dry-run — would dispatch $wfl on #$num ($ref @ ${sha:0:8}) to show the base fix"
+        LANE_BASE_DISPATCH_NOTE="dry-run: would run '$name' on the head"
+      elif [ -z "${LANE_RERUN_TOKEN:-}" ]; then
+        echo "::warning::lane: no workflow token to dispatch $wfl on #$num — $LANE_BASE_REPAIR_BY_HAND"
+        LANE_BASE_DISPATCH_NOTE="'$name' never runs on a pull request and the lane has no token to run it — repair by hand"
+      elif err="$(GH_TOKEN="$LANE_RERUN_TOKEN" LANE_SNAP='' LANE_REPLAY='' gh api -X POST "repos/$R/actions/workflows/$wf/dispatches" -f ref="$ref" 2>&1)"; then
+        echo "::notice::lane: dispatched $wfl on #$num ($ref @ ${sha:0:8}) to show the base fix"
+        LANE_BASE_DISPATCH_NOTE="'$name' dispatched on the head — merges as the base fix if it passes"
+      else
+        err="${err//$'\n'/ }"
+        case "$err" in
+          *422* | *workflow_dispatch*)
+            echo "::warning::lane: cannot dispatch $wfl on #$num: it has no 'workflow_dispatch' trigger ($err) — add one so the lane can show a fix, or $LANE_BASE_REPAIR_BY_HAND"
+            LANE_BASE_DISPATCH_NOTE="'$name' never runs on a pull request and its workflow cannot be dispatched — repair by hand"
+            ;;
+          *)
+            echo "::warning::lane: could not dispatch $wfl on #$num: $err — the calling job must grant 'actions: write'; until then $LANE_BASE_REPAIR_BY_HAND"
+            LANE_BASE_DISPATCH_NOTE="'$name' could not be dispatched on the head — repair by hand"
+            ;;
+        esac
+      fi
+      ;;
+    wait:running)
+      LANE_BASE_DISPATCH_SPENT=1
+      LANE_BASE_DISPATCH_NOTE="base-health '$name' running on head"
+      ;;
+    wait:ran)
+      echo "lane: #$num — $wfl already ran on ${sha:0:8} and reported no '$name' check-run, so it is not dispatched again; $LANE_BASE_REPAIR_BY_HAND"
+      LANE_BASE_DISPATCH_NOTE="'$name' ran on the head and reported nothing — repair by hand"
+      ;;
+    wait:spent)
+      LANE_BASE_DISPATCH_NOTE="'$name' is being run on another candidate this pass"
+      ;;
+    refuse:fork)
+      echo "lane: #$num is from a fork — the lane never runs '$name' on a fork's head; $LANE_BASE_REPAIR_BY_HAND"
+      LANE_BASE_DISPATCH_NOTE="'$name' never runs on a pull request and is not run on a fork — repair by hand"
+      ;;
+    refuse:no-workflow)
+      echo "lane: '$name' on ${red:0:8} came from no Actions workflow the lane can dispatch, so #$num cannot show the fix; $LANE_BASE_REPAIR_BY_HAND"
+      LANE_BASE_DISPATCH_NOTE="'$name' never runs on a pull request and has no workflow to dispatch — repair by hand"
+      ;;
+    *)
+      echo "lane: #$num — a read needed to run '$name' on its head failed; the next pass tries again, and if it keeps failing $LANE_BASE_REPAIR_BY_HAND"
+      LANE_BASE_DISPATCH_NOTE="could not read what running '$name' on the head needs"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # lane_base_read_required_failing — which REQUIRED checks fail on a red tip.
 #
 #   lane_base_read_required_failing <base-sha>
@@ -2162,6 +2318,8 @@ one_pass() {
   LANE_BASE_RED=''
   LANE_BASE_FAILING=()
   LANE_BASE_REQ_FAILING=()
+  # One base-health dispatch a pass (#1830): cleared with the rest of the pass.
+  LANE_BASE_DISPATCH_SPENT=''
   # Read once, and BOTH answers taken from it: whether to halt, and whether
   # anything answers for this base at all. The second is what the batch consults
   # after each merge, and it has to be decided here — on a tip old enough for a
@@ -2192,7 +2350,7 @@ one_pass() {
     for name in "${LANE_BASE_FAILING[@]}"; do
       if ! lane_name_in "$name" "${REQUIRED[@]}"; then
         lane_base_read_required_failing "$base_sha"
-        echo "lane: '$name' is not a required check — a candidate it never ran on shows the fix by passing the required checks failing on the base: ${LANE_BASE_REQ_FAILING[*]:-(none, so it cannot)}"
+        echo "lane: '$name' is not a required check — a candidate it never ran on shows the fix by passing the required checks failing on the base: ${LANE_BASE_REQ_FAILING[*]:-(none — so the lane runs '$name' on the first green, up-to-date candidate itself, #1830)}"
         break
       fi
     done
@@ -2752,7 +2910,7 @@ lane_walk() {
     # otherwise merge — against the red sha itself, not the branch name, which
     # may have moved since. An unreadable answer is not "0 behind".
     if [ -n "$LANE_BASE_RED" ]; then
-      local red_behind="$behind" fixed=0
+      local red_behind="$behind" fixed=0 pre_verdict="$verdict"
       if [ "${verdict%%:*}" = "merge" ]; then
         if [ "$LANE_STRICT" = "0" ]; then
           red_behind="$(gh api "repos/$R/compare/$base_sha...$sha" --jq '.behind_by' 2>/dev/null || echo '')"
@@ -2761,6 +2919,13 @@ lane_walk() {
         fixed="$(lane_base_fix_passed "$sha" "$head_states")"
       fi
       verdict="$(lane_base_fix_verdict "$verdict" "$red_behind" "$fixed" "${#LANE_BASE_FAILING[@]}")"
+      # A fix that cannot show it because the red check never runs on a pull
+      # request: run that check on it (#1830). Only a `fixes=` wait — a
+      # candidate every other gate already admitted — is ever considered.
+      if [ "${verdict#wait:base-red fixes=}" != "$verdict" ]; then
+        lane_base_dispatch_fix "$num" "$sha" "$head_states" "$pre_verdict" "$red_behind" "$base_sha"
+        if [ -n "$LANE_BASE_DISPATCH_NOTE" ]; then verdict="${verdict%% — *} — $LANE_BASE_DISPATCH_NOTE"; fi
+      fi
     fi
 
     echo "lane: #$num $verdict (sha=${sha:0:8} priority=$priority behind=$behind_cell api-calls=$(($(lane_calls) - pr_calls_before)))"
