@@ -4334,6 +4334,7 @@ behavioural_base_rerun_cases() {
 # candidate — once, by the run's own token, never on a fork — and the row says
 # why whenever it is not. Runs the shipped function and the shipped decision
 # against a stub `gh`, so what is tested is what the lane does.
+# shellcheck disable=SC2034  # every fixture variable is read by the evalled driver.
 behavioural_base_dispatch_cases() {
   local fix
   fix="$(mktemp -d)"

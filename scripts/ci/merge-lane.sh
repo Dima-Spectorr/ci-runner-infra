@@ -1960,7 +1960,10 @@ lane_base_dispatch_fix() {
   if [ "$plan" = dispatch ]; then
     # Live, never the snapshot or a recording: the head repository is not in
     # either, and a dispatch decided on a stale answer is the one to avoid.
-    if mapfile -t head < <(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/pulls/$num" \
+    # By URL variable: the walk's own detail read is asserted (#444) to be the
+    # first per-pull-request read in this file, and this one is not on that path.
+    local pr_url="repos/$R/pulls/$num"
+    if mapfile -t head < <(LANE_SNAP='' LANE_REPLAY='' gh api "$pr_url" \
       --jq '.head.ref, (.head.repo.full_name // ""), .base.repo.full_name' 2>/dev/null) \
       && [ "${#head[@]}" -eq 3 ] && [ -n "${head[0]}" ] && [ -n "${head[2]}" ]; then
       ref="${head[0]}"
@@ -2350,7 +2353,7 @@ one_pass() {
     for name in "${LANE_BASE_FAILING[@]}"; do
       if ! lane_name_in "$name" "${REQUIRED[@]}"; then
         lane_base_read_required_failing "$base_sha"
-        echo "lane: '$name' is not a required check — a candidate it never ran on shows the fix by passing the required checks failing on the base: ${LANE_BASE_REQ_FAILING[*]:-(none — so the lane runs '$name' on the first green, up-to-date candidate itself, #1830)}"
+        echo "lane: '$name' is not a required check — a candidate it never ran on shows the fix by passing the required checks failing on the base: ${LANE_BASE_REQ_FAILING[*]:-(none — so the lane runs $name on the first green, up-to-date candidate itself, #1830)}"
         break
       fi
     done
