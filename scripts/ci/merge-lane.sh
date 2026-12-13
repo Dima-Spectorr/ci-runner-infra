@@ -60,6 +60,12 @@ MERGED_RESULT_CHECK="${MERGED_RESULT_CHECK:-}"
 MERGED_RESULT_IMAGE="${MERGED_RESULT_IMAGE:-}"
 MERGED_RESULT_TIMEOUT="$(lane_merged_result_timeout "${MERGED_RESULT_TIMEOUT:-}")"
 MERGED_RESULT_MODE="$(lane_merged_result_mode "${MERGED_RESULT_MODE:-}")"
+# The vouch (`merged-result-vouch-max`): 0, the default, is off and changes
+# nothing. See `lane_merged_result_vouch`.
+MERGED_RESULT_VOUCH_MAX="$(lane_merged_result_vouch_max "${MERGED_RESULT_VOUCH_MAX:-}")"
+# Named environment variables the check's container is handed
+# (`merged-result-env-passthrough`), vetted once, here. Refusals are logged.
+mapfile -t MERGED_RESULT_ENV_PASS < <(lane_merged_result_passthrough "${MERGED_RESULT_ENV_PASSTHROUGH:-}")
 
 R="$GITHUB_REPOSITORY"
 
@@ -539,12 +545,32 @@ LANE_BASE_ARMED=''
 # batch would be undone by the iteration around it.
 LANE_MERGED_THIS_RUN=''
 
+# THE VOUCH CHAIN, for this run only — never persisted; the next run re-reads
+# everything. Tip sha -> depth: 0 a tip whose base-health checks answered GREEN
+# in this run, k>0 a tip created by the k-th consecutive vouched merge on top of
+# one. Empty for every tip while `merged-result-vouch-max` is 0.
+declare -A LANE_TIP_DEPTH=()
+# The merged-result check's facts for the candidate about to merge,
+# `<num> <sha> <rc> <tip> <tree>`, set by `lane_merged_result_guard` only when
+# the check actually ran, and cleared at its start.
+LANE_MRC_LAST=''
+
 echo "lane: base=$LANE_BASE required=${#REQUIRED[@]} budget=${BUDGET}s pass-budget=${PASS_BUDGET}s max-actions=$MAX_ACTIONS dry-run=$DRY_RUN"
 if [ -n "$NUMBERED_PATHS" ]; then
   echo "lane: numbered-file hold ON for: $(printf '%s' "$NUMBERED_PATHS" | tr '\n' ' ')"
 fi
 if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
   echo "lane: merged-result check ON (mode=$MERGED_RESULT_MODE, timeout=${MERGED_RESULT_TIMEOUT}s, image=${MERGED_RESULT_IMAGE:-UNSET}) — runs only for a candidate whose base moved since its CI, and only on a base that does not require up-to-date branches"
+  if [ "${#MERGED_RESULT_ENV_PASS[@]}" -gt 0 ]; then
+    echo "lane: merged-result container is also handed (by name): ${MERGED_RESULT_ENV_PASS[*]}"
+  fi
+fi
+if [ "$MERGED_RESULT_VOUCH_MAX" -gt 0 ]; then
+  if [ -z "${MERGED_RESULT_CHECK//[[:space:]]/}" ] || [ "$MERGED_RESULT_MODE" != enforce ]; then
+    echo "::warning::lane: merged-result-vouch-max is $MERGED_RESULT_VOUCH_MAX, but only a merged-result check in enforce mode can vouch — nothing will be vouched in this run"
+  else
+    echo "lane: merged-result vouch ON — up to $MERGED_RESULT_VOUCH_MAX consecutive merges whose check was green on their exact merged tree need no base-health answer before the next; base health still runs behind, and a red answer still halts"
+  fi
 fi
 for c in "${REQUIRED[@]}"; do echo "lane: requires '$c'"; done
 
@@ -2019,11 +2045,23 @@ lane_base_is_vouched() {
   # Spelled as `if`, not `[ … ] && return`: that form is only survivable under
   # `set -e` because every caller happens to invoke this as an `if` condition,
   # and the next one that does not would turn a wait into a silent exit.
-  if [ "$LANE_BASE_VERDICT" = 'healthy' ]; then return 0; fi
+  if [ "$LANE_BASE_VERDICT" = 'healthy' ]; then
+    # A real green answer starts (or restarts) a vouch chain at depth 0.
+    if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ]; then LANE_TIP_DEPTH[$sha]=0; fi
+    return 0
+  fi
   # `broken` never rides the grace window out. The pass-level halt above owns
   # that case and says so in its own words; reaching it here means a merge in
   # THIS batch turned the base red, which is the whole point of stopping.
+  # Before the vouch below, deliberately: a vouched tip that answers red halts.
   if [ "$LANE_BASE_VERDICT" = 'broken' ]; then return 1; fi
+  # A TIP THIS RUN'S OWN MERGED-RESULT CHECK VOUCHED FOR (`merged-result-vouch-max`).
+  # Green for this run only; it has not answered, and base health keeps running
+  # behind it. Off, and the array never written, while the input is 0.
+  if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ] && [ "${LANE_TIP_DEPTH[$sha]:-0}" -gt 0 ]; then
+    echo "lane: ${sha:0:8} has not answered ('$LANE_BASE_VERDICT'), but this run's merged-result check vouched for it (chain ${LANE_TIP_DEPTH[$sha]}/$MERGED_RESULT_VOUCH_MAX) — treated as green for this run"
+    return 0
+  fi
   # A RECENT ANCESTOR MAY ANSWER FOR A TIP THAT HAS NOT. Off unless the caller
   # opted in, and closed for the rest of a run in which the lane has merged —
   # both conditions are argued where the knob is declared. `lane_base_verdict`
@@ -3432,6 +3470,8 @@ lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file>
 # the candidate was held or updated instead.
 lane_merged_result_guard() {
   local num="$1" sha="$2" tip_date='' tip_epoch='' green='' green_epoch='' spent plan res rc secs verdict would work
+  # Only a check that RUNS for this candidate leaves facts a vouch may read.
+  LANE_MRC_LAST=''
   if [ -n "${LANE_MRC_DONE[$num:$sha]:-}" ]; then
     echo "lane: #$num NOT merged — the merged-result check already answered '${LANE_MRC_DONE[$num:$sha]}' for ${sha:0:8} in this run; not checked again until the head moves or the next run"
     LANE_MRC_HELD[$num]="${LANE_MRC_DONE[$num:$sha]}"
@@ -3469,8 +3509,9 @@ lane_merged_result_guard() {
   work="$LANE_TMP/mrc"
   res="$(mrc_check "$work" "${GITHUB_SERVER_URL:-https://github.com}/$R.git" "$LANE_BASE" "$num" "$sha" \
     "$MERGED_RESULT_TIMEOUT" "$MERGED_RESULT_IMAGE" "$MERGED_RESULT_CHECK")"
-  local MRC_TIP MRC_FORK
-  read -r rc secs MRC_TIP MRC_FORK <<<"$res"
+  local MRC_TIP MRC_FORK MRC_TREE
+  read -r rc secs MRC_TIP MRC_FORK MRC_TREE <<<"$res"
+  LANE_MRC_LAST="$num $sha $rc ${MRC_TIP:--} ${MRC_TREE:--}"
   if [ "$rc" = "3" ]; then
     echo "lane: merged-result #$num: covered — its head already contains $LANE_BASE's tip (${secs}s to find out)"
     return 0
@@ -3516,6 +3557,39 @@ lane_merged_result_guard() {
     echo "::warning::lane: #$num NOT merged — $verdict, and updating the branch was refused: $(printf '%s' "$update_err" | tr '\n' ' ' | cut -c1-300). Held for this pass."
   fi
   return 2
+}
+
+# lane_merged_result_vouch_after_merge <num> <sha> — called once a merge landed,
+# only while `merged-result-vouch-max` is above 0. Decides, with the pure
+# `lane_merged_result_vouch`, whether the merge vouches for the tip it created,
+# and records it in `LANE_TIP_DEPTH` for `lane_base_is_vouched`. One fixed-shape
+# line either way, so the effect can be counted from the lane's logs:
+#   lane: vouched <newtip> by merged-result #N (chain k/max)
+#   lane: no vouch by merged-result #N for <newtip> — <reason> (chain k/max)
+lane_merged_result_vouch_after_merge() {
+  local num="$1" sha="$2" f_num='' f_sha='' rc='' tip='' tree='' depth='' read_out='' new='' new_tree='' decision
+  read -r f_num f_sha rc tip tree <<<"$LANE_MRC_LAST"
+  if [ "$f_num" != "$num" ] || [ "$f_sha" != "$sha" ]; then rc='' tip='' tree=''; fi
+  LANE_MRC_LAST=''
+  if [ -n "$rc" ] && [ -n "$tip" ] && [ "$tip" != - ]; then depth="${LANE_TIP_DEPTH[$tip]:-}"; fi
+  # The new tip and its tree, read AFTER the merge. A tip someone else moved in
+  # between has a different tree, and so does a stale read of the old tip: both
+  # are `no`, which is today's wait.
+  # `LANE_SNAP=''`: live, never this pass's snapshot, which predates the merge.
+  if [ -n "$rc" ] && read_out="$(LANE_SNAP='' gh api "repos/$R/commits/$LANE_BASE" --jq '.sha + " " + .commit.tree.sha' 2>/dev/null)"; then
+    read -r new new_tree <<<"$read_out"
+  fi
+  decision="$(lane_merged_result_vouch "$MERGED_RESULT_VOUCH_MAX" "$MERGED_RESULT_MODE" "$rc" "$tip" "$depth" "$tree" "$new" "$new_tree")"
+  case "$decision" in
+    vouch:*)
+      LANE_TIP_DEPTH[$new]="${decision#vouch:}"
+      echo "lane: vouched ${new:0:12} by merged-result #$num (chain ${decision#vouch:}/$MERGED_RESULT_VOUCH_MAX)"
+      ;;
+    *)
+      echo "lane: no vouch by merged-result #$num for ${new:-unread} — ${decision#no:} (chain ${depth:-none}/$MERGED_RESULT_VOUCH_MAX)"
+      ;;
+  esac
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -3605,6 +3679,11 @@ lane_take_action() {
         # merge itself rather than on the action count, because an `update` or a
         # `drop` comment moves no base and must not cost the window.
         LANE_MERGED_THIS_RUN=1
+        # Did a green merged-result check vouch for the tip this merge made?
+        # `:-0` first: this arm is also lifted into harnesses that never set it.
+        if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ]; then
+          lane_merged_result_vouch_after_merge "$action_num" "$action_sha"
+        fi
       else
         # Captured rather than `return $?`: errexit is only suppressed here
         # because every caller happens to be a condition, and a future one

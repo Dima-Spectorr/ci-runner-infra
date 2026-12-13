@@ -523,6 +523,36 @@ on:
         required: false
         default: 'enforce'
         type: string
+      merged-result-vouch-max:
+        description: >-
+          Opt-in. Above 0, a candidate merged after a GREEN `merged-result-check`
+          in `enforce` mode vouches for the tip its merge creates, when that
+          tip's tree is exactly the tree the check ran on and the check ran on
+          a tip that was itself vouched for (a green base-health answer, or the
+          previous vouched merge of this run). The lane then merges the next
+          candidate in the same run without waiting for the post-merge
+          base-health check, which keeps running behind; a tip that answers red
+          still halts the lane. The number caps how many vouched merges may
+          chain before the lane must again wait for a real base-health answer.
+          0 (the default) is off and changes nothing. Capped at 50. See
+          docs/merge-lane.md, "A green check vouches for the tip it creates".
+        required: false
+        default: '0'
+        type: string
+      merged-result-env-passthrough:
+        description: >-
+          Opt-in. Names (whitespace or comma separated) of environment variables
+          already present in the lane job that `merged-result-check`'s container
+          is also handed, by name only, never by value in argv. For what the
+          pull request's own CI already gets on the same runner, such as a pool
+          slot's read-only build cache (TURBO_API, TURBO_TOKEN, TURBO_TEAM).
+          Refused, and logged: any GITHUB_, ACTIONS_, RUNNER_, GH_, LANE_,
+          INPUT_ or MERGED_RESULT_ name, CI, HOME, PATH, and any name whose
+          value equals a token the lane holds. A name unset in the job is
+          simply absent in the container. Empty (the default) hands nothing.
+        required: false
+        default: ''
+        type: string
       priority-label-prefix:
         description: >-
           Labels beginning with this prefix carry a number that orders the lane,
@@ -806,6 +836,8 @@ jobs:
           MERGED_RESULT_IMAGE: ${{ inputs.merged-result-image }}
           MERGED_RESULT_TIMEOUT: ${{ inputs.merged-result-timeout-seconds }}
           MERGED_RESULT_MODE: ${{ inputs.merged-result-mode }}
+          MERGED_RESULT_VOUCH_MAX: ${{ inputs.merged-result-vouch-max }}
+          MERGED_RESULT_ENV_PASSTHROUGH: ${{ inputs.merged-result-env-passthrough }}
           # The job's own token (contents: read, actions: write): fetches the
           # tip and the head for the merged-result check. Handed to git through
           # the environment, never to the container, and removed from every

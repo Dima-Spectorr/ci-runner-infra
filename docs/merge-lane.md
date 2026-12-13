@@ -1913,7 +1913,9 @@ minutes to drain however fast the per-PR checks get.
 
 Four ways out were considered. **Option 2 was taken; 3 and 4 were not**, and for
 the same reason: they spend a safety property that was added on purpose, and a
-throughput argument is not enough to buy it back.
+throughput argument is not enough to buy it back. A fifth, added 2026-12-13, is
+taken as an opt-in because it keeps the property option 4 would spend: every
+merge is still checked on its own, before it lands.
 
 | | Option | Taken | Why |
 |---|---|---|---|
@@ -1921,6 +1923,7 @@ throughput argument is not enough to buy it back.
 | 2 | **Make the health job itself faster** | **yes** | Gives up no safety at all: every merge still waits for a fresh green answer on the tip it is landing on. Only the answer arrives sooner. |
 | 3 | Bounded staleness (`base-health-max-staleness-seconds > 0`) | no, but available | Lets an *ancestor's* answer vouch for a tip nothing has answered for. Deliberately **opt-in per repository**: on a quiet base the wait for the tip's own answer is what catches two pull requests green alone and broken together (re-weighed and kept in #1705). |
 | 4 | Merge a batch, then health-check once | no | Largest gain, largest blast radius: a batch that breaks the base implicates several pull requests at once and makes bisection harder. That guarantee is the reason the gate exists, so spending it for cadence is the one trade this design refuses. |
+| 5 | A green merged-result check vouches for the tip it creates (`merged-result-vouch-max > 0`) | **yes, opt-in** | Not option 4: each merge in the chain is checked *individually, before it lands*, on the exact tree its merge creates (the tree GitHub produced is compared to the one the check ran on), so a break still implicates exactly one pull request. Base health keeps running behind as the backstop, a red answer still halts, and the chain is capped. Costs what the check does not cover (a pair that compiles but fails a test), which base health then catches one merge later. See [A green check vouches for the tip it creates](#a-green-check-vouches-for-the-tip-it-creates). |
 
 **What option 2 actually was, and the prediction it has to answer for.** The
 first move on it is the baked tool cache (#962): a pool host now carries the
@@ -2188,7 +2191,8 @@ access than the pull request's own CI. The token that fetches the two commits is
 only the fetch, through `GIT_CONFIG_*` environment variables, never through argv
 or `.git/config`. It is removed from every other git call's environment. The fetch is full history, not `--filter=blob:none`, because the
 container has no credentials for a partial clone's lazy fetches. The self-test
-asserts that the `docker run` line forwards only the `MERGED_RESULT_*` facts.
+asserts that the `docker run` line forwards only the `MERGED_RESULT_*` facts,
+plus the names a caller lists in `merged-result-env-passthrough` (below).
 
 **What it costs, and the trade against strict up-to-date.** The check runs
 *inside the lane's lock*, so every second of it is a second nothing else merges.
@@ -2218,6 +2222,79 @@ exactly as before, so a repository can read the cost (`in <s>s`) and the catch
 rate (`→ update:behind`) from real candidates before it lets the check change
 anything. The revert is one line: remove `merged-result-check`, or set the mode
 back to `report`.
+
+### A green check vouches for the tip it creates
+
+**The ceiling it lifts.** On an armed base the lane merges one pull request and
+then waits for the base-health check (`main-health`, say) to answer on the new
+tip before the next merge. Measured on IntegrateIT in December 2026, that answer
+took 4 to 9 minutes, which capped the lane at about 7 merges an hour while 4 to
+7 green pull requests waited.
+
+**What it does.** With `merged-result-vouch-max: N` (N > 0), a merge **vouches**
+for the tip it creates when **all** of these hold:
+
+- the merged-result check is in `enforce` mode, and it **ran** on this candidate
+  and exited 0 (a candidate that was skipped as covered or not behind does not
+  vouch);
+- the tip the check ran on was itself vouched for: it answered **green** on its
+  base-health checks in this run, or it was made by the previous vouched merge
+  of this run. A tip that only rode the grace clock or the staleness window
+  does not count;
+- after the merge call, the new tip's **tree** equals the tree the check ran on.
+  If something else landed in between, or GitHub's squash produced a different
+  tree, there is no vouch;
+- the chain is shorter than N: after N vouched merges in a row the lane waits
+  for a real base-health answer again, and a green one restarts the chain.
+
+A vouched tip counts as green for the base-health gate **for this run only**.
+Nothing is written anywhere, and the next run reads everything again. A vouched tip
+whose base-health checks answer **red** halts the lane exactly as before, because
+the red answer is read first. Base health keeps running behind every merge as
+the backstop. `0`, the default, is off and changes nothing. With no check
+declared, or in `report` mode, the lane logs a warning and vouches nothing.
+
+One line per merge, in a fixed shape, so the effect can be counted from the
+lane's logs:
+
+```
+lane: vouched <newtip> by merged-result #N (chain k/max)
+lane: no vouch by merged-result #N for <newtip> — <reason> (chain k/max)
+```
+
+The reasons are `report-mode`, `not-checked`, `check-not-green`,
+`ran-on-an-unvouched-tip`, `chain-full`, `tip-unread`, `tip-unmoved` and
+`tree-mismatch`.
+
+**What it trades.** The wait for base health used to catch a pair of pull
+requests that compile together but fail a test together *before* a third
+merged on top. With the vouch, the third can merge first, and the red answer
+then halts the lane one or more merges later. The blame still lands on one pull
+request, because each one was checked on its own exact tree. Keep N small (2 to
+4) and the check as strong as its time budget allows.
+
+**Giving the check the build cache (`merged-result-env-passthrough`).** The
+container gets only the `MERGED_RESULT_*` facts, `CI` and `HOME`. A pool slot
+hands every job a read-only Turborepo cache as `TURBO_API`, `TURBO_TOKEN` and
+`TURBO_TEAM` (see the remote build cache in [`README.md`](../README.md)), and
+pull-request CI already uses it on the same host. List those names and the
+container gets them too:
+
+```yaml
+      merged-result-env-passthrough: TURBO_API TURBO_TOKEN TURBO_TEAM
+```
+
+The values come only from the lane job's own environment, so they exist only
+when the lane runs on a pool slot (`runs-on` a pool label). On a GitHub-hosted
+runner the names are unset and nothing is forwarded. They go to `docker run` as
+`-e NAME`, so no value ever appears in a process listing. The lane refuses, and
+logs, any `GITHUB_`, `ACTIONS_`, `RUNNER_`, `GH_`, `LANE_`, `INPUT_` or
+`MERGED_RESULT_` name, `CI`, `HOME`, `PATH`, and any name whose **value** equals
+a token the lane holds. The merge App's token and `github.token` can never
+reach the check. One thing is **not verified yet**: whether a rootless container
+on a slot can reach `TURBO_API`. That address is the slot's gateway, and the
+container's network is the runner's default. If the cache cannot be reached,
+turbo builds without it, which is slower but still correct.
 
 ### Older pool images do not ship `gh`
 

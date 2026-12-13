@@ -137,6 +137,109 @@ lane_merged_result_mode() {
 }
 
 # ---------------------------------------------------------------------------
+# THE VOUCH (`merged-result-vouch-max`). A candidate merged after a GREEN check
+# in `enforce` mode has been checked on the exact tree its merge creates. When
+# GitHub's merge produced that same tree, the new tip needs no post-merge
+# base-health answer before the NEXT candidate merges onto it: that candidate is
+# checked the same way, on its own exact merged tree, before it lands. Base
+# health keeps running behind as the backstop, and a tip that answers red still
+# halts the lane. Nothing is persisted: the vouch lives for the run.
+#
+# Not option 4 of docs/merge-lane.md ("merge a batch, then health-check once"):
+# every merge in a vouched chain is individually checked before it lands, so a
+# break implicates the one candidate whose check missed it, never a batch.
+# ---------------------------------------------------------------------------
+
+# lane_merged_result_vouch_max <input> — how many vouched merges may chain
+# before the lane must again wait for a real base-health answer. Empty or
+# malformed is 0 (off: the lane behaves exactly as before); capped at 50.
+lane_merged_result_vouch_max() {
+  local n="${1:-}"
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  n=$((10#$n))
+  [ "$n" -le 50 ] || n=50
+  echo "$n"
+}
+
+# lane_merged_result_vouch — does this merge vouch for the tip it created?
+#
+#   lane_merged_result_vouch <max> <mode> <rc> <ran-tip> <ran-tip-depth> \
+#                            <ran-tree> <new-tip> <new-tree>
+#
+# <rc> is the check's code for THIS candidate ('' when it did not run);
+# <ran-tip-depth> is how the tip it ran on was vouched for in this run: 0 a
+# green base-health answer, k>0 the k-th vouched merge of a chain, '' neither.
+# Prints `vouch:<k>` (the new tip's depth) or `no:<reason>`. Every arm is
+# conservative: anything unknown is `no`, and `no` is today's wait.
+lane_merged_result_vouch() {
+  local max="${1:-0}" mode="${2:-}" rc="${3:-}" tip="${4:-}" depth="${5:-}" tree="${6:-}" new="${7:-}" new_tree="${8:-}"
+  [[ "$max" =~ ^[0-9]+$ ]] && [ "$max" -gt 0 ] || { echo off; return 0; }
+  [ "$mode" = enforce ] || { echo no:report-mode; return 0; }
+  case "$rc" in
+    '' | 3) echo no:not-checked; return 0 ;;
+    0) ;;
+    *) echo no:check-not-green; return 0 ;;
+  esac
+  [[ "$depth" =~ ^[0-9]+$ ]] || { echo no:ran-on-an-unvouched-tip; return 0; }
+  [ "$((depth + 1))" -le "$max" ] || { echo no:chain-full; return 0; }
+  if [ -z "$tip" ] || [ "$tip" = - ] || [ -z "$tree" ] || [ "$tree" = - ] || [ -z "$new" ] || [ -z "$new_tree" ]; then
+    echo no:tip-unread
+    return 0
+  fi
+  [ "$new" != "$tip" ] || { echo no:tip-unmoved; return 0; }
+  [ "$new_tree" = "$tree" ] || { echo no:tree-mismatch; return 0; }
+  echo "vouch:$((depth + 1))"
+}
+
+# lane_merged_result_passthrough <names> — which of the named environment
+# variables the check's container may be handed (`merged-result-env-passthrough`).
+#
+# The bar is the doc's: the check gets no more access than the pull request's
+# own CI. A pool slot hands every job a read-only build-cache endpoint
+# (TURBO_API, TURBO_TOKEN, TURBO_TEAM) that PR CI already uses, and that is the
+# kind of name this is for. NEVER a credential the lane holds: refused by name
+# (the lane's tokens, and every GITHUB_/ACTIONS_/RUNNER_ name, which carry the
+# job's token, its cache and OIDC credentials and its runner's paths), by
+# prefix the lane owns (MERGED_RESULT_ — the facts are not overridable, LANE_,
+# GH_, INPUT_), by being one of CI/HOME/PATH, and by VALUE: a name whose value
+# equals any token the lane holds is that token under another name.
+#
+# Prints accepted names, one a line; one stderr line per refusal. Separators:
+# whitespace or commas. Exported values only reach `docker run` as `-e NAME`,
+# never as `-e NAME=value`, so no value is ever in argv.
+lane_merged_result_passthrough() {
+  local list="${1:-}" name held val seen=' ' names=()
+  # Split by `read -a`, never an unquoted expansion: a `*` in the input must
+  # not glob into the lane's file names.
+  read -ra names <<<"$(printf '%s' "$list" | tr ',\n\t\r' '    ')"
+  for name in ${names[@]+"${names[@]}"}; do
+    if ! [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "lane: merged-result-env-passthrough: refusing '$name' — not an environment variable name" >&2
+      continue
+    fi
+    case "$name" in
+      GH_TOKEN | GITHUB_TOKEN | MERGED_RESULT_READ_TOKEN | LANE_RERUN_TOKEN | GH_DOWNLOAD_TOKEN | CI | HOME | PATH | \
+        GITHUB_* | ACTIONS_* | RUNNER_* | MERGED_RESULT_* | LANE_* | GH_* | INPUT_*)
+        echo "lane: merged-result-env-passthrough: refusing '$name' — the lane's own, never the check's" >&2
+        continue
+        ;;
+    esac
+    val="${!name:-}"
+    if [ -n "$val" ]; then
+      for held in GH_TOKEN GITHUB_TOKEN MERGED_RESULT_READ_TOKEN LANE_RERUN_TOKEN GH_DOWNLOAD_TOKEN; do
+        if [ -n "${!held:-}" ] && [ "$val" = "${!held}" ]; then
+          echo "lane: merged-result-env-passthrough: refusing '$name' — its value is $held, a token the lane holds" >&2
+          continue 2
+        fi
+      done
+    fi
+    case "$seen" in *" $name "*) continue ;; esac
+    seen="$seen$name "
+    echo "$name"
+  done
+}
+
+# ---------------------------------------------------------------------------
 # THE MECHANICS — git and docker. Exercised against a real local repository by
 # the selftest, with `mrc_exec` replaced so no container is needed there.
 #
@@ -192,7 +295,7 @@ export -f mrc_git mrc_git_auth
 mrc_prepare() {
   local work="$1" remote="$2" base="$3" pr="$4" head="$5" repo got wt run merged objects
   repo="$work/repo" wt="$work/wt-$pr"
-  MRC_TIP='' MRC_FORK='' MRC_RUN=''
+  MRC_TIP='' MRC_FORK='' MRC_RUN='' MRC_TREE=''
   if [ ! -d "$repo/.git" ]; then
     mkdir -p "$repo" && mrc_git -C "$repo" init -q && mrc_git -C "$repo" remote add origin "$remote" || return 201
   fi
@@ -225,6 +328,8 @@ mrc_prepare() {
     return 200
   fi
   merged="$(mrc_git -C "$wt" rev-parse HEAD)" || return 201
+  # The tree the check runs on: what a vouch compares GitHub's merge against.
+  MRC_TREE="$(mrc_git -C "$wt" rev-parse 'HEAD^{tree}')" || return 201
   mrc_git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
 
   # The container's own repository: history borrowed, read-only, from the store.
@@ -278,6 +383,14 @@ mrc_exec() {
     as=(--user "$(id -u):$(id -g)")
   fi
   name="merge-lane-mrc-${GITHUB_RUN_ID:-local}-$pr-$$"
+  # `merged-result-env-passthrough`: names only, already vetted by
+  # `lane_merged_result_passthrough` at the lane's start. `-e NAME` takes the
+  # value from docker's own environment, so no value ever reaches argv; a name
+  # that is unset in the lane's job is simply absent in the container.
+  local p pass=()
+  for p in ${MERGED_RESULT_ENV_PASS[@]+"${MERGED_RESULT_ENV_PASS[@]}"}; do
+    [ -n "$p" ] && pass+=(-e "$p")
+  done
   rc=0
   env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN \
     timeout --kill-after="$MERGED_RESULT_KILL_GRACE" "$timeout" docker run --rm --name "$name" \
@@ -286,6 +399,7 @@ mrc_exec() {
     -v "$run:$run" \
     -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" \
     -w "$run/tree" \
+    ${pass[@]+"${pass[@]}"} \
     -e CI=true \
     -e HOME="$run/home" \
     -e MERGED_RESULT_BASE="$MRC_FORK" \
@@ -316,9 +430,10 @@ mrc_discard() {
 
 # mrc_check <work> <remote> <base> <pr> <head> <timeout> <image> <command>
 #
-# Prepare, then run. Prints `<rc> <seconds> <tip> <fork>` — the code the
-# verdict reads (mrc_prepare's 3/200/201, or mrc_exec's mapped exit code) and
-# how long the whole of it took. The container's directory is discarded after.
+# Prepare, then run. Prints `<rc> <seconds> <tip> <fork> <tree>` — the code the
+# verdict reads (mrc_prepare's 3/200/201, or mrc_exec's mapped exit code), how
+# long the whole of it took, and the merged tree the command ran on (`-` when
+# none was built). The container's directory is discarded after.
 mrc_check() {
   local work="$1" remote="$2" base="$3" pr="$4" head="$5" timeout="$6" image="$7" cmd="$8" t0 rc=0
   t0="$(date +%s)"
@@ -330,5 +445,5 @@ mrc_check() {
     mrc_exec "$work" "$timeout" "$image" "$cmd" "$pr" "$head" || rc=$?
   fi
   mrc_discard "${MRC_RUN:-}"
-  echo "$rc $(($(date +%s) - t0)) ${MRC_TIP:--} ${MRC_FORK:--}"
+  echo "$rc $(($(date +%s) - t0)) ${MRC_TIP:--} ${MRC_FORK:--} ${MRC_TREE:--}"
 }
