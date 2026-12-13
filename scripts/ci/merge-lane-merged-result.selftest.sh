@@ -146,7 +146,12 @@ case "$1" in
     while [ $# -gt 0 ]; do
       case "$1" in
         -w) wd="$2"; shift 2 ;;
-        -e) envs+=("$2"); shift 2 ;;
+        # `-e NAME=value`, or `-e NAME`: docker takes the value from its own
+        # environment, and leaves the name out when it is unset there.
+        -e)
+          if [[ "$2" == *=* ]]; then envs+=("$2"); elif [ -n "${!2+x}" ]; then envs+=("$2=${!2}"); fi
+          shift 2
+          ;;
         -v | --name | --user | --security-opt | --cap-drop | --pids-limit) shift 2 ;;
         --entrypoint) ep="$2"; shift 3; break ;;
         *) shift ;;
@@ -316,6 +321,266 @@ grep -q 'merged-result-check' "$CALLER" && bad "the self caller must not declare
 sed -n '/^      merged-result-check:/,/^      priority-label-prefix:/p' "$CALLEE" | grep -c '\${{' >/dev/null \
   && bad "an input description holds \${{ }}" || ok
 grep -q '^### The merged-result check' "$DOC" && ok || bad "docs/merge-lane.md documents the check"
+
+# --- 4. the vouch and the passthrough ------------------------------------------
+# `merged-result-vouch-max` and `merged-result-env-passthrough`. Each property is
+# a function of <module> <driver> that exits 0 when it holds, so the same
+# function is run on the real files and on deliberately broken copies below: an
+# assertion a mutant still passes is one a sibling arm satisfies, not this one.
+#
+# The driver's side is lifted from the real file: `lane_base_is_vouched` and
+# `lane_merged_result_vouch_after_merge`, with the base-health read, the clock
+# and `gh` stubbed. A tip is "answered" by setting VERDICT[<sha>].
+
+# vsim <module> <driver> — load the pure functions and the lifted driver ones.
+vsim() {
+  # shellcheck source=/dev/null
+  source "$1"
+  eval "$(sed -n '/^lane_base_is_vouched() {$/,/^}$/p' "$2")"
+  eval "$(sed -n '/^lane_merged_result_vouch_after_merge() {$/,/^}$/p' "$2")"
+  declare -F lane_base_is_vouched >/dev/null && declare -F lane_merged_result_vouch_after_merge >/dev/null || exit 9
+  R=owner/repo LANE_BASE=main LANE_BASE_ARMED=1 LANE_BASE_JUST_READ='' LANE_CLOCK_CLEARS_AT=''
+  BASE_HEALTH_MAX_STALENESS=0 BASE_HEALTH_GRACE=900 LANE_MERGED_THIS_RUN=1 LANE_MRC_LAST=''
+  MERGED_RESULT_MODE=enforce MERGED_RESULT_VOUCH_MAX=2
+  declare -gA LANE_TIP_DEPTH=() VERDICT=()
+  lane_base_is_broken() { LANE_BASE_VERDICT="${VERDICT[$1]:-unanswered}"; }
+  lane_clock_earliest() { echo "$2"; }
+  gh() { printf '%s\n' "$GH_NEXT"; }
+  NOW_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  VLOG="$(mktemp "$TMP/vlog.XXXXXX")"
+}
+# vmerge <num> <sha> <rc> <ran-tip> <ran-tree> <new-tip> <new-tree> — the guard
+# ran (or not, rc ''), the merge landed, GitHub reports <new-tip> <new-tree>.
+vmerge() {
+  if [ -n "$3" ]; then LANE_MRC_LAST="$1 $2 $3 $4 $5"; else LANE_MRC_LAST=''; fi
+  GH_NEXT="$6 $7"
+  lane_merged_result_vouch_after_merge "$1" "$2" >>"$VLOG"
+}
+# vwaits <tip> — 0 when the gate would WAIT on <tip> (today's behaviour).
+vwaits() { ! lane_base_is_vouched "$1" "$NOW_AT" >>"$VLOG"; }
+vfail() { echo "  $*" >&2; exit 1; }
+
+vouch_decisions() { (
+  # shellcheck source=/dev/null
+  source "$1"
+  d() { local want="$1" why="$2"; shift 2; local got; got="$(lane_merged_result_vouch "$@")"; [ "$got" = "$want" ] || vfail "$why: want '$want', got '$got'"; }
+  d off "max 0 is off" 0 enforce 0 t0 0 tr t1 tr
+  d off "max empty is off" '' enforce 0 t0 0 tr t1 tr
+  d vouch:1 "green on a green tip, same tree" 2 enforce 0 t0 0 tr t1 tr
+  d vouch:2 "green on a vouched tip" 2 enforce 0 t1 1 tr t2 tr
+  [ "$(lane_merged_result_vouch_max '')" = 0 ] || vfail "empty max is 0"
+  [ "$(lane_merged_result_vouch_max 'two')" = 0 ] || vfail "malformed max is 0"
+  [ "$(lane_merged_result_vouch_max '08')" = 8 ] || vfail "a leading zero is decimal"
+  [ "$(lane_merged_result_vouch_max '999')" = 50 ] || vfail "max capped at 50"
+) }
+vouch_refuses_a_full_chain() { ( source "$1"
+  [ "$(lane_merged_result_vouch 2 enforce 0 t2 2 tr t3 tr)" = no:chain-full ] || vfail "depth 2 of 2 must not vouch a third"
+) }
+vouch_refuses_a_tree_mismatch() { ( source "$1"
+  [ "$(lane_merged_result_vouch 2 enforce 0 t0 0 tr t1 other)" = no:tree-mismatch ] || vfail "a different tree must not vouch"
+  [ "$(lane_merged_result_vouch 2 enforce 0 t0 0 tr t0 tr)" = no:tip-unmoved ] || vfail "an unmoved (stale) tip must not vouch"
+  [ "$(lane_merged_result_vouch 2 enforce 0 t0 0 tr '' '')" = no:tip-unread ] || vfail "an unread tip must not vouch"
+) }
+vouch_refuses_a_red_check() { ( source "$1"
+  for rc in 1 124 137 200 201; do
+    [ "$(lane_merged_result_vouch 2 enforce "$rc" t0 0 tr t1 tr)" = no:check-not-green ] || vfail "rc=$rc must not vouch"
+  done
+) }
+vouch_refuses_report_mode() { ( source "$1"
+  [ "$(lane_merged_result_vouch 2 report 0 t0 0 tr t1 tr)" = no:report-mode ] || vfail "report mode must not vouch"
+) }
+vouch_refuses_an_unchecked_candidate() { ( source "$1"
+  [ "$(lane_merged_result_vouch 2 enforce '' t0 0 tr t1 tr)" = no:not-checked ] || vfail "a skipped check must not vouch"
+  [ "$(lane_merged_result_vouch 2 enforce 3 t0 0 tr t1 tr)" = no:not-checked ] || vfail "not behind (3) must not vouch"
+  [ "$(lane_merged_result_vouch 2 enforce 0 t0 '' tr t1 tr)" = no:ran-on-an-unvouched-tip ] || vfail "a check on an unvouched tip must not vouch"
+) }
+
+# THE MAIN FLOW: with max 2, two vouched merges chain with no base-health
+# answer, the third is not vouched and the gate waits, exactly as today.
+vouch_chain_merges_n_then_waits() { (
+  vsim "$1" "$2"
+  VERDICT[aaaa0000]=healthy
+  lane_base_is_vouched aaaa0000 "$NOW_AT" >>"$VLOG" || vfail "a green tip is vouched"
+  vmerge 11 h11 0 aaaa0000 tree1 aaaa1111 tree1
+  grep -qx 'lane: vouched aaaa1111 by merged-result #11 (chain 1/2)' "$VLOG" || vfail "first merge logs its vouch: $(cat "$VLOG")"
+  vwaits aaaa1111 && vfail "a vouched tip must not wait"
+  vmerge 12 h12 0 aaaa1111 tree2 aaaa2222 tree2
+  grep -qx 'lane: vouched aaaa2222 by merged-result #12 (chain 2/2)' "$VLOG" || vfail "second merge chains"
+  vwaits aaaa2222 && vfail "the second vouched tip must not wait"
+  vmerge 13 h13 0 aaaa2222 tree3 aaaa3333 tree3
+  grep -qx 'lane: no vouch by merged-result #13 for aaaa3333 — chain-full (chain 2/2)' "$VLOG" || vfail "third is refused, with the reason: $(tail -n1 "$VLOG")"
+  vwaits aaaa3333 || vfail "past the cap the gate waits for a real answer"
+  # A real green answer restarts the chain.
+  VERDICT[aaaa3333]=healthy
+  lane_base_is_vouched aaaa3333 "$NOW_AT" >>"$VLOG" || vfail "the answered tip is green"
+  vmerge 14 h14 0 aaaa3333 tree4 aaaa4444 tree4
+  grep -qx 'lane: vouched aaaa4444 by merged-result #14 (chain 1/2)' "$VLOG" || vfail "a green answer restarts the chain at 1"
+  exit 0
+) }
+# Off: the same merges vouch nothing and every new tip waits.
+vouch_off_changes_nothing() { (
+  vsim "$1" "$2"
+  MERGED_RESULT_VOUCH_MAX="$(lane_merged_result_vouch_max '')"
+  VERDICT[bbbb0000]=healthy
+  lane_base_is_vouched bbbb0000 "$NOW_AT" >>"$VLOG" || vfail "a green tip is vouched"
+  [ "${#LANE_TIP_DEPTH[@]}" = 0 ] || vfail "off writes no chain state"
+  vmerge 21 h21 0 bbbb0000 tree1 bbbb1111 tree1
+  vwaits bbbb1111 || vfail "off: the new tip waits"
+  grep -q 'vouched' "$VLOG" && vfail "off: nothing is vouched"
+  exit 0
+) }
+vouch_tree_mismatch_waits() { (
+  vsim "$1" "$2"
+  VERDICT[cccc0000]=healthy
+  lane_base_is_vouched cccc0000 "$NOW_AT" >>"$VLOG" || true
+  vmerge 31 h31 0 cccc0000 tree1 cccc1111 tree-github
+  grep -qx 'lane: no vouch by merged-result #31 for cccc1111 — tree-mismatch (chain 0/2)' "$VLOG" || vfail "mismatch logged: $(tail -n1 "$VLOG")"
+  vwaits cccc1111 || vfail "a tree mismatch waits"
+  exit 0
+) }
+vouch_red_check_waits() { (
+  vsim "$1" "$2"
+  VERDICT[dddd0000]=healthy
+  lane_base_is_vouched dddd0000 "$NOW_AT" >>"$VLOG" || true
+  vmerge 41 h41 1 dddd0000 tree1 dddd1111 tree1
+  vwaits dddd1111 || vfail "a red check (merged anyway) waits"
+  exit 0
+) }
+vouch_report_mode_waits() { (
+  vsim "$1" "$2"
+  MERGED_RESULT_MODE=report
+  VERDICT[eeee0000]=healthy
+  lane_base_is_vouched eeee0000 "$NOW_AT" >>"$VLOG" || true
+  vmerge 51 h51 0 eeee0000 tree1 eeee1111 tree1
+  vwaits eeee1111 || vfail "report mode waits"
+  exit 0
+) }
+# The facts are this candidate's or nothing: a check that ran for another pull
+# request (or another head of this one) does not vouch for this merge.
+vouch_only_for_the_checked_candidate() { (
+  vsim "$1" "$2"
+  VERDICT[ffff0000]=healthy
+  lane_base_is_vouched ffff0000 "$NOW_AT" >>"$VLOG" || true
+  LANE_MRC_LAST='61 h61 0 ffff0000 tree1'
+  GH_NEXT='ffff1111 tree1'
+  lane_merged_result_vouch_after_merge 62 h62 >>"$VLOG"
+  vwaits ffff1111 || vfail "another candidate's check does not vouch"
+  exit 0
+) }
+# A check on a tip that rode the grace clock (never answered) does not vouch.
+vouch_needs_a_vouched_tip() { (
+  vsim "$1" "$2"
+  vmerge 71 h71 0 gggg0000 tree1 gggg1111 tree1
+  vwaits gggg1111 || vfail "a check on an unvouched tip does not vouch"
+  exit 0
+) }
+# A vouched tip that answers RED halts, exactly as today.
+vouched_tip_red_halts() { (
+  vsim "$1" "$2"
+  VERDICT[hhhh0000]=healthy
+  lane_base_is_vouched hhhh0000 "$NOW_AT" >>"$VLOG" || true
+  vmerge 81 h81 0 hhhh0000 tree1 hhhh1111 tree1
+  [ "${LANE_TIP_DEPTH[hhhh1111]:-}" = 1 ] || vfail "precondition: the tip is vouched"
+  VERDICT[hhhh1111]=broken
+  vwaits hhhh1111 || vfail "a vouched tip that answers red halts"
+  exit 0
+) }
+
+passthrough_refuses_the_lanes_tokens() { (
+  # shellcheck source=/dev/null
+  source "$1"
+  export GH_TOKEN=app-tok GITHUB_TOKEN=job-tok ALIAS=app-tok TURBO_TOKEN=cache-tok TURBO_API=http://gw:8082
+  out="$(lane_merged_result_passthrough 'GH_TOKEN GITHUB_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN MERGED_RESULT_READ_TOKEN MERGED_RESULT_TIP LANE_RERUN_TOKEN RUNNER_TEMP GH_DOWNLOAD_TOKEN CI HOME PATH ALIAS bad-name * TURBO_TOKEN,TURBO_TOKEN
+TURBO_API' 2>"$TMP/pt.err" | tr '\n' ' ')"
+  [ "$out" = "TURBO_TOKEN TURBO_API " ] || vfail "only the listed cache names pass, once each: got '$out'"
+  [ "$(grep -c refusing "$TMP/pt.err")" = 15 ] || vfail "one refusal line per refused name: $(cat "$TMP/pt.err")"
+  grep -q "refusing 'ALIAS' — its value is GH_TOKEN" "$TMP/pt.err" || vfail "a token under another name is refused by value"
+  [ -z "$(lane_merged_result_passthrough '')" ] || vfail "empty hands nothing"
+) }
+passthrough_forwards_only_listed() { (
+  # shellcheck source=/dev/null
+  source "$1"
+  export TURBO_API=http://gw:8082 OTHER_SECRET=nope GH_TOKEN=app-token-must-not-leak
+  MERGED_RESULT_ENV_PASS=(TURBO_API)
+  : >"$FAKE_DOCKER_LOG"
+  mrc_check "$TMP/work-pt" "$REMOTE" main 2 "$PR_B" 30 img 'printf "%s %s %s" "${TURBO_API:-none}" "${OTHER_SECRET:-none}" "${GH_TOKEN:-none}"' >/dev/null 2>&1
+  [ "$(cat "$TMP/work-pt/out")" = "http://gw:8082 none none" ] || vfail "forwarded: the listed name only, got '$(cat "$TMP/work-pt/out")'"
+  grep -q -- '^run .*-e TURBO_API ' "$FAKE_DOCKER_LOG" || vfail "handed as -e NAME"
+  grep -q 'gw:8082' "$FAKE_DOCKER_LOG" && vfail "the value must never be in docker's argv"
+  exit 0
+) }
+# The tree the check ran on is reported, and it is the merged tree itself.
+check_reports_its_tree() { (
+  # shellcheck source=/dev/null
+  source "$1"
+  res="$(mrc_check "$TMP/work-tree" "$REMOTE" main 2 "$PR_B" 30 img 'true' 2>/dev/null)"
+  read -r _ _ tip _ tree <<<"$res"
+  want="$(git -C "$SRC" merge-tree --write-tree "$tip" "$PR_B" 2>/dev/null)"
+  want="${want%%$'\n'*}"
+  [ -n "$tree" ] && [ "$tree" != - ] && [ "$tree" = "$want" ] || vfail "reported tree '$tree', the merge of tip and head is '$want'"
+) }
+
+VOUCH_PROPS=(vouch_decisions vouch_refuses_a_full_chain vouch_refuses_a_tree_mismatch vouch_refuses_a_red_check
+  vouch_refuses_report_mode vouch_refuses_an_unchecked_candidate vouch_chain_merges_n_then_waits vouch_off_changes_nothing
+  vouch_tree_mismatch_waits vouch_red_check_waits vouch_report_mode_waits vouch_only_for_the_checked_candidate
+  vouch_needs_a_vouched_tip vouched_tip_red_halts passthrough_refuses_the_lanes_tokens passthrough_forwards_only_listed
+  check_reports_its_tree)
+for prop in "${VOUCH_PROPS[@]}"; do
+  if "$prop" "$MOD" "$DRIVER"; then ok; else bad "$prop holds on the real files"; fi
+done
+
+# Mutations: each breaks ONE rule; the property named must catch it.
+vmutate() { # <description> <mod|driver> <sed-expression> <property>
+  local m="$TMP/mut" target
+  rm -rf "$m" && mkdir -p "$m" && cp "$MOD" "$m/mod.sh" && cp "$DRIVER" "$m/driver.sh"
+  target="$m/$2.sh"
+  sed -i "$3" "$target"
+  if cmp -s "$target" "$( [ "$2" = mod ] && echo "$MOD" || echo "$DRIVER")"; then
+    bad "mutation did not apply, so it proves nothing: $1"
+    return
+  fi
+  if "$4" "$m/mod.sh" "$m/driver.sh" 2>/dev/null; then bad "mutation survived — $4 does not catch: $1"; else ok; fi
+}
+vmutate "max 0 is no longer off" mod 's@\[ "\$max" -gt 0 \] || { echo off@[ "$max" -ge 0 ] || { echo off@' vouch_decisions
+vmutate "the chain cap is dropped" mod 's@\[ "\$((depth + 1))" -le "\$max" \]@true@' vouch_refuses_a_full_chain
+vmutate "the chain cap is dropped (driver flow)" mod 's@\[ "\$((depth + 1))" -le "\$max" \]@true@' vouch_chain_merges_n_then_waits
+vmutate "the tree comparison is dropped" mod 's@\[ "\$new_tree" = "\$tree" \] || { echo no:tree-mismatch; return 0; }@:@' vouch_refuses_a_tree_mismatch
+vmutate "the tree comparison is dropped (driver flow)" mod 's@\[ "\$new_tree" = "\$tree" \] || { echo no:tree-mismatch; return 0; }@:@' vouch_tree_mismatch_waits
+vmutate "an unmoved tip vouches" mod 's@\[ "\$new" != "\$tip" \] || { echo no:tip-unmoved; return 0; }@:@' vouch_refuses_a_tree_mismatch
+vmutate "a red check vouches" mod 's@\*) echo no:check-not-green; return 0 ;;@*) ;;@' vouch_refuses_a_red_check
+vmutate "a red check vouches (driver flow)" mod 's@\*) echo no:check-not-green; return 0 ;;@*) ;;@' vouch_red_check_waits
+vmutate "report mode vouches" mod 's@\[ "\$mode" = enforce \] || { echo no:report-mode; return 0; }@:@' vouch_refuses_report_mode
+vmutate "report mode vouches (driver flow)" mod 's@\[ "\$mode" = enforce \] || { echo no:report-mode; return 0; }@:@' vouch_report_mode_waits
+vmutate "a skipped check vouches" mod "s@'' | 3) echo no:not-checked; return 0 ;;@'' | 3) ;;@" vouch_refuses_an_unchecked_candidate
+vmutate "an unvouched tip's check vouches" mod 's@\[\[ "\$depth" =~ ^\[0-9\]+\$ \]\] || { echo no:ran-on-an-unvouched-tip; return 0; }@depth=${depth:-0}@' vouch_needs_a_vouched_tip
+vmutate "another candidate's facts vouch" driver 's@if \[ "\$f_num" != "\$num" \] || \[ "\$f_sha" != "\$sha" \]; then rc=.. tip=.. tree=..; fi@:@' vouch_only_for_the_checked_candidate
+vmutate "the vouch is not recorded" driver 's@      LANE_TIP_DEPTH\[\$new\]="\${decision#vouch:}"@      :@' vouch_chain_merges_n_then_waits
+vmutate "the gate ignores the vouch" driver 's@\[ "\${LANE_TIP_DEPTH\[\$sha\]:-0}" -gt 0 \]@false@' vouch_chain_merges_n_then_waits
+vmutate "a green answer does not start a chain" driver 's@then LANE_TIP_DEPTH\[\$sha\]=0; fi@then :; fi@' vouch_chain_merges_n_then_waits
+vmutate "chain state is written with the input off" driver 's@if \[ "\${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 \]; then LANE_TIP_DEPTH@if true; then LANE_TIP_DEPTH@' vouch_off_changes_nothing
+vmutate "a vouched tip that answers red does not halt" driver "s@^  if \[ \"\$LANE_BASE_VERDICT\" = 'broken' \]; then return 1; fi\$@  :@" vouched_tip_red_halts
+vmutate "a token under another name passes" mod 's@\[ "\$val" = "\${!held}" \]@false@' passthrough_refuses_the_lanes_tokens
+vmutate "ACTIONS_ names pass" mod 's@GITHUB_\* | ACTIONS_\* | @GITHUB_* | @' passthrough_refuses_the_lanes_tokens
+vmutate "the listed names are not forwarded" mod 's|^    \${pass\[@\]+"\${pass\[@\]}"} \\$|    \\|' passthrough_forwards_only_listed
+vmutate "the value goes into argv" mod 's@pass+=(-e "\$p")@pass+=(-e "$p=${!p}")@' passthrough_forwards_only_listed
+vmutate "the tree is not reported" mod 's@ \${MRC_TREE:--}"$@"@' check_reports_its_tree
+
+# Wiring: the callee declares and passes both inputs; the merge arm asks for a
+# vouch only after the merge landed, and only with the input above 0.
+for input in merged-result-vouch-max merged-result-env-passthrough; do
+  grep -q "^      $input:" "$CALLEE" && ok || bad "callee declares input $input"
+done
+for pair in 'MERGED_RESULT_VOUCH_MAX: ${{ inputs.merged-result-vouch-max }}' \
+  'MERGED_RESULT_ENV_PASSTHROUGH: ${{ inputs.merged-result-env-passthrough }}'; do
+  grep -qF "$pair" "$CALLEE" && ok || bad "callee passes $pair"
+done
+vouch_input="$(sed -n '/^      merged-result-vouch-max:/,/^        type: string/p' "$CALLEE")"
+grep -q "default: '0'" <<<"$vouch_input" && ok || bad "merged-result-vouch-max defaults to 0 (off)"
+order="$(code "$DRIVER" | grep -n -e '^        LANE_MERGED_THIS_RUN=1$' -e '^          lane_merged_result_vouch_after_merge "\$action_num" "\$action_sha"$' | cut -d: -f1 | tr '\n' ' ')"
+read -r o1 o2 <<<"$order"
+if [ -n "${o2:-}" ] && [ "$o1" -lt "$o2" ]; then ok; else bad "the vouch is asked for after the merge landed (got lines '$order')"; fi
+grep -qF 'if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ]; then' <<<"$DRIVER_CODE" && ok || bad "the merge arm gates the vouch on the input"
+grep -q '^### A green check vouches for the tip it creates' "$DOC" && ok || bad "docs/merge-lane.md documents the vouch"
 
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane-merged-result: $FAIL failed, $PASS passed"
