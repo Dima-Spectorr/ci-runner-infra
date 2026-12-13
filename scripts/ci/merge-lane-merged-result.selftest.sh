@@ -13,7 +13,12 @@
 #   3. the wiring, on the text: the container gets nothing but the
 #      MERGED_RESULT_* facts, the driver does nothing unless the command is
 #      declared, and the callee hands the inputs through.
-# shellcheck disable=SC2016,SC2015,SC2317
+#
+# SC2034/SC2329: section 4 sets variables and stub functions that only the
+# functions lifted from the driver with `eval` read and call. SC2030/SC2031:
+# each section-4 property runs in its own subshell ON PURPOSE, so the exports
+# and assignments it makes never reach the next property.
+# shellcheck disable=SC2016,SC2015,SC2317,SC2034,SC2329,SC2030,SC2031
 
 set -uo pipefail
 
