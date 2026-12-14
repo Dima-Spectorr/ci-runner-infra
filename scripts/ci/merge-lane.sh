@@ -63,6 +63,15 @@ MERGED_RESULT_MODE="$(lane_merged_result_mode "${MERGED_RESULT_MODE:-}")"
 # The vouch (`merged-result-vouch-max`): 0, the default, is off and changes
 # nothing. See `lane_merged_result_vouch`.
 MERGED_RESULT_VOUCH_MAX="$(lane_merged_result_vouch_max "${MERGED_RESULT_VOUCH_MAX:-}")"
+# The full tier at merge time (`full-check` / `full-workflow`, #1839). Empty,
+# the default, turns it off entirely: no read, no dispatch, nothing behaves
+# differently. See `lane_full_gate`.
+FULL_CHECK="${FULL_CHECK:-}"
+FULL_WORKFLOW="${FULL_WORKFLOW:-}"
+if [ -n "$FULL_CHECK" ] && ! [[ "$FULL_WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+  echo "::error::full-check is '$FULL_CHECK' but full-workflow '$FULL_WORKFLOW' is not a workflow file name in .github/workflows — the lane cannot run the full tier, and will not merge without it"
+  exit 1
+fi
 # Named environment variables the check's container is handed
 # (`merged-result-env-passthrough`), vetted once, here. Refusals are logged.
 mapfile -t MERGED_RESULT_ENV_PASS < <(lane_merged_result_passthrough "${MERGED_RESULT_ENV_PASSTHROUGH:-}")
@@ -315,6 +324,29 @@ mapfile -t REQUIRED < <(printf '%s\n' "$REQUIRED_CHECKS" | sed 's/[[:space:]]*$/
 if [ "${#REQUIRED[@]}" -eq 0 ]; then
   echo "::error::no required checks were configured — the lane will not merge anything until 'required-checks' names at least one check"
   exit 1
+fi
+# `full-check` is judged by `lane_full_gate`, never counted with the rest: as a
+# plain required check it would be MISSING on every head the lane has not yet
+# dispatched for, and `skip:missing-required` would never dispatch it. Named in
+# both lists by a caller who lists everything the ruleset requires, it is taken
+# out of this one, and said.
+if [ -n "$FULL_CHECK" ]; then
+  _req_rest=()
+  for _n in "${REQUIRED[@]}"; do
+    if [ "$_n" = "$FULL_CHECK" ]; then
+      echo "lane: '$FULL_CHECK' is both a required check and the full-check — judged as the full-check only"
+    else
+      _req_rest+=("$_n")
+    fi
+  done
+  REQUIRED=("${_req_rest[@]}")
+  unset _req_rest _n
+  # Not spelled like the guard above: its selftest predicate must not be
+  # satisfied by this sibling when the guard itself is removed.
+  if [ -z "${REQUIRED[*]}" ]; then
+    echo "::error::required-checks names nothing but the full-check '$FULL_CHECK' — the lane needs the quick checks it dispatches the full tier after"
+    exit 1
+  fi
 fi
 
 # The names the BASE-HEALTH gate reads on the base tip, which is a different
@@ -1035,7 +1067,10 @@ check_counts() {
 
   local green=0 missing=0 failed=0 pending=0 name state
   local -a were_skipped=()
-  for name in "${REQUIRED[@]}"; do
+  # The full-check (#1839) is resolved by exactly the rules every required name
+  # is — authority, superseded suites, the later-unfinished hold — and then
+  # written to `LANE_FULL_SINK` instead of counted. Only the walk sets the sink.
+  for name in "${REQUIRED[@]}" ${LANE_FULL_SINK:+"$FULL_CHECK"}; do
     local winner_origin winner_app winner_suite auth_id auth_newer auth_state
     local auth_newer_id auth_newer_at why=''
     state="$(printf '%s' "$all" | jq -r --arg n "$name" '.[$n].state // "absent"')"
@@ -1246,6 +1281,21 @@ check_counts() {
           | "\(.origin) \(.state) at=\(.at) app=\(if .app == "" then "-" else .app end) suite=\(.suite)"]
          | if length == 0 then "no row of that name" else "\(length) row(s) [" + join("; ") + "]" end')"
       echo "lane: base-health read of ${sha:0:8} — '$name': retrieved ${retrieved:-nothing parseable}; resolved '$state'${why:+ — $why}" >>"$LANE_BASE_DIAG"
+    fi
+
+    # NOT COUNTED: its bucket goes to the sink for `lane_full_gate`. A head's
+    # `cancelled` or `stale` full run is a failed one, as for any required check.
+    if [ -n "${LANE_FULL_SINK:-}" ] && [ "$name" = "$FULL_CHECK" ]; then
+      local full_bucket=failed
+      case "$state" in
+        # `skipped` passes, as it does for every required check (below);
+        # written skipped-first so the non-verdict gate reads this as intended.
+        skipped | success) full_bucket=success ;;
+        pending | queued | in_progress) full_bucket=pending ;;
+        absent) full_bucket=absent ;;
+      esac
+      printf '%s %s\n' "$full_bucket" "$name" >>"$LANE_FULL_SINK"
+      continue
     fi
 
     case "$state" in
@@ -2057,6 +2107,138 @@ lane_base_dispatch_fix() {
 }
 
 # ---------------------------------------------------------------------------
+# lane_full_gate — the full tier at merge time (`full-check`, #1839).
+#
+#   lane_full_gate <num> <sha> <verdict> <full-states-file> <age>
+#
+# Sets LANE_FULL_VERDICT to what the walk should say about this candidate. The
+# decision is `lane_full_verdict`, tested case by case in the decision selftest;
+# this function only gathers its facts and acts on it: it dispatches
+# `full-workflow` on the head branch, and comments once on a red full run.
+#
+# A DISPATCH IS NOT AN ACTION. It happens here, in the walk, and the verdict it
+# leaves (`dispatch:full`) is never admitted to the ranking — so it spends none
+# of `max-actions`, and a pass that dispatches three full runs still merges
+# whatever else is ready.
+#
+# ONCE PER HEAD SHA. `LANE_FULL_DISPATCHED` remembers every sha this run of the
+# lane dispatched for, across passes; across runs the newest run of
+# `full-workflow` on the head sha is read before dispatching, and one that is
+# queued or in progress — or one that completed without posting the check —
+# means no second dispatch. GitHub keeps the state, not this file.
+#
+# The POST uses the run's own GITHUB_TOKEN (LANE_RERUN_TOKEN), as
+# `lane_base_dispatch_fix` does: a `workflow_dispatch` is one of the two events
+# that token may start a run with, and the run it starts reports its completion
+# by `workflow_run` like any other. Never in a fetch job, which only records.
+# ---------------------------------------------------------------------------
+LANE_FULL_VERDICT=''
+declare -A LANE_FULL_DISPATCHED=()
+full_red_marker() { printf '<!-- merge-lane:full-red:%s -->' "$1"; }
+lane_full_bucket() { # <full-states-file> — the bucket `check_counts` wrote, or empty
+  local f="${1:-}" b='' rest
+  if [ -n "$f" ] && [ -r "$f" ]; then
+    while read -r b rest; do
+      [ "$rest" = "$FULL_CHECK" ] && break
+      b=''
+    done <"$f"
+  fi
+  printf '%s' "$b"
+}
+lane_full_gate() {
+  local num="$1" sha="$2" verdict="$3" states="$4" age="$5"
+  local bucket plan same='' ref='' run='' err pr_url
+  local -a head=()
+  bucket="$(lane_full_bucket "$states")"
+  # A fetch job decides nothing: its verdicts are thrown away, and a dispatch or
+  # a comment from one would go out once per job.
+  if [ "$LANE_WALK_ROLE" != decide ]; then
+    LANE_FULL_VERDICT="$(lane_full_verdict "$verdict" "$bucket" yes running "" "$age" "$BUDGET")"
+    return 0
+  fi
+
+  # Asked first with the facts that cost a read assumed favourable, so those
+  # reads are spent only on a candidate the free facts already send to dispatch.
+  plan="$(lane_full_verdict "$verdict" "$bucket" yes none "${LANE_FULL_DISPATCHED[$sha]:-}" "$age" "$BUDGET")"
+  if [ "$plan" = dispatch:full ]; then
+    # Live, never the snapshot or a recording: the head repository is in
+    # neither, and a dispatch decided on a stale answer is the one to avoid.
+    pr_url="repos/$R/pulls/$num"
+    if mapfile -t head < <(LANE_SNAP='' LANE_REPLAY='' gh api "$pr_url" \
+      --jq '.head.ref, (.head.repo.full_name // ""), .base.repo.full_name' 2>/dev/null) \
+      && [ "${#head[@]}" -eq 3 ] && [ -n "${head[0]}" ] && [ -n "${head[2]}" ]; then
+      ref="${head[0]}"
+      # A deleted fork has no head repository, which compares unequal: a fork.
+      if [ "${head[1]}" = "${head[2]}" ]; then same=yes; else same=no; fi
+    fi
+    if [ "$same" = yes ]; then
+      run="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/actions/workflows/$FULL_WORKFLOW/runs?head_sha=$sha&per_page=1" \
+        --jq '.workflow_runs[0].status // "none"' 2>/dev/null)" || run=''
+    fi
+    plan="$(lane_full_verdict "$verdict" "$bucket" "$same" "$run" "" "$age" "$BUDGET")"
+  fi
+
+  LANE_FULL_VERDICT="$plan"
+  case "$plan" in
+    dispatch:full)
+      LANE_FULL_DISPATCHED[$sha]=1
+      if [ "$DRY_RUN" = "true" ]; then
+        echo "lane: dry-run — would dispatch $FULL_WORKFLOW on #$num ($ref @ ${sha:0:8}) for '$FULL_CHECK'"
+        LANE_FULL_VERDICT="dispatch:full dry-run"
+      elif [ -z "${LANE_RERUN_TOKEN:-}" ]; then
+        echo "::warning::lane: no workflow token to dispatch $FULL_WORKFLOW on #$num — the calling job must pass 'actions: write'; '$FULL_CHECK' cannot run until it does"
+        LANE_FULL_VERDICT="wait:full-unread no workflow token"
+      elif err="$(GH_TOKEN="$LANE_RERUN_TOKEN" LANE_SNAP='' LANE_REPLAY='' gh api -X POST "repos/$R/actions/workflows/$FULL_WORKFLOW/dispatches" -f ref="$ref" -f "inputs[pr]=$num" -f "inputs[head-sha]=$sha" 2>&1)"; then
+        echo "::notice::lane: dispatched $FULL_WORKFLOW on #$num ($ref @ ${sha:0:8}) for '$FULL_CHECK'"
+      else
+        # Not a dispatched run: forget it, so nothing waits on a run that
+        # never started. A 422/404 is the branch predating the workflow — it is
+        # updated from the base and dispatched on the next pass.
+        unset "LANE_FULL_DISPATCHED[$sha]"
+        err="${err//$'\n'/ }"
+        LANE_FULL_VERDICT="$(lane_full_dispatch_refused "$err")"
+        if [ "$LANE_FULL_VERDICT" = "update:behind(full-workflow-missing)" ]; then
+          echo "lane: #$num — $FULL_WORKFLOW cannot be dispatched on $ref ($err): the branch predates the workflow, so it is updated from $LANE_BASE and dispatched on a later pass"
+        else
+          echo "::warning::lane: could not dispatch $FULL_WORKFLOW on #$num: $err — it needs a 'workflow_dispatch' trigger declaring string inputs 'pr' and 'head-sha', and the calling job must grant 'actions: write'"
+        fi
+      fi
+      ;;
+    skip:full-red)
+      lane_comment_full_red_once "$num" "$sha"
+      ;;
+    skip:full-fork)
+      echo "lane: #$num is from a fork — the lane never runs $FULL_WORKFLOW on a fork's head; run '$FULL_CHECK' by hand or merge it yourself"
+      ;;
+    skip:full-no-check)
+      echo "lane: #$num — $FULL_WORKFLOW already ran on ${sha:0:8} and posted no '$FULL_CHECK' check-run, so it is not dispatched again; is the job still named '$FULL_CHECK'?"
+      ;;
+  esac
+  return 0
+}
+
+# Once per head sha, like `lane_comment_number_taken_once`: the marker lives in
+# the comment, so it survives a run; a push makes a new sha and a new answer.
+# Never fatal — the pull request is already held rather than merged.
+lane_comment_full_red_once() {
+  local num="$1" sha="$2" bodies url enc
+  [ -n "$sha" ] || return 0
+  [ "$DRY_RUN" != "true" ] || return 0
+  bodies="$(gh api --paginate "repos/$R/issues/$num/comments?per_page=100" --jq '.[].body' 2>/dev/null || true)"
+  if printf '%s\n' "$bodies" | grep -cF -- "$(full_red_marker "$sha")" >/dev/null; then return 0; fi
+  enc="$(jq -rn --arg s "$FULL_CHECK" '$s|@uri')"
+  url="$(gh api "repos/$R/commits/$sha/check-runs?check_name=$enc&filter=latest&per_page=1" \
+    --jq '.check_runs[0].html_url // ""' 2>/dev/null)" || url=''
+  if ! gh api "repos/$R/issues/$num/comments" -f body="$(printf '%s\n\n%s\n\n%s\n' \
+    "The merge lane did not merge this pull request: \`$FULL_CHECK\` failed on ${sha:0:8}${url:+ — $url}." \
+    "Push a fix: the quick checks run again on the new head, and once they are green the lane runs \`$FULL_CHECK\` on it once more. A re-run of the failed jobs on this head is picked up too." \
+    "$(full_red_marker "$sha")")" --silent 2>&1; then
+    echo "::warning::could not comment #$num's red '$FULL_CHECK' — it is still visible in the run log" >&2
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # lane_base_read_required_failing — which REQUIRED checks fail on a red tip.
 #
 #   lane_base_read_required_failing <base-sha>
@@ -2634,6 +2816,13 @@ lane_walk() {
 
     local counts green missing failed pending activity head_states="$LANE_TMP/head-states" counted_sha="$sha"
     : >"$head_states"
+    # The full-check's state rides the same read into its own file (#1839).
+    # `local`, so the sink is gone when the walk is and no other read sees it.
+    local LANE_FULL_SINK='' full_states="$LANE_TMP/full-states"
+    if [ -n "$FULL_CHECK" ]; then
+      LANE_FULL_SINK="$full_states"
+      : >"$full_states"
+    fi
     # On a red base the same read also records each name's state, so the
     # base-fix test reuses it instead of reading the head again (#1443).
     counts="$(LANE_STATE_SINK="${LANE_BASE_RED:+$head_states}" check_counts "$sha")"
@@ -2802,6 +2991,7 @@ lane_walk() {
     if [ "$sha" != "$counted_sha" ]; then
       echo "lane: #$num head moved since the list read (${counted_sha:0:8} → ${sha:0:8}) — counting its checks again on the new head"
       : >"$head_states"
+      [ -z "$LANE_FULL_SINK" ] || : >"$full_states"
       counts="$(LANE_STATE_SINK="${LANE_BASE_RED:+$head_states}" check_counts "$sha")"
       read -r green missing failed pending activity <<<"$counts"
     fi
@@ -2836,6 +3026,21 @@ lane_walk() {
     verdict="$(lane_verdict "$isdraft" "$LANE_BASE" "$LANE_BASE" "$conflict" \
       "${#REQUIRED[@]}" "$green" "$missing" "$failed" "$pending" "$behind" "$age" "$BUDGET" \
       "$LANE_STRICT")"
+
+    # THE FULL TIER AT MERGE TIME (#1839), asked of a candidate every other
+    # required check already admits, and before the review reads: a head whose
+    # full run has not passed is not about to merge. A dispatch happens inside
+    # the gate and is not an action — `dispatch:full` is never ranked — so it
+    # costs none of `max-actions`. A red full run is settled for the rest of
+    # this run, like a settled-red head: only a new run on it can change that,
+    # and that run's completion wakes the lane itself.
+    if [ -n "$FULL_CHECK" ]; then
+      lane_full_gate "$num" "$sha" "$verdict" "$full_states" "$age"
+      verdict="$LANE_FULL_VERDICT"
+      if [ "$verdict" = skip:full-red ] && [ "$LANE_WALK_ROLE" = decide ]; then
+        LANE_SETTLED[$num]="$sha|$LANE_PASS_NO|$green|$verdict"
+      fi
+    fi
 
     # THE AUTOMATED-REVIEW GATE, AND IT IS ASKED LAST ON PURPOSE.
     #

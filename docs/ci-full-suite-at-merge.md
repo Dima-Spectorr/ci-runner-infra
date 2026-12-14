@@ -1,6 +1,6 @@
 # Full suite at merge time — spec + plan (DRAFT, awaiting approval)
 
-Status: proposal, 2026-12-14. First consumer: IntegrateIT. Extends
+Status: Step 1 implemented in the pull request that closes #1839 (approved 2026-12-14). First consumer: IntegrateIT. Extends
 [`ci-tiered-model.md`](ci-tiered-model.md) and [`merge-lane.md`](merge-lane.md).
 
 ## Problem (measured, IntegrateIT, 2026-12-13 → 14, ~130 PRs/day)

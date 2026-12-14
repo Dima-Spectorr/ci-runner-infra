@@ -1745,6 +1745,35 @@ runs_the_push_only_check_on_the_fix() {
   matches "$code" '^        lane_base_dispatch_fix "\$num" "\$sha" "\$head_states" "\$pre_verdict" "\$red_behind" "\$base_sha"$' || return 1
   matches "$code" '^      local red_behind="\$behind" fixed=0 pre_verdict="\$verdict"$'
 }
+# THE FULL TIER AT MERGE TIME (#1839). The decision is `lane_full_verdict` and
+# the gate's behaviour is run against a stub `gh` below; these assert the walk
+# and the counts are wired to it, and the callee hands both inputs through.
+gates_the_merge_on_the_full_check() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" '^      lane_full_gate "\$num" "\$sha" "\$verdict" "\$full_states" "\$age"$' || return 1
+  matches "$code" '^      verdict="\$LANE_FULL_VERDICT"$' || return 1
+  matches "$code" '^    if \[ -n "\$FULL_CHECK" \]; then$'
+}
+reads_the_full_check_with_the_required_ones() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" '^  for name in "\$\{REQUIRED\[@\]\}" \$\{LANE_FULL_SINK:\+"\$FULL_CHECK"\}; do$' || return 1
+  matches "$code" '^      LANE_FULL_SINK="\$full_states"$'
+}
+never_counts_the_full_check_as_required() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" '^      printf .%s %s\\n. "\$full_bucket" "\$name" >>"\$LANE_FULL_SINK"$' || return 1
+  matches "$code" '^    if \[ "\$_n" = "\$FULL_CHECK" \]; then$' || return 1
+  printf '%s\n' "$code" | grep -A1 '>>"\$LANE_FULL_SINK"$' | grep -qx '      continue'
+}
+hands_the_full_tier_inputs_through() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" '^          FULL_CHECK: \$\{\{ inputs\.full-check \}\}$' || return 1
+  matches "$code" '^          FULL_WORKFLOW: \$\{\{ inputs\.full-workflow \}\}$'
+}
 dispatches_only_from_the_deciding_walk() {
   matches "$(code_of "$1")" '^  \[ "\$LANE_WALK_ROLE" = decide \] \|\| return 0$'
 }
@@ -2273,6 +2302,10 @@ check hands_the_required_failures_to_the_count "$DRIVER" "the required checks fa
 check stands_in_only_for_an_absent_non_required_check "$DECISION" "the required checks stand in for a check that ran on the head, or for a required one, so a pull request that failed it merges onto the break (#1482)"
 check announces_the_base_fix "$DRIVER" "a merge onto a red base is not announced, so an operator cannot tell a base fix from the halt being broken"
 check runs_the_push_only_check_on_the_fix "$DRIVER" "a fix for a push-only base-health check is never run on, so it waits fixes=0/1 until a person merges it (#1830)"
+check gates_the_merge_on_the_full_check "$DRIVER" "the walk never asks the full-tier gate, so full-check gates nothing (#1839)"
+check reads_the_full_check_with_the_required_ones "$DRIVER" "the full-check's state is never read on the head (#1839)"
+check never_counts_the_full_check_as_required "$DRIVER" "the full-check is counted as a required check, so it is missing until dispatched and never dispatched (#1839)"
+check hands_the_full_tier_inputs_through "$CALLEE" "the callee does not hand full-check / full-workflow to the driver (#1839)"
 check dispatches_only_from_the_deciding_walk "$DRIVER" "a fetch job can dispatch, so one pass starts the workflow once per job"
 check dispatches_with_the_run_token "$DRIVER" "the base-health dispatch does not use the run's own token"
 check dispatches_once_a_pass "$DRIVER" "the one-dispatch-a-pass marker is never cleared, so a red base dispatches once a run"
@@ -2665,6 +2698,22 @@ mutate "the base-health run is offered to every wait, not just a fixes= one" "$D
   's@^      if \[ "\${verdict#wait:base-red fixes=}" != "\$verdict" \]; then$@      if true; then@' runs_the_push_only_check_on_the_fix
 mutate "the dispatch decides on the fix verdict instead of the one before it" "$DRIVER" \
   's@ pre_verdict="\$verdict"$@ pre_verdict=""@' runs_the_push_only_check_on_the_fix
+mutate "the walk skips the full-tier gate" "$DRIVER" \
+  '/^      lane_full_gate "\$num" /d' gates_the_merge_on_the_full_check
+mutate "the full-tier gate's answer is thrown away" "$DRIVER" \
+  '/^      verdict="\$LANE_FULL_VERDICT"$/d' gates_the_merge_on_the_full_check
+mutate "the counts never read the full-check" "$DRIVER" \
+  's@ \${LANE_FULL_SINK:+"\$FULL_CHECK"}; do$@; do@' reads_the_full_check_with_the_required_ones
+mutate "the walk never opens the full-check sink" "$DRIVER" \
+  '/^      LANE_FULL_SINK="\$full_states"$/d' reads_the_full_check_with_the_required_ones
+mutate "the full-check falls through into the counts" "$DRIVER" \
+  '/>>"\$LANE_FULL_SINK"$/{n;d;}' never_counts_the_full_check_as_required
+mutate "a full-check also listed as required stays required" "$DRIVER" \
+  's@^    if \[ "\$_n" = "\$FULL_CHECK" \]; then$@    if false; then@' never_counts_the_full_check_as_required
+mutate "the callee drops full-check" "$CALLEE" \
+  '/^          FULL_CHECK: /d' hands_the_full_tier_inputs_through
+mutate "the callee drops full-workflow" "$CALLEE" \
+  '/^          FULL_WORKFLOW: /d' hands_the_full_tier_inputs_through
 mutate "a fetch job may dispatch" "$DRIVER" \
   '/^  \[ "\$LANE_WALK_ROLE" = decide \] || return 0$/d' dispatches_only_from_the_deciding_walk
 mutate "the dispatch acts as the App" "$DRIVER" \
@@ -4440,6 +4489,161 @@ behavioural_base_dispatch_cases() {
   LANE_BASE_FAILING=(main-health)
   rm -rf "$fix"
 }
+
+# #1839: the full tier at merge time. `lane_full_gate` is run, with the shipped
+# decision, against a stub `gh`: the exact dispatch path and body, once per head
+# sha, never on a fork or from a fetch job, and one comment per red head sha.
+# Prints `PASS <id>` / `FAIL <id> — why` so `full_mutant` below can require a
+# mutated driver to fail a NAMED case, not merely some case.
+# shellcheck disable=SC2034,SC2317,SC2329  # fixture variables and stubs are read by the evalled driver.
+behavioural_full_gate_cases() {
+  local driver="$1" decision="$2" fix
+  fix="$(mktemp -d)"
+  local R="owner/repo" GH_TOKEN=app-token FULL_CHECK=ci-full FULL_WORKFLOW=pr-full.yml BUDGET=1800 LANE_BASE=main
+  local LANE_WALK_ROLE DRY_RUN LANE_RERUN_TOKEN LANE_FULL_VERDICT
+  local -A LANE_FULL_DISPATCHED=()
+  eval "$(sed -n "/^lane_full_gate() {/,/^}/p; /^lane_full_bucket() {/,/^}/p; /^lane_comment_full_red_once() {/,/^}/p; /^full_red_marker() /p" "$driver")"
+  eval "$(sed -n "/^lane_full_verdict() {/,/^}/p; /^lane_full_dispatch_refused() {/,/^}/p" "$decision")"
+  if ! declare -F lane_full_gate >/dev/null 2>&1 || ! declare -F lane_full_verdict >/dev/null 2>&1 \
+    || ! declare -F lane_full_dispatch_refused >/dev/null 2>&1 \
+    || ! declare -F lane_comment_full_red_once >/dev/null 2>&1 || ! declare -F full_red_marker >/dev/null 2>&1; then
+    echo "FAIL full-lifted — lane_full_gate could not be lifted, so no full-tier case ran"
+    rm -rf "$fix"
+    return
+  fi
+  gh() {
+    printf '%s %s\n' "$GH_TOKEN" "$*" >>"$fix/calls"
+    case "$*" in
+      *'-X POST'*'/dispatches'*) [ ! -f "$fix/refuse" ] || { cat "$fix/refuse"; return 1; } ;;
+      *'/issues/7/comments?per_page'*) cat "$fix/comments" ;;
+      *'/issues/7/comments'*) printf '%s\n' "$*" | tr '\n' ' ' >>"$fix/posted" ;;
+      *'/pulls/7'*) cat "$fix/head" ;;
+      *'actions/workflows/pr-full.yml/runs?head_sha=headsha1111'*) cat "$fix/run" ;;
+      *'/check-runs?check_name=ci-full'*) echo "https://github.com/owner/repo/runs/99" ;;
+      *) echo "full stub: unexpected gh call '$*'" >&2; return 1 ;;
+    esac
+  }
+  # _fg <id> <want-verdict> <pre-verdict> <bucket> [fork|dry|fetch|refuse|again]
+  _fg() {
+    local id="$1" want="$2" pre="$3" bucket="$4" mode="${5:-}"
+    LANE_WALK_ROLE=decide DRY_RUN=false LANE_RERUN_TOKEN=run-token
+    [ "$mode" = again ] || LANE_FULL_DISPATCHED=()
+    : >"$fix/calls"
+    rm -f "$fix/refuse" "$fix/posted"
+    printf 'feat-branch\nowner/repo\nowner/repo\n' >"$fix/head"
+    [ "$mode" = fork ] && printf 'feat-branch\nstranger/repo\nowner/repo\n' >"$fix/head"
+    [ "$mode" = dry ] && DRY_RUN=true
+    [ "$mode" = fetch ] && LANE_WALK_ROLE=fetch
+    case "$mode" in
+      refuse422) echo "gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)" >"$fix/refuse" ;;
+      refuse404) echo "gh: Not Found (HTTP 404)" >"$fix/refuse" ;;
+      refuse403) echo "gh: Resource not accessible by integration (HTTP 403)" >"$fix/refuse" ;;
+    esac
+    if [ -n "$bucket" ]; then printf '%s ci-full\n' "$bucket" >"$fix/states"; else : >"$fix/states"; fi
+    lane_full_gate 7 headsha1111 "$pre" "$fix/states" 10 >"$fix/out" 2>&1
+    if [ "$LANE_FULL_VERDICT" = "$want" ]; then echo "PASS $id"; else
+      echo "FAIL $id — verdict '$LANE_FULL_VERDICT', want '$want'; calls: $(tr '\n' ' ' <"$fix/calls") output: $(tr '\n' ' ' <"$fix/out")"
+    fi
+  }
+  # _fgc <id> <condition-description> <command...> — an extra assertion on the last case.
+  _fgc() {
+    local id="$1" desc="$2"
+    shift 2
+    if "$@"; then echo "PASS $id"; else echo "FAIL $id — $desc; calls: $(tr '\n' ' ' <"$fix/calls")"; fi
+  }
+  local MR="merge:ready green=2 total=2"
+  echo none >"$fix/run"
+  : >"$fix/comments"
+
+  _fg full-dispatch dispatch:full "$MR" absent
+  _fgc full-dispatch-call "the dispatch must POST exactly the workflow, the head branch and the two string inputs, with the run's token" \
+    grep -qxF 'run-token api -X POST repos/owner/repo/actions/workflows/pr-full.yml/dispatches -f ref=feat-branch -f inputs[pr]=7 -f inputs[head-sha]=headsha1111' "$fix/calls"
+  _fgc full-dispatch-not-app "the App token must never dispatch" bash -c '! grep -q "^app-token .*-X POST" "$1"' _ "$fix/calls"
+  _fg full-once "wait:full dispatched=this-run" "$MR" absent again
+  _fgc full-once-no-call "a second look at the same sha in the same run must make no call at all" bash -c '! [ -s "$1" ]' _ "$fix/calls"
+  echo queued >"$fix/run"
+  _fg full-queued-run wait:full "$MR" absent
+  _fgc full-queued-no-post "a queued run on the head must not be dispatched again" bash -c '! grep -q dispatches "$1"' _ "$fix/calls"
+  echo completed >"$fix/run"
+  _fg full-ran-no-check skip:full-no-check "$MR" absent
+  echo none >"$fix/run"
+  _fg full-fork skip:full-fork "$MR" absent fork
+  _fgc full-fork-no-reads "a fork must stop at the head read: no workflow read, no dispatch" bash -c '! grep -q "workflows" "$1"' _ "$fix/calls"
+  _fg full-fetch wait:full "$MR" absent fetch
+  _fgc full-fetch-no-call "a fetch job must make no call" bash -c '! [ -s "$1" ]' _ "$fix/calls"
+  _fg full-dry "dispatch:full dry-run" "$MR" absent dry
+  _fgc full-dry-no-post "a dry run must not dispatch" bash -c '! grep -q "POST" "$1"' _ "$fix/calls"
+  _fg full-refused-422 "update:behind(full-workflow-missing)" "$MR" absent refuse422
+  _fgc full-refused-422-forgotten "a refused dispatch must not count as a dispatched run" \
+    bash -c '[ -z "$1" ]' _ "${LANE_FULL_DISPATCHED[headsha1111]:-}"
+  _fg full-refused-404 "update:behind(full-workflow-missing)" "$MR" absent refuse404
+  _fg full-refused-403 "wait:full-unread dispatch refused" "$MR" absent refuse403
+  _fg full-fork-predates skip:full-fork "$MR" absent fork
+  _fg full-quick-pending "wait:pending pending=1" "wait:pending pending=1" absent
+  _fgc full-quick-pending-no-call "quick checks not green must make no call" bash -c '! [ -s "$1" ]' _ "$fix/calls"
+  _fg full-green "$MR" "$MR" success
+  _fgc full-green-no-call "a green full check must make no call" bash -c '! [ -s "$1" ]' _ "$fix/calls"
+  _fg full-pending wait:full "$MR" pending
+  _fg full-red skip:full-red "$MR" failed
+  _fgc full-red-comment "a red full run must be commented once, naming its URL and the head sha's marker" \
+    grep -q 'ci-full` failed on headsha1 — https://github.com/owner/repo/runs/99.*<!-- merge-lane:full-red:headsha1111 -->' "$fix/posted"
+  printf '%s\n' 'earlier text' '<!-- merge-lane:full-red:headsha1111 -->' >"$fix/comments"
+  _fg full-red-again skip:full-red "$MR" failed
+  _fgc full-red-comment-once "a red full run already commented on this sha must not be commented again" bash -c '! [ -e "$1" ]' _ "$fix/posted"
+  : >"$fix/comments"
+  rm -rf "$fix"
+}
+
+# <description> <sed-program> <id> — the mutated driver must FAIL case <id>.
+full_mutant() {
+  local desc="$1" prog="$2" id="$3" tmp out
+  tmp=$(mktemp)
+  if ! sed "$prog" "$DRIVER" >"$tmp" 2>/dev/null; then
+    bad "the mutation program is not valid sed, so it asserts nothing: $desc"
+  elif cmp -s "$tmp" "$DRIVER"; then
+    bad "mutation changed nothing, so it asserts nothing: $desc"
+  else
+    out="$(behavioural_full_gate_cases "$tmp" "$DECISION")"
+    if printf '%s\n' "$out" | grep -q "^FAIL $id\( \|$\)"; then ok; else bad "mutation not detected by '$id': $desc"; fi
+  fi
+  rm -f "$tmp"
+}
+
+_fg_out="$(behavioural_full_gate_cases "$DRIVER" "$DECISION")"
+while IFS= read -r _fg_line; do
+  case "$_fg_line" in
+    PASS\ *) ok ;;
+    FAIL\ *) bad "behavioural full tier: ${_fg_line#FAIL }" ;;
+    '') : ;;
+    *) bad "behavioural full tier: unparseable result line '$_fg_line'" ;;
+  esac
+done <<<"$_fg_out"
+full_mutant "the full workflow is dispatched without the pr input" \
+  's@ -f "inputs\[pr\]=\$num"@@' full-dispatch-call
+full_mutant "the full workflow is dispatched on the base, not the head branch" \
+  's@dispatches" -f ref="\$ref" -f "inputs@dispatches" -f ref="$LANE_BASE" -f "inputs@' full-dispatch-call
+full_mutant "the full workflow is dispatched with the App token" \
+  's@elif err="\$(GH_TOKEN="\$LANE_RERUN_TOKEN" @elif err="$(@' full-dispatch-not-app
+full_mutant "a dispatched sha is not remembered" \
+  '/^      LANE_FULL_DISPATCHED\[\$sha\]=1$/d' full-once
+full_mutant "the runs-on-the-head read is skipped" \
+  's@^    if \[ "\$same" = yes \]; then$@    run=none; if false; then@' full-queued-run
+full_mutant "a fork's head is treated as the repository's own" \
+  's@if \[ "\${head\[1\]}" = "\${head\[2\]}" \]; then same=yes; else same=no; fi@same=yes@' full-fork
+full_mutant "a fetch job may dispatch" \
+  's@^  if \[ "\$LANE_WALK_ROLE" != decide \]; then$@  if false; then@' full-fetch-no-call
+full_mutant "a dry run dispatches" \
+  's@^      if \[ "\$DRY_RUN" = "true" \]; then$@      if false; then@' full-dry-no-post
+full_mutant "a refused dispatch is still remembered as dispatched" \
+  '/^        unset "LANE_FULL_DISPATCHED\[\$sha\]"$/d' full-refused-422-forgotten
+full_mutant "a refused dispatch is not classified (always a wait)" \
+  's@^        LANE_FULL_VERDICT="\$(lane_full_dispatch_refused "\$err")"$@        LANE_FULL_VERDICT="wait:full-unread dispatch refused"@' full-refused-422
+full_mutant "a refused dispatch is not classified (always an update)" \
+  's@^        LANE_FULL_VERDICT="\$(lane_full_dispatch_refused "\$err")"$@        LANE_FULL_VERDICT="update:behind(full-workflow-missing)"@' full-refused-403
+full_mutant "a red full run is never commented" \
+  '/^      lane_comment_full_red_once "\$num" "\$sha"$/d' full-red-comment
+full_mutant "a red full run is commented on every pass" \
+  's@if printf .%s\\n. "\$bodies" | grep -cF -- "\$(full_red_marker "\$sha")" >/dev/null; then return 0; fi@:@' full-red-comment-once
 
 _bd_out="$(behavioural_base_dispatch_cases)"
 while IFS= read -r _bd_line; do

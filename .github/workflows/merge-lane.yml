@@ -553,6 +553,33 @@ on:
         required: false
         default: ''
         type: string
+      full-check:
+        description: >-
+          Opt-in. The check-run name of the repository's FULL tier, e.g.
+          `ci-full`. Set, it is one more required check on the head sha
+          (missing is not passing), and the lane runs it: once every other
+          required check is green on a non-draft head, the lane dispatches
+          `full-workflow` on the head branch (verdict `dispatch:full`), waits
+          for it (`wait:full`), and merges only when it is green. A red one is
+          `skip:full-red` with one comment per head sha; the next push starts
+          over. Fork heads are never dispatched (`skip:full-fork`). A dispatch
+          spends none of `max-actions`. Add the full workflow's `name:` to the
+          caller's `workflow_run.workflows` so its completion wakes the lane.
+          Empty (the default) changes nothing. See docs/merge-lane.md, "The
+          full tier at merge time".
+        required: false
+        default: ''
+        type: string
+      full-workflow:
+        description: >-
+          The workflow FILE in the calling repository that posts `full-check`,
+          e.g. `pr-full.yml`. Required when `full-check` is set. It must accept
+          `workflow_dispatch` with string inputs `pr` and `head-sha`; the lane
+          dispatches it with the pull request's head branch as `ref`, using the
+          run's own token, so the calling job must grant `actions: write`.
+        required: false
+        default: ''
+        type: string
       priority-label-prefix:
         description: >-
           Labels beginning with this prefix carry a number that orders the lane,
@@ -688,7 +715,8 @@ jobs:
       # base-health run once (#1529, `lane_base_rerun_failed`), with the run's
       # own token so the App is not asked for Actions write. The same grant
       # dispatches a push-only base-health workflow on a fix candidate's
-      # branch (#1830, `lane_base_dispatch_fix`).
+      # branch (#1830, `lane_base_dispatch_fix`), and the `full-workflow` on a
+      # candidate whose quick checks are green (#1839, `lane_full_gate`).
       actions: write
 
     steps:
@@ -845,6 +873,8 @@ jobs:
           # the environment, never to the container, and removed from every
           # other git call's environment.
           MERGED_RESULT_READ_TOKEN: ${{ github.token }}
+          FULL_CHECK: ${{ inputs.full-check }}
+          FULL_WORKFLOW: ${{ inputs.full-workflow }}
           PRIORITY_PREFIX: ${{ inputs.priority-label-prefix }}
           BASE_HEALTH_GRACE: ${{ inputs.base-health-grace-seconds }}
           BASE_HEALTH_MAX_STALENESS: ${{ inputs.base-health-max-staleness-seconds }}

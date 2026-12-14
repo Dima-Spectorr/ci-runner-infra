@@ -568,6 +568,139 @@ lane_base_dispatch_verdict() {
 }
 
 # ---------------------------------------------------------------------------
+# lane_full_verdict — the full tier at merge time (`full-check`, #1839).
+#
+#   lane_full_verdict <verdict> <bucket> <same-repo> <run> <dispatched> \
+#                     <age> <budget>
+#
+# WHY. A repository that runs its whole suite on every push pays for it on red
+# pushes and on pushes that are replaced minutes later (IntegrateIT, 2026-12:
+# ~90 runner-minutes a push, p50 21 min feedback). With `full-check` set, a
+# pull request's own pushes run only the quick tier, and the lane runs the full
+# tier ONCE, when every other required check is already green on the head —
+# see docs/ci-full-suite-at-merge.md and docs/merge-lane.md, "The full tier at
+# merge time".
+#
+# <verdict>     what `lane_verdict` said with the OTHER required checks. Only a
+#               `merge` is ever turned into anything: a red, pending, behind or
+#               draft head is not ready for its full run, and dispatching one
+#               on a head that must update first is a run thrown away.
+# <bucket>      the `full-check` state on the head: success | skipped |
+#               pending | failed | absent, or empty when unread.
+# <same-repo>   yes | no | empty-for-unread — is the head branch this
+#               repository's own? A fork is never dispatched: that would run a
+#               stranger's code with this repository's secrets.
+# <run>         the status of the newest run of `full-workflow` on the head sha
+#               (`none` when there is none, empty when unread). A run that is
+#               queued before its job has posted a check-run is NOT absent.
+# <dispatched>  non-empty when this run of the lane already dispatched for this
+#               exact head sha. Never twice for one sha.
+# <age> <budget> the in-flight clock and budget, as `lane_verdict` takes them.
+#               The clock is the newest movement of ANY check on the head, so a
+#               full run whose shards are starting and finishing is never
+#               silent; only a full run nothing has moved on for the budget is
+#               released, exactly as a stuck required check would be.
+#
+# Invariants A and B hold for `full-check` as for every required check: only
+# `success` (or the `skipped` every required check is allowed) passes, and a
+# missing one is never a pass — it is a dispatch, or a wait.
+#
+# Prints one of:
+#   <verdict>                  unchanged: not a merge, or the full check is green
+#   dispatch:full              dispatch `full-workflow` on the head
+#   wait:full                  its run is queued or in progress on this head
+#   wait:full-unread           a read it needed failed; asked again next pass
+#   skip:full-red              it failed on this head; the next push starts over
+#   skip:full-fork             a fork's head: never dispatched
+#   skip:full-no-check         a run completed on this head and posted no
+#                              `full-check`: a renamed job, not dispatched again
+#   drop:budget-exceeded ...   its run has been silent past the budget
+#
+# Cheapest-first, and every gate fails CLOSED: anything unread is a wait, never
+# a dispatch and never a merge.
+# ---------------------------------------------------------------------------
+lane_full_verdict() {
+  local verdict="${1:-}" bucket="${2:-}" same="${3:-}" run="${4:-}"
+  local dispatched="${5:-}" age="${6:-}" budget="${7:-}"
+
+  [ "${verdict%%:*}" = "merge" ] || { echo "$verdict"; return 0; }
+
+  case "$bucket" in
+    success | skipped)
+      echo "$verdict"
+      return 0
+      ;;
+    failed)
+      echo "skip:full-red"
+      return 0
+      ;;
+    pending)
+      if [[ "$age" =~ ^[0-9]+$ ]] && [[ "$budget" =~ ^[0-9]+$ ]] && [ "$age" -gt "$budget" ]; then
+        echo "drop:budget-exceeded age=$age budget=$budget full=pending"
+      else
+        echo "wait:full"
+      fi
+      return 0
+      ;;
+    absent) ;;
+    *)
+      echo "wait:full-unread"
+      return 0
+      ;;
+  esac
+
+  if [ -n "$dispatched" ]; then
+    echo "wait:full dispatched=this-run"
+    return 0
+  fi
+  case "$same" in
+    yes) ;;
+    no)
+      echo "skip:full-fork"
+      return 0
+      ;;
+    *)
+      echo "wait:full-unread"
+      return 0
+      ;;
+  esac
+  case "$run" in
+    none) echo "dispatch:full" ;;
+    completed) echo "skip:full-no-check" ;;
+    '') echo "wait:full-unread" ;;
+    *) echo "wait:full" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# lane_full_dispatch_refused — what a REFUSED `full-workflow` dispatch means.
+#
+#   lane_full_dispatch_refused <error-text>
+#
+# `workflow_dispatch` reads the workflow file AT THE DISPATCHED REF. Measured
+# on IntegrateIT, 2026-12-14: `pr-full.yml` landed on main (951f6d44), and a
+# dispatch on any pull request branch cut before that answered `HTTP 422:
+# Workflow does not have 'workflow_dispatch' trigger` — a 404 when the file is
+# absent from the branch altogether. Every pull request older than the
+# consumer's adoption hits it, and no amount of waiting changes it.
+#
+# So a 422 or a 404 is `update:behind(full-workflow-missing)`: the lane updates
+# the branch from the base (the ordinary update path), its quick CI re-runs on
+# a head that has the workflow, and the next pass dispatches there. It is not a
+# dispatched run and it does not fail the pass. Anything else — a 403 from a
+# caller without `actions: write`, a 5xx — is `wait:full-unread`, asked again.
+# ---------------------------------------------------------------------------
+lane_full_dispatch_refused() {
+  local err="${1:-}"
+  case "$err" in
+    *'HTTP 422'* | *'HTTP 404'* | *"does not have 'workflow_dispatch' trigger"* | *'Not Found'*)
+      echo "update:behind(full-workflow-missing)"
+      ;;
+    *) echo "wait:full-unread dispatch refused" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # lane_batch_size — how many of one pass's ranking the lane may act on.
 #
 #   lane_batch_size <strict> <max_actions> <acted> <base_red>

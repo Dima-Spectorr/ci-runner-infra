@@ -13,6 +13,15 @@ step may be. Epic: [#1796](https://github.com/Dima-Spectorr/ci-runner-infra/issu
 | **T2 full-affected** | after T1 is green | exactly what the repository runs today: package-level build, type-check, lint, test | the consumer's own commands |
 | **T3 nightly full** | default branch, daily | everything | the consumer's own schedule |
 
+**T2 at merge time instead of on every push.** As written, T2 runs on every
+push whose T1 is green. A repository that sets the merge lane's `full-check`
+and `full-workflow` inputs moves T2 out of the push and into its own workflow,
+which the lane dispatches **once per head sha, at merge time** — after every
+quick check is green — and merges only when it is green on that sha. A red or
+replaced push then costs T0 + T1 only. See
+[merge-lane.md, "The full tier at merge time"](merge-lane.md#the-full-tier-at-merge-time)
+and [`ci-full-suite-at-merge.md`](ci-full-suite-at-merge.md).
+
 **Nothing is weakened.** T2 and T3 run what consumers run today. T1 only
 decides what runs *first*, so a red result arrives in minutes and the expensive
 stage never starts on a push that is already red. A selection may be widened —

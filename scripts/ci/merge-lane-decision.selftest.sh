@@ -638,6 +638,83 @@ dispatch none "a check that already failed on the head is not re-run" \
 dispatch none "a check that passed on the head needs nothing" "merge:ready" 0 success "" yes 42 none
 dispatch none "an unread head state is not absent" "merge:ready" 0 "" "" yes 42 none
 
+# ---------------------------------------------------------------------------
+# #1839 — THE FULL TIER AT MERGE TIME. args: verdict bucket same-repo run
+# dispatched age budget. Exact match, for the reason `dispatch` above gives:
+# `wait:full` must not pass for `wait:full-unread`.
+full() {
+  local want="$1" desc="$2" got
+  shift 2
+  got=$(lane_full_verdict "$@")
+  if [ "$got" = "$want" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  args: %s\n  want: %s\n  got:  %s\n' "$desc" "$*" "$want" "$got"
+  fi
+}
+MR="merge:ready green=2 total=2"
+full "dispatch:full" "quick checks green, no full check, same repository, never run: dispatch" \
+  "$MR" absent yes none "" 10 1800
+full "$MR" "the full check green on the head: the merge goes ahead unchanged" \
+  "$MR" success yes none "" 10 1800
+full "$MR" "a skipped full check passes, as a skipped required check does" \
+  "$MR" skipped yes none "" 10 1800
+full "skip:full-red" "the full check failed on the head: not merged, not re-dispatched" \
+  "$MR" failed yes none "" 10 1800
+full "wait:full" "the full check running on the head: wait" "$MR" pending yes none "" 10 1800
+full "wait:full" "a full run still moving past the age of its commit is not dropped (age = last movement)" \
+  "$MR" pending yes none "" 1800 1800
+full "drop:budget-exceeded age=1801 budget=1800 full=pending" "a full run silent past the budget is released" \
+  "$MR" pending yes none "" 1801 1800
+full "wait:full" "an unreadable clock never drops a running full check" "$MR" pending yes none "" "" 1800
+full "wait:full dispatched=this-run" "already dispatched for this sha in this run: never twice" \
+  "$MR" absent yes none 1 10 1800
+full "wait:full" "a run queued on the head before its check-run exists counts as existing" \
+  "$MR" absent yes queued "" 10 1800
+full "wait:full" "a run in progress on the head counts as existing" "$MR" absent yes in_progress "" 10 1800
+full "skip:full-no-check" "a run that completed and posted no full check is not dispatched again" \
+  "$MR" absent yes completed "" 10 1800
+full "skip:full-fork" "a fork's head is never dispatched" "$MR" absent no none "" 10 1800
+full "wait:full-unread" "an unread head repository is not a same-repository head" "$MR" absent "" none "" 10 1800
+full "wait:full-unread" "an unread run list is not 'no run'" "$MR" absent yes "" "" 10 1800
+full "wait:full-unread" "an unread full-check state is not absent" "$MR" "" yes none "" 10 1800
+full "wait:full-unread" "an unknown full-check state is not a pass" "$MR" neutral yes none "" 10 1800
+full "wait:pending pending=1" "quick checks still running: nothing dispatched" \
+  "wait:pending pending=1" absent yes none "" 10 1800
+full "skip:red failed=1" "quick checks red: nothing dispatched" "skip:red failed=1" absent yes none "" 10 1800
+full "update:behind behind=2" "a head that must update first is not dispatched (the update moves the sha)" \
+  "update:behind behind=2" absent yes none "" 10 1800
+full "skip:draft" "a draft is not dispatched" "skip:draft" absent yes none "" 10 1800
+full "drop:budget-exceeded age=9 budget=1" "a quick-check drop passes through untouched" \
+  "drop:budget-exceeded age=9 budget=1" absent yes none "" 10 1800
+full "merge:base-fix fixes=1/1" "a merge of any kind is gated, green full check passes it" \
+  "merge:base-fix fixes=1/1" success yes none "" 10 1800
+full "dispatch:full" "a merge of any kind is gated, missing full check dispatches" \
+  "merge:base-fix fixes=1/1" absent yes none "" 10 1800
+# A refused dispatch (the branch predates the full workflow): 422 / 404 update
+# the branch from the base; anything else is asked again.
+refused() {
+  local want="$1" desc="$2" got
+  got=$(lane_full_dispatch_refused "$3")
+  if [ "$got" = "$want" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  err: %s\n  want: %s\n  got:  %s\n' "$desc" "$3" "$want" "$got"
+  fi
+}
+refused "update:behind(full-workflow-missing)" "a 422 — the branch's copy has no workflow_dispatch — updates the branch" \
+  "gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)"
+refused "update:behind(full-workflow-missing)" "a 404 — the branch has no such workflow file — updates the branch" \
+  "gh: Not Found (HTTP 404)"
+refused "wait:full-unread dispatch refused" "a 403 — no actions: write — is not an update" \
+  "gh: Resource not accessible by integration (HTTP 403)"
+refused "wait:full-unread dispatch refused" "a 5xx is not an update" "gh: HTTP 502: Bad Gateway"
+refused "wait:full-unread dispatch refused" "an empty error is not an update" ""
+# The quick checks alone never drop a head whose full run is the only thing
+# outstanding: with every OTHER required check green, pending + missing is 0.
+expect "merge:ready" "quick checks green and old: the in-flight budget does not fire, the full gate decides" \
+  0 "$LB" "$LB" 0 2 2 0 0 0 0 99999 1800
+
 # How many of the ranking a pass may act on. args: strict max acted red.
 batch() {
   local want="$1" desc="$2" got

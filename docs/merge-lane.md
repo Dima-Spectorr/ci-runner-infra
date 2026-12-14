@@ -88,6 +88,9 @@ does not, up to `max-actions` of them, for the reasons under
 | `merge:ready` | green, current with the base — squash it |
 | `update:behind` | green, but the base moved — update it in place, let its own CI re-run |
 | `drop:budget-exceeded` | a required check is still outstanding and nothing on the head has moved for the budget — release it and say so |
+| `dispatch:full` | with `full-check` set: the quick checks are green and the full tier has not run on this head — dispatch it (not an action; see [The full tier at merge time](#the-full-tier-at-merge-time)) |
+| `wait:full` | with `full-check` set: the full tier is running on this head |
+| `skip:full-red` | with `full-check` set: the full tier failed on this head — one comment, and the next push starts over |
 | `wait:*` | the answer is not known yet — leave it alone |
 | `skip:*` | not a candidate |
 
@@ -263,6 +266,10 @@ on:
     # A merge moves the base. If your CI workflow also runs on `push` to the
     # base, its completion re-dispatches the lane here, on a still-warm host.
     # If it does not, add `push: branches: [<base>]` to merge-lane-events.yml.
+    #
+    # LIST THE FULL-TIER WORKFLOW HERE TOO if you set `full-check`: its
+    # completion is what lets the lane merge a head whose full run just went
+    # green. See "The full tier at merge time".
     workflows: [CI, main-health]
     types: [completed]
 
@@ -2332,6 +2339,89 @@ reach the check. One thing is **not verified yet**: whether a rootless container
 on a slot can reach `TURBO_API`. That address is the slot's gateway, and the
 container's network is the runner's default. If the cache cannot be reached,
 turbo builds without it, which is slower but still correct.
+
+### The full tier at merge time
+
+Opt-in, with two inputs: `full-check` (the check-run name, e.g. `ci-full`) and
+`full-workflow` (the workflow file in the caller that posts it, e.g.
+`pr-full.yml`). Both unset is the default and changes nothing. Design and
+measurements: [`ci-full-suite-at-merge.md`](ci-full-suite-at-merge.md) (#1838).
+
+**Why.** A repository that runs its whole suite on every push pays for it on
+red pushes and on pushes that are replaced minutes later. On IntegrateIT
+(2026-12) that was ~90 runner-minutes a push and a p50 of 21 minutes before an
+author heard anything. With `full-check` set, a pull request's pushes run the
+quick tier only, and the lane runs the full tier **once**, when the quick tier
+is already green on the head.
+
+**What the lane does.** `full-check` is one more required check on the head sha
+(invariants A and B hold: only green on that exact sha passes, and missing is
+not passing). It is judged by its own gate rather than counted with the others,
+so a head the lane has not dispatched for yet is not `skip:missing-required`:
+
+| verdict | when | what the lane does |
+|---|---|---|
+| `dispatch:full` | every other required check is green on the head (the verdict would be `merge`), the pull request is not a draft, and no `full-check` run exists on the head sha | `POST repos/{repo}/actions/workflows/{full-workflow}/dispatches` with `ref` = the head branch and `inputs` = `{"pr": "<number>", "head-sha": "<sha>"}` (both strings), using the run's own token |
+| `wait:full` | the `full-check` run on the head is queued or in progress, or a run of `full-workflow` on the head sha is, or this lane run already dispatched for that sha | nothing; its completion wakes the lane |
+| `skip:full-red` | `full-check` failed, was cancelled or timed out on the head | one comment per head sha naming the failed run's URL; the author's next push starts over |
+| `skip:full-fork` | the head branch is in a fork | nothing — a fork's code never runs with this repository's secrets |
+| `skip:full-no-check` | a run of `full-workflow` completed on the head sha and posted no `full-check` | nothing — usually a renamed job; it is not dispatched again |
+| `update:behind(full-workflow-missing)` | the dispatch was refused with a 422 or 404: `workflow_dispatch` reads the workflow file **at the dispatched ref**, so a branch cut before the caller added `full-workflow` (422 "does not have 'workflow_dispatch' trigger", or 404 when the file is absent) cannot run it — measured on IntegrateIT 2026-12-14, after `pr-full.yml` landed on main | the ordinary update: the branch is updated from the base, its quick CI re-runs on a head that has the workflow, and the next pass dispatches there. Not counted as a dispatched run, and the pass goes on. A fork stays `skip:full-fork` |
+| `wait:full-unread` | a read the gate needed failed, or the dispatch was refused for another reason (a 403 from a caller without `actions: write`, a 5xx) | asked again on the next pass; the refusal is a warning naming the cause |
+
+A green `full-check` with everything else green is the ordinary `merge:ready`.
+
+- **A dispatch is not an action.** It happens in the walk, `dispatch:full` is
+  never ranked, and it spends none of `max-actions`: a pass that dispatches
+  three full runs still merges what is ready.
+- **Once per head sha.** The lane remembers each sha it dispatched for, for the
+  rest of its run; across runs it reads the newest run of `full-workflow` on
+  the head sha first, and a queued or running one is a wait.
+- **A head that must update first is not dispatched** (`update:behind` on a
+  strict base): the update moves the sha and the full run would be thrown away.
+- **The in-flight budget counts the full run as activity.** The clock is the
+  newest movement of any check on the head, so a full run whose shards are
+  still starting and finishing is never dropped. With every other required
+  check green, `lane_verdict`'s budget cannot fire at all; only a full run that
+  nothing has moved on for `inflight-budget-seconds` is released, as
+  `drop:budget-exceeded … full=pending`, like any stuck required check.
+- **A halted lane dispatches nothing.** The base-health halt stops the walk, so
+  full runs start when the base answers again.
+
+**What the caller provides.**
+
+1. A workflow (`full-workflow`) that runs the full tier and posts a check-run
+   named exactly `full-check`, with a `workflow_dispatch` trigger declaring
+   string inputs `pr` and `head-sha`. GitHub refuses (422) a dispatch with an
+   input the workflow does not declare.
+2. `actions: write` on the job that calls `merge-lane.yml` (already required for
+   the base-health dispatch and the recovery).
+3. **Its `name:` in the `workflow_run.workflows` list of the `merge-lane.yml`
+   caller**, so the completion of the full run wakes the lane. A
+   `workflow_dispatch` started by the run's own token does start a run, and that
+   run's completion is heard by `workflow_run` like any other — the recovery job
+   relies on the same rule. Leave it out and the lane still merges, on the next
+   CI completion or the daily backstop, but not when the full run finishes:
+
+   ```yaml
+   on:
+     workflow_run:
+       workflows: [CI, main-health, CI full]   # CI full = the full workflow's name:
+       types: [completed]
+   jobs:
+     lane:
+       # the release that ships full-check (pin by sha, as above)
+       uses: Dima-Spectorr/ci-runner-infra/.github/workflows/merge-lane.yml@d8d1e6d8be794657066a8d32a0327b62172ea299 # v5.77.0
+       with:
+         required-checks: |
+           ci
+         full-check: ci-full
+         full-workflow: pr-full.yml
+   ```
+4. `full-check` added to the branch ruleset **last** — after the lane has
+   dispatched and merged on it — and removed from the ruleset **first** on a
+   rollback. Listing it in `required-checks` as well is harmless: the lane takes
+   it out of that list and judges it with the gate.
 
 ### Older pool images do not ship `gh`
 
