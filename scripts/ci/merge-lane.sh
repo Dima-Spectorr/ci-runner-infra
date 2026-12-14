@@ -70,15 +70,27 @@ FULL_CHECK="${FULL_CHECK:-}"
 FULL_WORKFLOW="${FULL_WORKFLOW:-}"
 if [ -n "$FULL_CHECK" ] && ! [[ "$FULL_WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
   echo "::error::full-check is '$FULL_CHECK' but full-workflow '$FULL_WORKFLOW' is not a workflow file name in .github/workflows — the lane cannot run the full tier, and will not merge without it"
+  exit 1
 fi
 # The full tier, batched (`full-batch-max`, #1840). 0, the default, is the
 # per-PR full run of #1839 byte for byte: no branch, no extra read. See
-# `lane_full_batch_step`.
+# `lane_full_batch_step`. Set without `full-check` it is a warning, never a
+# stopped lane: batching is simply off.
 FULL_BATCH_MAX="$(lane_full_batch_max "${FULL_BATCH_MAX:-}")"
 if [ "$FULL_BATCH_MAX" -gt 0 ] && [ -z "$FULL_CHECK" ]; then
   echo "::warning::lane: full-batch-max is $FULL_BATCH_MAX but full-check is empty — there is no full tier to batch, so nothing is batched"
   FULL_BATCH_MAX=0
-  exit 1
+fi
+# Who a batch must come from (#1840, F1). Measured 2026-12-14: a dispatch made
+# with a lane job's own token shows `triggering_actor` github-actions[bot]
+# (IntegrateIT run 48585050150), and a merges-API commit made by the merge App
+# is authored by the-merge-app[bot] (probe on ci-runner-infra). The App's login
+# is read from the lane's own token, never assumed (`lane_full_batch_load`).
+FULL_BATCH_DISPATCH_ACTOR="${FULL_BATCH_DISPATCH_ACTOR:-github-actions[bot]}"
+FULL_BATCH_APP_LOGIN="${MERGE_APP_SLUG:+$MERGE_APP_SLUG[bot]}"
+if [ "$FULL_BATCH_MAX" -gt 0 ] && [ -z "$FULL_BATCH_APP_LOGIN" ]; then
+  echo "::warning::lane: full-batch-max is $FULL_BATCH_MAX but the merge App's slug is unknown, so no batch could be proven the lane's — nothing is batched"
+  FULL_BATCH_MAX=0
 fi
 # Named environment variables the check's container is handed
 # (`merged-result-env-passthrough`), vetted once, here. Refusals are logged.
@@ -2307,33 +2319,56 @@ lane_full_batch_load() {
   if ! refs="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/git/matching-refs/heads/lane/batch-" \
     --jq '.[] | (.ref | sub("^refs/heads/"; "")) + " " + .object.sha' 2>/dev/null)" \
     || ! runs="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/actions/workflows/$FULL_WORKFLOW/runs?event=workflow_dispatch&per_page=100" \
-      --jq '.workflow_runs[] | select(.head_branch | startswith("lane/batch-")) | [.head_branch, .head_sha, .status, (.conclusion // "-"), .html_url] | join(" ")' 2>/dev/null)"; then
+      --jq '.workflow_runs[] | select(.head_branch | startswith("lane/batch-")) | [.head_branch, .head_sha, .status, (.conclusion // "-"), .html_url, (.triggering_actor.login // "-")] | join(" ")' 2>/dev/null)"; then
     LANE_BATCH_UNREAD=1
     echo "lane: cannot read the lane/batch-* branches or the runs of $FULL_WORKFLOW on them — nothing is batched this pass"
     return 0
   fi
   now="$(date -u +%s)"
+  local author actor wf_tip wf_base prov wfpath=".github/workflows/$FULL_WORKFLOW"
   while read -r branch tip; do
     [ -n "$branch" ] || continue
-    if ! read="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/commits/$tip" --jq '.commit.committer.date, .commit.message' 2>/dev/null)"; then
+    # A name the lane never makes is never touched — not read, not deleted.
+    if ! lane_batch_branch_name "$branch"; then
+      echo "lane: '$branch' is not a batch branch name the lane makes — left alone"
+      continue
+    fi
+    if ! read="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/commits/$tip" --jq '.commit.committer.date, (.author.login // "-"), .commit.message' 2>/dev/null)"; then
       LANE_BATCH_UNREAD=1
       echo "lane: cannot read the tip of $branch — nothing is batched this pass"
       return 0
     fi
-    date="${read%%$'\n'*}" msg="${read#*$'\n'}"
+    date="${read%%$'\n'*}" read="${read#*$'\n'}"
+    author="${read%%$'\n'*}" msg="${read#*$'\n'}"
     if ! man="$(lane_batch_manifest "$msg")"; then
       echo "lane: $branch carries no batch manifest — deleted as not the lane's"
       LANE_BATCH_DELETE+=("$branch")
       continue
     fi
     # The NEWEST run on this branch AT THIS TIP. The list is newest first.
-    line="$(awk -v b="$branch" -v s="$tip" '$1 == b && $2 == s { print $3, $4, $5; exit }' <<<"$runs")"
+    line="$(awk -v b="$branch" -v s="$tip" '$1 == b && $2 == s { print $3, $4, $5, $6; exit }' <<<"$runs")"
+    actor=-
     if [ -n "$line" ]; then
-      read -r status conclusion url <<<"$line"
+      read -r status conclusion url actor <<<"$line"
     else
       age=$((now - $(date -u -d "$date" +%s 2>/dev/null || echo "$now")))
       status=none conclusion=- url=-
       [ "$age" -le "$FULL_BATCH_DISPATCH_GRACE" ] || status=none-stale
+    fi
+    # PROVENANCE (F1), before anything is believed about a finished batch: the
+    # tip was written by the merge App, the run was started by the lane's own
+    # dispatch identity, and the full workflow at the tip is the one at the
+    # base — a batch that changed what `full-check` means vouches for nothing.
+    wf_tip=- wf_base=-
+    if [ "$status" = completed ]; then
+      wf_tip="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/contents/$wfpath?ref=$tip" --jq '.sha' 2>/dev/null)" || wf_tip=''
+      wf_base="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/contents/$wfpath?ref=${man%% *}" --jq '.sha' 2>/dev/null)" || wf_base=''
+    fi
+    prov="$(lane_batch_provenance "$author" "$FULL_BATCH_APP_LOGIN" "$status" "$actor" "$FULL_BATCH_DISPATCH_ACTOR" "$wf_tip" "$wf_base")"
+    if [ "$prov" != ok ]; then
+      echo "::warning::lane: $branch is not trusted as the lane's batch (${prov#refuse:}) — nothing is vouched or charged from it; deleted"
+      LANE_BATCH_DELETE+=("$branch")
+      continue
     fi
     LANE_BATCHES+=("$branch $tip $status $conclusion $url $man")
     read -r _ _ _ m <<<"$man"
@@ -2377,11 +2412,28 @@ lane_full_batch_build() {
     return 1
   fi
   tip="$base"
+  # The full workflow as the base has it. A head that changes it is batched
+  # alone (F3): the batch would otherwise run — and vouch with — a full tier
+  # its own member wrote. Unreadable is "changed".
+  local wf_base wf_now wfpath=".github/workflows/$FULL_WORKFLOW"
+  wf_base="$(gh api "repos/$R/contents/$wfpath?ref=$base" --jq '.sha' 2>/dev/null)" || wf_base=''
   for c in "$@"; do
     IFS=: read -r num sha ref <<<"$c"
     if out="$(gh api -X POST "repos/$R/merges" -f base="$branch" -f head="$sha" \
       -f commit_message="$(printf 'merge-lane batch: #%s %s\n\n%s' "$num" "$sha" "$(lane_batch_manifest_line "$base" "$attempt" "$root" "${members:+$members,}$num:$sha")")" \
       --jq '.sha // ""' 2>&1)" && [[ "$out" =~ ^[0-9a-f]{40}$ ]]; then
+      wf_now="$(gh api "repos/$R/contents/$wfpath?ref=$out" --jq '.sha' 2>/dev/null)" || wf_now=''
+      if [ -z "$wf_base" ] || [ "$wf_now" != "$wf_base" ]; then
+        echo "lane: #$num changes $wfpath (or it could not be read) — taken back out of $branch; it runs $FULL_WORKFLOW alone"
+        alone+=("$c")
+        if ! gh api -X PATCH "repos/$R/git/refs/heads/$branch" -f sha="$tip" -F force=true --silent 2>/dev/null; then
+          echo "::warning::lane: could not reset $branch after taking #$num out — the batch is abandoned; its heads run alone"
+          LANE_BATCH_DELETE+=("$branch")
+          for c in "${in[@]}" "${alone[@]}"; do IFS=: read -r num sha ref <<<"$c"; lane_full_dispatch_one "$num" "$sha" "$ref"; done
+          return 1
+        fi
+        continue
+      fi
       tip="$out"
       members="${members:+$members,}$num:$sha"
       in+=("$c")
@@ -2565,6 +2617,7 @@ lane_full_batch_step() {
     [ "$st" -lt "$FULL_BATCH_DELETE_MAX" ] || { echo "lane: $(( ${#LANE_BATCH_DELETE[@]} - st )) finished batch branch(es) left for the next pass"; break; }
     st=$((st + 1))
     if [ "$DRY_RUN" = "true" ]; then echo "lane: dry-run — would delete $branch"; continue; fi
+    lane_batch_branch_name "$branch" || { echo "lane: refusing to delete '$branch' — not a batch branch name the lane makes"; continue; }
     gh api -X DELETE "repos/$R/git/refs/heads/$branch" --silent 2>/dev/null || echo "lane: could not delete $branch — tried again next pass"
   done
   return 0

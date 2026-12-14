@@ -1774,6 +1774,14 @@ hands_the_full_tier_inputs_through() {
   matches "$code" '^          FULL_CHECK: \$\{\{ inputs\.full-check \}\}$' || return 1
   matches "$code" '^          FULL_WORKFLOW: \$\{\{ inputs\.full-workflow \}\}$'
 }
+# F2 (#1840 review): an unusable full-workflow stops the lane, as #1839 did; a
+# full-batch-max without a full-check only turns batching off.
+full_tier_config_guards() {
+  local code
+  code=$(code_of "$1")
+  printf '%s\n' "$code" | grep -A1 '^  echo "::error::full-check is ' | grep -cx '  exit 1' >/dev/null || return 1
+  ! printf '%s\n' "$code" | sed -n '/^if \[ "\$FULL_BATCH_MAX" -gt 0 \] && \[ -z "\$FULL_CHECK" \]; then$/,/^fi$/p' | grep -c 'exit' >/dev/null
+}
 hands_the_full_batch_max_through() {
   local code
   code=$(code_of "$1")
@@ -2313,6 +2321,7 @@ check reads_the_full_check_with_the_required_ones "$DRIVER" "the full-check's st
 check never_counts_the_full_check_as_required "$DRIVER" "the full-check is counted as a required check, so it is missing until dispatched and never dispatched (#1839)"
 check hands_the_full_tier_inputs_through "$CALLEE" "the callee does not hand full-check / full-workflow to the driver (#1839)"
 check hands_the_full_batch_max_through "$CALLEE" "the callee does not hand full-batch-max to the driver, or it is not off by default (#1840)"
+check full_tier_config_guards "$DRIVER" "an unusable full-workflow no longer stops the lane, or full-batch-max without full-check stops it (#1840 F2)"
 check dispatches_only_from_the_deciding_walk "$DRIVER" "a fetch job can dispatch, so one pass starts the workflow once per job"
 check dispatches_with_the_run_token "$DRIVER" "the base-health dispatch does not use the run's own token"
 check dispatches_once_a_pass "$DRIVER" "the one-dispatch-a-pass marker is never cleared, so a red base dispatches once a run"
@@ -2725,6 +2734,10 @@ mutate "the callee drops full-batch-max" "$CALLEE" \
   '/^          FULL_BATCH_MAX: /d' hands_the_full_batch_max_through
 mutate "full-batch-max defaults on" "$CALLEE" \
   '/^      full-batch-max:$/,/^        type: number$/s/^        default: 0$/        default: 4/' hands_the_full_batch_max_through
+mutate "an unusable full-workflow only logs" "$DRIVER" \
+  '/^  echo "::error::full-check is /{n;d;}' full_tier_config_guards
+mutate "full-batch-max without full-check kills the lane" "$DRIVER" \
+  's/^  FULL_BATCH_MAX=0$/  FULL_BATCH_MAX=0; exit 1/' full_tier_config_guards
 mutate "a fetch job may dispatch" "$DRIVER" \
   '/^  \[ "\$LANE_WALK_ROLE" = decide \] || return 0$/d' dispatches_only_from_the_deciding_walk
 mutate "the dispatch acts as the App" "$DRIVER" \
@@ -4670,14 +4683,15 @@ behavioural_full_batch_cases() {
   local R="owner/repo" GH_TOKEN=app-token FULL_CHECK=ci-full FULL_WORKFLOW=pr-full.yml BUDGET=1800 LANE_BASE=main
   local GITHUB_RUN_ID=55 LANE_PASS_NO=1 LANE_PASS_BASE LANE_WALK_ROLE=decide DRY_RUN=false LANE_RERUN_TOKEN=run-token
   local FULL_BATCH_MAX=4 FULL_BATCH_DISPATCH_GRACE=600 FULL_BATCH_DELETE_MAX=10 LANE_FULL_VERDICT
+  local FULL_BATCH_APP_LOGIN='the-merge-app[bot]' FULL_BATCH_DISPATCH_ACTOR='github-actions[bot]' LIVE_ACTOR LIVE_AUTHOR
   local -A LANE_FULL_DISPATCHED=() LANE_BATCH_MEMBER=()
   local LANE_BATCH_LOADED_PASS='' LANE_BATCH_UNREAD='' LANE_BATCH_SEQ=0 LANE_BATCH_MERGED=0
   local -a LANE_BATCHES=() LANE_BATCH_NEXT=() LANE_BATCH_DELETE=()
   eval "$(sed -n "/^lane_full_batch_load() {/,/^}/p; /^lane_full_dispatch_one() {/,/^}/p; /^lane_full_batch_build() {/,/^}/p; /^lane_full_batch_check() {/,/^}/p; /^lane_full_batch_step() {/,/^}/p; /^lane_full_gate() {/,/^}/p; /^lane_full_bucket() {/,/^}/p; /^lane_comment_full_red_once() {/,/^}/p; /^full_red_marker() /p" "$driver")"
-  eval "$(sed -n "/^lane_full_verdict() {/,/^}/p; /^lane_full_dispatch_refused() {/,/^}/p; /^lane_batch_manifest_line() {/,/^}/p; /^lane_batch_manifest() {/,/^}/p; /^lane_batch_select() {/,/^}/p; /^lane_batch_split() {/,/^}/p; /^lane_batch_chain() {/,/^}/p; /^lane_batch_verdict() {/,/^}/p; /^LANE_FULL_BATCH_SPLIT_DEPTH=/p" "$decision")"
+  eval "$(sed -n "/^lane_full_verdict() {/,/^}/p; /^lane_full_dispatch_refused() {/,/^}/p; /^lane_batch_manifest_line() {/,/^}/p; /^lane_batch_manifest() {/,/^}/p; /^lane_batch_select() {/,/^}/p; /^lane_batch_split() {/,/^}/p; /^lane_batch_chain() {/,/^}/p; /^lane_batch_verdict() {/,/^}/p; /^lane_batch_branch_name() {/,/^}/p; /^lane_batch_provenance() {/,/^}/p; /^LANE_FULL_BATCH_SPLIT_DEPTH=/p" "$decision")"
   local f
   for f in lane_full_batch_load lane_full_dispatch_one lane_full_batch_build lane_full_batch_check lane_full_batch_step \
-    lane_full_gate lane_batch_manifest lane_batch_select lane_batch_split lane_batch_chain lane_batch_verdict; do
+    lane_full_gate lane_batch_manifest lane_batch_select lane_batch_split lane_batch_chain lane_batch_verdict lane_batch_branch_name lane_batch_provenance; do
     if ! declare -F "$f" >/dev/null 2>&1; then
       echo "FAIL batch-lifted — $f could not be lifted, so no batch case ran"
       rm -rf "$fix"
@@ -4703,6 +4717,11 @@ behavioural_full_batch_cases() {
       *'/dispatches'*) [ ! -f "$fix/refuse" ] || { cat "$fix/refuse"; return 1; } ;;
       *'-X POST repos/owner/repo/check-runs'*) [ ! -f "$fix/checks-refused" ] || { echo "gh: Resource not accessible by integration (HTTP 403)"; return 1; } ;;
       *'-X DELETE'*) : ;;
+      *'-X PATCH repos/owner/repo/git/refs'*) : ;;
+      *'repos/owner/repo/contents/.github/workflows/pr-full.yml?ref='*)
+        s="${a#*?ref=}" s="${s%% *}"
+        if [ -f "$fix/wf-$s" ]; then cat "$fix/wf-$s"; else echo wfblob; fi
+        ;;
       *'repos/owner/repo/compare/'*) cat "$fix/behind" ;;
       *'/issues/'*'/comments?per_page'*) : ;;
       *'/issues/'*'/comments'*) printf '%s\n' "$a" | tr '\n' ' ' >>"$fix/posted" ;;
@@ -4749,6 +4768,7 @@ behavioural_full_batch_cases() {
     echo "$E9" >"$fix/mcs-9"
     LANE_PASS_BASE="$B0" LANE_BATCH_LOADED_PASS='' LANE_BATCH_SEQ=0 DRY_RUN=false
     LANE_FULL_DISPATCHED=() LANE_BATCH_NEXT=()
+    LIVE_ACTOR='' LIVE_AUTHOR=''
   }
   # _live <branch> <status> <conclusion> <attempt> <members> [date] — a batch
   # branch whose tip carries the manifest, and its run.
@@ -4756,8 +4776,8 @@ behavioural_full_batch_cases() {
     local br="$1" st="$2" co="$3" at="$4" mem="$5" dt="${6:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" tipsha
     tipsha=$(printf 'e%.0s' {1..40})
     printf '%s %s\n' "$br" "$tipsha" >>"$fix/refs"
-    [ "$st" = none ] || printf '%s %s %s %s https://github.com/owner/repo/actions/runs/42\n' "$br" "$tipsha" "$st" "$co" >>"$fix/runs"
-    printf '%s\nmerge-lane batch: #9\n\n%s\n' "$dt" "$(lane_batch_manifest_line "$B0" "$at" 1-1 "$mem")" >"$fix/commit-$tipsha"
+    [ "$st" = none ] || printf '%s %s %s %s https://github.com/owner/repo/actions/runs/42 %s\n' "$br" "$tipsha" "$st" "$co" "${LIVE_ACTOR:-github-actions[bot]}" >>"$fix/runs"
+    printf '%s\n%s\nmerge-lane batch: #9\n\n%s\n' "$dt" "${LIVE_AUTHOR:-the-merge-app[bot]}" "$(lane_batch_manifest_line "$B0" "$at" 1-1 "$mem")" >"$fix/commit-$tipsha"
   }
   _has() { grep -qxF -- "$1" "$fix/calls"; }
   _lacks() { ! grep -qF -- "$1" "$fix/calls"; }
@@ -4902,6 +4922,44 @@ behavioural_full_batch_cases() {
   lane_full_batch_step 4 >"$fix/out" 2>&1
   _c batch-dry "a dry run must write nothing" bash -c '! grep -qE "POST|DELETE|^merge" "$1"' _ "$fix/calls"
 
+  # --- provenance (security review F1/F5/F6): only the lane's own batch counts
+  _reset
+  LIVE_AUTHOR='someone[bot]'
+  _live lane/batch-1-1-1 completed success 1 "7:$SA,9:$SB"
+  lane_full_batch_step 4 >"$fix/out" 2>&1
+  _c batch-forged-author "a green batch whose tip the merge App did not write must vouch and merge nothing" \
+    bash -c '! grep -qE "check-runs|^merge" "$1"' _ "$fix/calls"
+  _reset
+  LIVE_ACTOR='Dima-Spectorr'
+  _live lane/batch-1-1-1 completed success 1 "7:$SA,9:$SB"
+  lane_full_batch_step 4 >"$fix/out" 2>&1
+  _c batch-forged-actor "a green run the lane did not dispatch must vouch and merge nothing" \
+    bash -c '! grep -qE "check-runs|^merge" "$1"' _ "$fix/calls"
+  _reset
+  LIVE_AUTHOR='someone[bot]'
+  _live lane/batch-1-2-1 completed failure 2 "9:$SB"
+  lane_full_batch_step 4 >"$fix/out" 2>&1
+  _c batch-forged-red "a forged one-member red must not post a failing full-check" bash -c '! grep -q "check-runs" "$1"' _ "$fix/calls"
+  _reset
+  _live lane/batch-1-1-1 completed success 1 "7:$SA,9:$SB"
+  echo otherblob >"$fix/wf-$TIP"
+  lane_full_batch_step 4 >"$fix/out" 2>&1
+  _c batch-wf-changed "a batch whose full workflow differs from the base's must vouch and merge nothing" \
+    bash -c '! grep -qE "check-runs|^merge" "$1"' _ "$fix/calls"
+  _reset
+  echo otherblob >"$fix/wf-$E9"
+  LANE_BATCH_NEXT=("7:$SA:feat-7" "9:$SB:feat-9")
+  lane_full_batch_step 4 >"$fix/out" 2>&1
+  _c batch-wf-member-reset "a head that changes the full workflow must be taken back out of the batch" \
+    _has "app-token api -X PATCH repos/owner/repo/git/refs/heads/lane/batch-55-1-1 -f sha=$E7 -F force=true --silent"
+  _c batch-wf-member-alone "a head that changes the full workflow must run alone, and the batch without it" \
+    bash -c 'grep -q "ref=feat-9 -f inputs\[pr\]=9 " "$1" && grep -q "inputs\[members\]=7:$2 " "$1"' _ "$fix/calls" "$SA"
+  _reset
+  printf 'lane/batch-evil %s\n' "$TIP" >"$fix/refs"
+  lane_full_batch_step 4 >"$fix/out" 2>&1
+  _c batch-bad-name "a branch under the prefix the lane never names must not be read or deleted" \
+    bash -c '! grep -qE "DELETE|commits/" "$1"' _ "$fix/calls"
+
   # --- the gate: a member waits on its batch, a ready head joins the next
   _reset
   _live lane/batch-1-1-1 in_progress - 1 "7:$SA"
@@ -4998,6 +5056,20 @@ batch_mutant "a dry run deletes branches" "$DRIVER" \
   's@if \[ "\$DRY_RUN" = "true" \]; then echo "lane: dry-run — would delete \$branch"; continue; fi@:@' batch-dry
 batch_mutant "a batch member is dispatched alone again" "$DRIVER" \
   's@elif \[ "\${LANE_BATCH_MEMBER\[\$num\]:-}" != "" \]@elif false@' batch-gate-member
+batch_mutant "the tip's author is not checked" "$DECISION" \
+  's@  if \[ -z "\$app" \] || \[ "\$author" != "\$app" \]; then$@  if false; then@' batch-forged-author
+batch_mutant "the run's actor is not checked" "$DECISION" \
+  's@      if \[ -z "\$want" \] || \[ "\$actor" != "\$want" \]; then$@      if false; then@' batch-forged-actor
+batch_mutant "an untrusted batch is believed" "$DRIVER" \
+  's@^    if \[ "\$prov" != ok \]; then$@    if false; then@' batch-forged-red
+batch_mutant "the full workflow blob is not compared" "$DECISION" \
+  's@|| \[ "\$wf_tip" != "\$wf_base" \]; then$@; then@' batch-wf-changed
+batch_mutant "a member changing the full workflow stays in the batch" "$DRIVER" \
+  's@^      if \[ -z "\$wf_base" \] || \[ "\$wf_now" != "\$wf_base" \]; then$@      if false; then@' batch-wf-member-alone
+batch_mutant "a member taken out is not reset off the branch" "$DRIVER" \
+  's@if ! gh api -X PATCH "repos/\$R/git/refs/heads/\$branch" -f sha="\$tip" -F force=true --silent 2>/dev/null; then@if false; then@' batch-wf-member-reset
+batch_mutant "any name under the prefix is read as a batch" "$DECISION" \
+  's@^  \[\[ "\${1:-}" =~ \^lane/batch-\[0-9\]+-\[0-9\]+-\[0-9\]+\$ \]\]$@  true@' batch-bad-name
 batch_mutant "the gate dispatches per PR with batching on" "$DRIVER" \
   's@^  if \[ "\$plan" = dispatch:full \] && \[ "\${FULL_BATCH_MAX:-0}" -gt 0 \]; then$@  if false; then@' batch-gate-next
 

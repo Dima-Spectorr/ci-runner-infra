@@ -891,6 +891,9 @@ jobs:
           FULL_CHECK: ${{ inputs.full-check }}
           FULL_WORKFLOW: ${{ inputs.full-workflow }}
           FULL_BATCH_MAX: ${{ inputs.full-batch-max }}
+          # The App the token above belongs to: a batch tip must be authored
+          # by `<slug>[bot]` before the lane believes it (#1840).
+          MERGE_APP_SLUG: ${{ steps.token.outputs.app-slug }}
           PRIORITY_PREFIX: ${{ inputs.priority-label-prefix }}
           BASE_HEALTH_GRACE: ${{ inputs.base-health-grace-seconds }}
           BASE_HEALTH_MAX_STALENESS: ${{ inputs.base-health-max-staleness-seconds }}

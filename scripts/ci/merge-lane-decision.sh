@@ -765,6 +765,51 @@ lane_batch_manifest() {
   echo "$base $attempt $root $members"
 }
 
+# lane_batch_branch_name <name> — 0 only for a name the lane makes:
+# `lane/batch-<run>-<attempt>-<seq>`, all three numbers. Anything else listed
+# under the prefix is never read as a batch and never deleted (F6).
+lane_batch_branch_name() {
+  [[ "${1:-}" =~ ^lane/batch-[0-9]+-[0-9]+-[0-9]+$ ]]
+}
+
+# lane_batch_provenance <tip-author> <app-login> <status> <run-actor>
+#                       <dispatch-actor> <workflow-blob-at-tip> <at-base>
+#
+# Is this batch the lane's own? (#1840, security review F1/F5.) Measured
+# 2026-12-14: a merges-API commit the merge App makes is authored by
+# `<app-slug>[bot]` (committer web-flow, verified); a dispatch made with a lane
+# job's own token has `triggering_actor` github-actions[bot]. So:
+#   - the tip's author is the merge App (an empty <app-login> trusts nothing);
+#   - a run that exists was triggered by <dispatch-actor> (a human re-run is a
+#     different actor, and is rebuilt rather than believed);
+#   - a COMPLETED run's full workflow at the tip is byte-identical (same blob)
+#     to the one at the base, read: a batch whose members changed what
+#     `full-check` runs can neither vouch nor charge a red.
+# Prints `ok` or `refuse:<why>`. Fails closed: anything unread refuses.
+lane_batch_provenance() {
+  local author="${1:-}" app="${2:-}" status="${3:-}" actor="${4:-}" want="${5:-}" wf_tip="${6:-}" wf_base="${7:-}"
+  if [ -z "$app" ] || [ "$author" != "$app" ]; then
+    echo "refuse:its tip is authored by '${author:-unread}', not the merge App '${app:-unknown}'"
+    return 0
+  fi
+  case "$status" in
+    none | none-stale) ;;
+    *)
+      if [ -z "$want" ] || [ "$actor" != "$want" ]; then
+        echo "refuse:its run was triggered by '${actor:-unread}', not the lane's '$want'"
+        return 0
+      fi
+      ;;
+  esac
+  if [ "$status" = completed ]; then
+    if [ -z "$wf_tip" ] || [ -z "$wf_base" ] || [ "$wf_tip" = - ] || [ "$wf_tip" != "$wf_base" ]; then
+      echo "refuse:the full workflow at its tip (${wf_tip:-unread}) is not the one at its base (${wf_base:-unread})"
+      return 0
+    fi
+  fi
+  echo ok
+}
+
 # lane_batch_select <max> <candidate>... — which ready pull requests form the
 # next batch: up to <max>, OLDEST FIRST (lowest number), each `<pr>:<sha>:<ref>`.
 # Prints one per line. Fewer than two is not a batch — a lone pull request runs

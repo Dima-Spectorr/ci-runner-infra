@@ -75,8 +75,8 @@ change is the last rollout step and the first rollback step.
   dispatched. The full workflow keeps the permissions the PR's own run has
   today (`contents: read`, `id-token: write` on the test shards); no new secret.
 - Posting `ci-full` on a head sha (Phase 2, #1840) uses the merge App's token,
-  which needs `Checks: Read & write` — a permission change each installation
-  must accept. The run's own token was rejected: it would need `checks: write`
+  which needs `Checks: Read & write`. `the-merge-app`'s installation already
+  holds it (measured 2026-12-14 with a minted token). The run's own token was rejected: it would need `checks: write`
   on the reusable lane job, and a callee asking for more than its caller grants
   fails at startup for every consumer that has not edited its caller. So the
   required `ci-full` must not be pinned to one integration (per-PR runs post it
@@ -86,7 +86,11 @@ change is the last rollout step and the first rollback step.
   workflow whose `head_branch` is a `lane/batch-*` branch and whose `head_sha`
   is that branch's tip carrying the lane's manifest, and only for a member whose
   head that tip contains (`compare` `behind_by == 0`). Base or head moved → no
-  vouch. Details: merge-lane.md, "Batching the full tier".
+  vouch. Before any vouch or red charge, the batch must prove it is the
+  lane's: tip authored by the merge App, run triggered by
+  `github-actions[bot]`, and the full workflow's blob unchanged from the base.
+  A member that changes the full workflow runs alone. Branch-prefix ruleset:
+  #1845. Details: merge-lane.md, "Batching the full tier".
 
 ## What this changes for a developer — honest numbers
 

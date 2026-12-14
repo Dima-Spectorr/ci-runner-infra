@@ -2494,8 +2494,10 @@ decisions are pure functions in `merge-lane-decision.sh`):
 **Tokens.** The batch branch and its merges: the merge App (it already updates
 branches; `Contents: write`). The dispatch: the run's own token (`actions:
 write`). The `full-check` vouch: **the merge App, which needs `Checks: Read &
-write`**, accepted on each installation; a refusal is a warning and nothing
-merges. Not the run's own token: that needs `checks: write` on the lane job, and
+write`** — measured 2026-12-14 with a token minted for `the-merge-app` on
+ci-runner-infra: the installation already holds `checks: write`, and a
+check-run POST succeeded (`app.slug` = `the-merge-app`). A refusal on any other
+installation is a warning and nothing merges. Not the run's own token: that needs `checks: write` on the lane job, and
 a reusable workflow that asks for a permission its caller did not grant fails at
 startup — IntegrateIT's caller grants `contents: read` and `actions: write`
 only, so the request would break every consumer until each one edits its caller.
@@ -2509,10 +2511,42 @@ one code path posts a green one: a **completed, successful** run of
 `lane/batch-*` branch and whose `head_sha` is that branch's tip, which carries
 the lane's manifest — and a member is vouched only if that tip **contains** its
 head (`compare/<head>...<tip>` `behind_by == 0`), so a manifest naming a head the
-tested tree does not hold vouches for nothing. Anyone who can push a
-`lane/batch-*` branch can already push any branch; protect the prefix with a
-ruleset (only the merge App may create or update `lane/batch-*`) where that
-matters.
+tested tree does not hold vouches for nothing.
+
+**Provenance — a batch is the lane's before anything is believed about it**
+(`lane_batch_provenance`, security review of #1844). Each pass, before it
+vouches for a green batch **or charges a red one** (a forged one-member red
+must not post a failing `full-check` on someone's head):
+
+- the branch name is exactly `lane/batch-<n>-<n>-<n>`; any other name under the
+  prefix is never read and never deleted;
+- the tip commit is **authored by the merge App** — measured: a merges-API
+  commit made with the App's token is authored by `the-merge-app[bot]`
+  (committer `web-flow`, signature verified). The login is
+  `<app-slug>[bot]`, from `create-github-app-token`'s `app-slug` output; with
+  no slug, batching is off;
+- the run's `triggering_actor` is **`github-actions[bot]`**, the identity a
+  dispatch made with a lane job's own token shows (measured: IntegrateIT run
+  48585050150, dispatched by the lane's recover job). A human re-run of a batch
+  is a different actor, so that batch is deleted and rebuilt rather than
+  believed;
+- the blob of `.github/workflows/<full-workflow>` at the tip equals the one at
+  `base-sha`. A candidate whose merge changes that file is taken back out of
+  the batch (the branch is reset to the tip before it) and runs the per-PR full
+  run alone: a batch must not run, and vouch with, a full tier its own member
+  wrote.
+
+A batch that fails any of these is deleted with a warning. The remaining gap:
+anyone with push access can create a `lane/batch-*` branch, though not one
+authored by the App. A ruleset restricting the prefix to the merge App is
+tracked as #1845.
+
+**A member that is vouched and then refused keeps its green `full-check`.** If
+the merge call after the vouch is refused (a label removed, a draft flipped, a
+transient error), the check-run stays on that head, and a later pass may merge
+it on that check alone. That is Phase 1's rule: a head with a green
+`full-check` merges. Here the check was earned on the combined result with
+the base the batch was built on.
 
 **The consumer contract — what `full-workflow` must do in batch mode.**
 
@@ -2536,10 +2570,22 @@ matters.
 4. Keep `pr-full`'s run-level `concurrency` per run (never cancel a batch run
    from outside). Push-triggered workflows should ignore `lane/batch-*`
    (`branches-ignore`): the merge App's merges onto the branch are pushes.
+5. **Never interpolate `${{ inputs.members }}` or `${{ inputs.base-sha }}`
+   (or `pr`/`head-sha`) into a `run:` script.** Pass them through `env:` and
+   validate them in the script (`members` matches
+   `^[0-9]+:[0-9a-f]{40}(,[0-9]+:[0-9a-f]{40})*$`, `base-sha` is 40 hex). Anyone
+   who can dispatch the workflow chooses these strings.
+6. **OIDC.** A batch run's OIDC subject is `repo:<owner>/<repo>:ref:refs/heads/lane/batch-…`,
+   not a pull request branch. Check every cloud federation condition the full
+   tier relies on (workload identity provider attribute conditions, role trust
+   policies): one that admits only `refs/pull/*` or named branches refuses the
+   batch run, and one that admits `refs/heads/*` admits it — decide which you
+   intend.
 
 **Caller wiring.** `full-batch-max: 4` (the spec's 4–6) beside `full-check` and
-`full-workflow`; the merge App granted `Checks: Read & write` and the
-installation accepted first. Set it back to `0` to roll back.
+`full-workflow`. The merge App needs `Checks: Read & write` on the installation;
+`the-merge-app`'s installation already has it (measured 2026-12-14). Set it back
+to `0` to roll back.
 
 ### Older pool images do not ship `gh`
 

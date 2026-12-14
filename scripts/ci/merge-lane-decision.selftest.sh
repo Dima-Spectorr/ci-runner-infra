@@ -1036,6 +1036,21 @@ is red "verdict: red with one member at attempt 1" lane_batch_verdict completed 
 is "rebuild:its run ended cancelled" "verdict: cancelled is rebuilt" lane_batch_verdict completed cancelled 1 "7:a,9:b" "" ok
 is "rebuild:its run ended timed_out" "verdict: timed out is rebuilt" lane_batch_verdict completed timed_out 1 "7:a,9:b" "" ok
 
+ok_name() { if lane_batch_branch_name "$2"; then got=yes; else got=no; fi; is "$1" "branch name '$2'" echo "$got"; }
+ok_name yes lane/batch-55-1-1
+ok_name no lane/batch-evil
+ok_name no lane/batch-55-1
+ok_name no lane/batch-55-1-1/../main
+ok_name no feat/lane/batch-55-1-1
+APP='the-merge-app[bot]' ACT='github-actions[bot]'
+is ok "provenance: the App's tip, the lane's run, the base's workflow" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" blob1 blob1
+is ok "provenance: dispatched moments ago, no run yet" lane_batch_provenance "$APP" "$APP" none - "$ACT" - -
+is "refuse:its tip is authored by 'Dima-Spectorr', not the merge App 'the-merge-app[bot]'" "provenance: a human's tip" lane_batch_provenance Dima-Spectorr "$APP" completed "$ACT" "$ACT" blob1 blob1
+is "refuse:its tip is authored by 'the-merge-app[bot]', not the merge App 'unknown'" "provenance: unknown App trusts nothing" lane_batch_provenance "$APP" "" completed "$ACT" "$ACT" blob1 blob1
+is "refuse:its run was triggered by 'Dima-Spectorr', not the lane's 'github-actions[bot]'" "provenance: a human-started run" lane_batch_provenance "$APP" "$APP" in_progress Dima-Spectorr "$ACT" - -
+is "refuse:the full workflow at its tip (blob2) is not the one at its base (blob1)" "provenance: the workflow changed" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" blob2 blob1
+is "refuse:the full workflow at its tip (unread) is not the one at its base (blob1)" "provenance: the workflow unread" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" "" blob1
+
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane-decision: $FAIL failed, $PASS passed"
   exit 1
