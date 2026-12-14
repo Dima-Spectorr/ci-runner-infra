@@ -4896,6 +4896,7 @@ behavioural_full_batch_cases() {
   _c batch-orphan "a batch branch with no run past the grace must be deleted" _has "app-token api -X DELETE repos/owner/repo/git/refs/heads/lane/batch-1-1-1 --silent"
   _reset
   _live lane/batch-1-1-1 completed success 1 "7:$SA,9:$SB"
+  _live lane/batch-1-1-2 none - 1 "7:$SA,9:$SB" 2020-01-01T00:00:00Z
   LANE_BATCH_NEXT=("11:$SC:feat-11" "12:$SC:feat-12")
   DRY_RUN=true
   lane_full_batch_step 4 >"$fix/out" 2>&1

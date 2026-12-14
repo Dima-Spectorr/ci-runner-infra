@@ -2302,7 +2302,7 @@ FULL_BATCH_DELETE_MAX="${FULL_BATCH_DELETE_MAX:-10}"
 lane_full_batch_load() {
   [ "$LANE_BATCH_LOADED_PASS" != "${LANE_PASS_NO:-0}" ] || return 0
   LANE_BATCH_LOADED_PASS="${LANE_PASS_NO:-0}"
-  LANE_BATCH_MEMBER=() LANE_BATCHES=() LANE_BATCH_NEXT=() LANE_BATCH_DELETE=() LANE_BATCH_UNREAD=''
+  LANE_BATCH_MEMBER=() LANE_BATCHES=() LANE_BATCH_DELETE=() LANE_BATCH_UNREAD=''
   local refs runs branch tip read date msg man status conclusion url line age now m
   if ! refs="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/git/matching-refs/heads/lane/batch-" \
     --jq '.[] | (.ref | sub("^refs/heads/"; "")) + " " + .object.sha' 2>/dev/null)" \
@@ -2436,7 +2436,7 @@ lane_full_batch_step() {
   LANE_BATCH_MERGED=0
   [ "${FULL_BATCH_MAX:-0}" -gt 0 ] && [ "$LANE_WALK_ROLE" = decide ] || return 0
   lane_full_batch_load
-  [ -z "$LANE_BATCH_UNREAD" ] || return 0
+  [ -z "$LANE_BATCH_UNREAD" ] || { LANE_BATCH_NEXT=(); return 0; }
   for entry in "${LANE_BATCHES[@]}"; do
     read -r branch tip status conclusion url base attempt root members <<<"$entry"
     verdict="$(lane_batch_verdict "$status" "$conclusion" "$attempt" "$members" "" "")"
@@ -2553,6 +2553,11 @@ lane_full_batch_step() {
       lane_full_dispatch_one "$pr" "$head" "$ref"
     fi
   fi
+
+  # Taken: what this pass found ready is either in a batch now or the next
+  # pass finds it ready again. Never carried, so a pass cannot batch a head on
+  # an answer an earlier pass read.
+  LANE_BATCH_NEXT=()
 
   # Housekeeping, bounded. A 404/422 is a branch already gone.
   st=0
