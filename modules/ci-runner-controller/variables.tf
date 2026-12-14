@@ -54,6 +54,9 @@ variable "pools" {
     jobs_per_host = optional(number)
     # Spot hosts: a failed job whose host was reclaimed is re-run (preempt-decision.sh).
     spot = optional(bool)
+    # No configured ceiling: the controller derives it from the region's quota
+    # each tick (pool_quota_ceiling). pool_descriptor sets it when max_hosts is null.
+    max_hosts_dynamic = optional(bool)
   }))
 
   # EMPTY MEANS "THE `repos` TABLE IS IN USE", and only that. "At least one pool"
@@ -248,6 +251,7 @@ variable "repos" {
         recycle_cordon_stops_agents = optional(bool)
         jobs_per_host               = optional(number)
         spot                        = optional(bool)
+        max_hosts_dynamic           = optional(bool)
       }))
     })
   )

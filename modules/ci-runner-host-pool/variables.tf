@@ -339,9 +339,32 @@ variable "min_hosts" {
 }
 
 variable "max_hosts" {
-  description = "Ceiling of hosts. max_hosts * slots_per_host is the pool's real job concurrency. During a make-before-break recycle the pool may briefly run up to max_hosts + recycle_max_unavailable hosts; the controller caps demand at max_hosts, so it returns here when the rollout ends."
+  description = <<-EOT
+    Ceiling of hosts, or null for NO configured ceiling.
+
+    A number: max_hosts * slots_per_host is the pool's real job concurrency.
+    During a make-before-break recycle the pool may briefly run up to max_hosts
+    + recycle_max_unavailable hosts; the controller caps demand at max_hosts,
+    so it returns here when the rollout ends.
+
+    null (`max_hosts = null`): the pool is DYNAMIC. Its ceiling is derived
+    every controller tick from what the region can actually give it — the
+    binding one of the region's CPU quota for the host's machine family,
+    INSTANCES, the disk-type quota and (with an external IP) IN_USE_ADDRESSES,
+    each divided by what one host consumes — and the controller sets the
+    autoscaler's maxNumReplicas from the same quotas (see
+    refresh_dynamic_ceiling). It still scales to min_hosts when idle. The
+    derived ceiling is published as `ci_pool_ceiling_hosts{source=quota:<METRIC>}`.
+    Switching an existing pool to null REPLACES its autoscaler once (a
+    destroy, which the apply guard asks an operator to confirm).
+  EOT
   type        = number
   default     = 4
+
+  validation {
+    condition     = var.max_hosts == null || try(var.max_hosts >= 0 && floor(var.max_hosts) == var.max_hosts, false)
+    error_message = "max_hosts must be a whole number, zero or more, or null for a ceiling derived from the region's quota."
+  }
 }
 
 variable "drain_grace_seconds" {

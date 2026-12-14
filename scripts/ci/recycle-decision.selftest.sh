@@ -381,5 +381,151 @@ else
   printf 'FAIL: the autoscaler max_replicas is not max_hosts + recycle_max_unavailable\n'
 fi
 
+# --- the derived ceiling of a pool with no max_hosts ---------------------------
+# pool_quota_ceiling turns a region's quota into the hosts the pool may run.
+# Each case pins ONE metric as the binding one and leaves the others generous,
+# so a case can only pass by reading the metric it names.
+
+# region <metric:limit:usage>... -> a compute.regions.get body with those quotas
+region() {
+  local q="" m l u
+  for m in "$@"; do
+    IFS=: read -r m l u <<<"$m"
+    q="$q${q:+,}{\"metric\":\"$m\",\"limit\":$l,\"usage\":$u}"
+  done
+  printf '{"name":"r","quotas":[%s]}' "$q"
+}
+
+# ceil <want> <want rc> <desc> <pool_quota_ceiling args...>
+ceil() {
+  local want="$1" want_rc="$2" desc="$3" got rc
+  shift 3
+  got=$(pool_quota_ceiling "$@")
+  rc=$?
+  if [ "$got" = "$want" ] && [ "$rc" -eq "$want_rc" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  want: %s (rc %s)\n  got:  %s (rc %s)\n' "$desc" "$want" "$want_rc" "$got" "$rc"
+  fi
+}
+
+# The live region this was designed against, 2026-12-14: twenty
+# n2-standard-16 hosts with a 200 GB pd-balanced disk, no external IP.
+LIVE=$(region CPUS:2400:6 N2_CPUS:750:320 E2_CPUS:500:0 INSTANCES:240:22 \
+  SSD_TOTAL_GB:81920:4200 IN_USE_ADDRESSES:575:0)
+ceil "46 46 N2_CPUS" 0 "the live region: N2_CPUS binds at 750 / 16 = 46 hosts" \
+  "$LIVE" n2-standard-16 16 pd-balanced:200 false 20
+
+# Free quota is SHARED. Another pool holding 320 more N2 vCPUs leaves this one
+# 110 / 16 = 6 more hosts than it has - not the 46 the limit alone allows.
+ceil "26 46 N2_CPUS" 0 "usage by another pool lowers the ceiling, not the limit" \
+  "$(region CPUS:2400:6 N2_CPUS:750:640 INSTANCES:240:42 SSD_TOTAL_GB:81920:8200)" \
+  n2-standard-16 16 pd-balanced:200 false 20
+
+# Over quota (a limit lowered under running hosts, and another pool holding the
+# rest): the pool keeps what it has up to the limit - a negative free count
+# would read 22 - 5 = 17 and shrink the ceiling below the hosts it runs.
+ceil "20 20 N2_CPUS" 0 "usage above the limit holds at limit / per, never below zero" \
+  "$(region N2_CPUS:320:400 INSTANCES:240:22 SSD_TOTAL_GB:81920:4400)" \
+  n2-standard-16 16 pd-balanced:200 false 22
+
+# E2 counts against CPUS, NOT against the E2_CPUS row the region also lists.
+ceil "6 6 CPUS" 0 "an e2 host is counted against CPUS" \
+  "$(region CPUS:24:0 E2_CPUS:500:0 INSTANCES:1000:0)" e2-standard-4 4 "" false 0
+ceil "6 6 CPUS" 0 "an n1 host is counted against CPUS" \
+  "$(region CPUS:24:0 N1_CPUS:500:0 INSTANCES:1000:0)" n1-standard-4 4 "" false 0
+# A family with no row of its own falls back to CPUS.
+ceil "300 300 CPUS" 0 "a family with no <FAMILY>_CPUS row falls back to CPUS" \
+  "$(region CPUS:2400:0 INSTANCES:1000:0)" c4-standard-8 8 "" false 0
+
+# Each non-CPU metric, binding on its own.
+ceil "10 10 INSTANCES" 0 "INSTANCES binds at one per host" \
+  "$(region N2_CPUS:10000:0 INSTANCES:10:0)" n2-standard-16 16 "" false 0
+ceil "5 5 SSD_TOTAL_GB" 0 "pd-balanced counts against SSD_TOTAL_GB" \
+  "$(region N2_CPUS:10000:0 INSTANCES:1000:0 SSD_TOTAL_GB:1000:0 DISKS_TOTAL_GB:100000:0)" \
+  n2-standard-16 16 pd-balanced:200 false 0
+ceil "5 5 DISKS_TOTAL_GB" 0 "pd-standard counts against DISKS_TOTAL_GB" \
+  "$(region N2_CPUS:10000:0 INSTANCES:1000:0 SSD_TOTAL_GB:100000:0 DISKS_TOTAL_GB:1000:0)" \
+  n2-standard-16 16 pd-standard:200 false 0
+ceil "2 2 SSD_TOTAL_GB" 0 "two disks of one host are summed" \
+  "$(region N2_CPUS:10000:0 INSTANCES:1000:0 SSD_TOTAL_GB:1000:0)" \
+  n2-standard-16 16 pd-balanced:200,pd-ssd:300 false 0
+ceil "3 3 IN_USE_ADDRESSES" 0 "an external IP counts against IN_USE_ADDRESSES" \
+  "$(region N2_CPUS:10000:0 INSTANCES:1000:0 IN_USE_ADDRESSES:3:1)" \
+  n2-standard-16 16 "" true 1
+ceil "625 625 N2_CPUS" 0 "and a host without one does not" \
+  "$(region N2_CPUS:10000:0 INSTANCES:1000:0 IN_USE_ADDRESSES:3:1)" \
+  n2-standard-16 16 "" false 1
+
+# Unreadable input is `unknown`, rc 1 - the caller holds its last ceiling.
+ceil "unknown no-guest-cpus" 1 "no vCPU count is unknown, not zero" \
+  "$LIVE" n2-standard-16 "" pd-balanced:200 false 20
+ceil "unknown no-machine-type" 1 "no machine type is unknown" \
+  "$LIVE" "" 16 pd-balanced:200 false 20
+ceil "unknown unreadable-region" 1 "a region body that is not JSON is unknown" \
+  "not json" n2-standard-16 16 pd-balanced:200 false 20
+ceil "unknown no-CPUS-quota" 1 "a region with no CPU row at all is unknown" \
+  "$(region INSTANCES:1000:0)" n2-standard-16 16 "" false 0
+
+# --- the dynamic path is wired, and only for a dynamic pool ----------------------
+# Read from the shipping files: a static pool must keep its exact behaviour, so
+# the static autoscaler keeps max_hosts + recycle_max_unavailable (asserted just
+# above) and exists only when max_hosts is a number, and the dynamic one is the
+# one whose max_replicas the controller owns.
+MAIN_TF="$HERE/../../modules/ci-runner-host-pool/main.tf"
+STARTUP_SH="$HERE/../../modules/ci-runner-host-pool/scripts/controller-startup.sh"
+tf_has() { # <desc> <fixed string> <file>
+  if grep -qF -- "$2" "$3"; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); printf 'FAIL: %s\n  missing: %s\n' "$1" "$2"
+  fi
+}
+_static=$(sed -n '/^resource "google_compute_region_autoscaler" "hosts" {/,/^}/p' "$MAIN_TF")
+_dyn=$(sed -n '/^resource "google_compute_region_autoscaler" "hosts_dynamic" {/,/^}/p' "$MAIN_TF")
+for _blk in "$_static" "$_dyn"; do
+  if [ "$(printf '%s\n' "$_blk" | grep -c .)" -ge 10 ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); printf 'FAIL: an autoscaler block this section reads was not found\n'
+  fi
+done
+eqc() { # <desc> <want> <got>
+  if [ "$2" = "$3" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); printf 'FAIL: %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3"
+  fi
+}
+_n() { printf '%s\n' "$1" | grep -cF -- "$2"; }
+eqc "the static autoscaler exists only for a numeric max_hosts" 1 \
+  "$(_n "$_static" 'count = local.max_hosts_dynamic ? 0 : 1')"
+eqc "the static autoscaler does not ignore its max_replicas" 0 \
+  "$(_n "$_static" 'ignore_changes')"
+eqc "the dynamic autoscaler exists only for a null max_hosts" 1 \
+  "$(_n "$_dyn" 'count = local.max_hosts_dynamic ? 1 : 0')"
+eqc "the dynamic autoscaler leaves max_replicas to the controller" 1 \
+  "$(_n "$_dyn" 'ignore_changes = [autoscaling_policy[0].max_replicas]')"
+tf_has "the existing autoscaler keeps its state address" \
+  'to   = google_compute_region_autoscaler.hosts[0]' "$MAIN_TF"
+tf_has "null max_hosts is what makes a pool dynamic" \
+  'max_hosts_dynamic = var.max_hosts == null' "$MAIN_TF"
+# The controller: the derived ceiling replaces MAX_HOSTS only inside the
+# dynamic branch, and the demand cap still reads MAX_HOSTS at both call sites.
+_refresh=$(sed -n '/^refresh_dynamic_ceiling()/,/^}/p' "$STARTUP_SH")
+eqc "refresh_dynamic_ceiling was found" yes \
+  "$([ "$(printf '%s\n' "$_refresh" | grep -c .)" -ge 10 ] && echo yes || echo no)"
+eqc "refresh_dynamic_ceiling derives from pool_quota_ceiling" 1 \
+  "$(_n "$_refresh" 'pool_quota_ceiling ')"
+eqc "refresh_dynamic_ceiling sets the autoscaler max" 1 \
+  "$(_n "$_refresh" 'update-autoscaling')"
+# shellcheck disable=SC2016  # source text matched literally
+eqc "the tick refreshes the ceiling only for a dynamic pool" 1 \
+  "$(grep -cF 'if [ "$POOL_DYNAMIC" = true ]; then refresh_dynamic_ceiling; fi' "$STARTUP_SH")"
+# Every write of MAX_HOSTS is one of the four known ones: the file-scope
+# default, pool_select, and the two arms of the dynamic refresh.
+# shellcheck disable=SC2016  # source text matched literally
+eqc "MAX_HOSTS is written only by the default, pool_select and the dynamic refresh" \
+  "$(grep -c 'MAX_HOSTS=' "$STARTUP_SH")" \
+  "$(grep -cxE '(MAX_HOSTS=0|  MAX_HOSTS="\$\{P_MAX\[\$POOL\]\}"|    MAX_HOSTS="\$(ceiling|held)")' "$STARTUP_SH")"
+# shellcheck disable=SC2016  # source text matched literally
+eqc "both demand-cap call sites still pass MAX_HOSTS" 2 \
+  "$(grep -cF 'recycle_surge_demand "$DEMAND_TOTAL" "$recycle_hosts" "$recycle_busy"' "$STARTUP_SH")"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

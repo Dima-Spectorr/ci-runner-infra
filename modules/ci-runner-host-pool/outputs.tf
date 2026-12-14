@@ -15,7 +15,7 @@ output "instance_group" {
 
 output "autoscaler_name" {
   description = "Name of the autoscaler. Verify with the compute REST API — the installed gcloud has no `compute autoscalers` subcommand."
-  value       = google_compute_region_autoscaler.hosts.name
+  value       = one(concat(google_compute_region_autoscaler.hosts[*].name, google_compute_region_autoscaler.hosts_dynamic[*].name))
 }
 
 # `one()` and not `[0]`: with manage_controller = false there is no controller,
@@ -70,6 +70,10 @@ output "pool_descriptor" {
     # wrong value makes every recycling host buy the wrong number of hosts.
     jobs_per_host = local.jobs_per_host
 
+    # true only for `max_hosts = null`; null otherwise, so a table row for a
+    # pool that names a number reads exactly as it did before the column.
+    max_hosts_dynamic = local.max_hosts_dynamic ? true : null
+
     # Carried rather than left to the parser's default for the same reason
     # `role` is: the parser defaults it to false, and false is right for a pool
     # that says nothing — but a pool that has been switched ON must not be
@@ -112,8 +116,8 @@ output "instance_base_name" {
 }
 
 output "job_concurrency" {
-  description = "Maximum concurrent jobs this pool can serve: max_hosts * slots_per_host."
-  value       = var.max_hosts * var.slots_per_host
+  description = "Maximum concurrent jobs this pool can serve: max_hosts * slots_per_host. Null for a pool with no configured ceiling (max_hosts = null), whose ceiling is derived at runtime and published as ci_pool_ceiling_hosts."
+  value       = var.max_hosts == null ? null : var.max_hosts * var.slots_per_host
 }
 
 output "metric_names" {
@@ -187,6 +191,9 @@ output "metric_names" {
       "ci_guest_attributes_denied",
       "ci_hosts_running",
       "ci_hosts_max",
+      # A pool with max_hosts = null only: its derived ceiling, labelled with
+      # what set it (`quota:<METRIC>`, or `held:<reason>` when the read failed).
+      "ci_pool_ceiling_hosts",
       "ci_hosts_draining",
       "ci_slots_total",
       "ci_slots_busy",

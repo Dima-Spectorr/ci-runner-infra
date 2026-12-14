@@ -409,6 +409,90 @@ recycle_surge_demand() {
   echo $((shared + hosts * per))
 }
 
+# pool_quota_ceiling <region_json> <machine_type> <guest_cpus> <disks> \
+#                    <external_ip> <existing_hosts>
+#
+# THE CEILING OF A POOL THAT HAS NO CONFIGURED ONE (`max_hosts = null`): how
+# many hosts the cloud can actually give this pool right now. Pure, like the
+# two above, so the arithmetic that decides how far a pool may grow is tested
+# rather than read off a live region.
+#
+#   region_json    : `compute.regions.get` for the pool's region - the
+#                    `quotas[]` of {metric, limit, usage} is what is read.
+#   machine_type   : the host template's machine type, e.g. n2-standard-16.
+#   guest_cpus     : that machine type's vCPUs (machineTypes.get guestCpus).
+#   disks          : comma-separated `<type>:<gb>` per disk of one host, e.g.
+#                    `pd-balanced:200`; `local-ssd:<gb>` for a scratch disk.
+#   external_ip    : true when a host takes an external address.
+#   existing_hosts : instances this pool already has - they are inside `usage`.
+#
+# One host consumes `per` of each quota metric it touches: its vCPUs of the CPU
+# metric, one INSTANCES, its disk GB of the disk metric, one IN_USE_ADDRESSES
+# when it has an external IP. For each metric the pool may run
+#
+#   existing_hosts + floor((limit - usage) / per)     (never above limit / per)
+#
+# hosts - what it has plus what the free quota buys - and the ceiling is the
+# smallest of those, named by the metric that set it. Free quota is shared:
+# another pool in the same region that grows first lowers this one's ceiling on
+# the next tick, which is the truth about what the region can still create.
+#
+# WHICH CPU METRIC. N1, E2, F1 and G1 count against the regional `CPUS`; every
+# other family against its own `<FAMILY>_CPUS` (N2_CPUS, N2D_CPUS, C3_CPUS...)
+# and NOT against `CPUS`. Measured on a live region 2026-12-14: twenty
+# n2-standard-16 hosts read N2_CPUS usage 320 and CPUS usage 6 (the two e2
+# machines beside them), while E2_CPUS read 0 with those e2 machines running.
+# A family with no row of its own in the region falls back to `CPUS`.
+#
+# Echoes `<ceiling_hosts> <limit_hosts> <binding_metric>` and returns 0.
+# `limit_hosts` ignores usage - the most this pool could ever reach - and is
+# what the autoscaler's maxNumReplicas is set to: it moves only when a quota
+# limit or the machine shape does, so it is not rewritten every tick.
+# Unreadable input echoes `unknown <reason>` and returns 1: the caller holds its
+# last known ceiling, never guesses a number.
+pool_quota_ceiling() {
+  local region_json="${1:-}" mt="${2:-}" cpus="${3:-}" disks="${4:-}"
+  local extip="${5:-false}" have="${6:-0}" out
+  case "$cpus" in '' | *[!0-9]*) echo "unknown no-guest-cpus"; return 1 ;; esac
+  [ "$cpus" -ge 1 ] || { echo "unknown no-guest-cpus"; return 1; }
+  [ -n "$mt" ] || { echo "unknown no-machine-type"; return 1; }
+  case "$have" in '' | *[!0-9]*) have=0 ;; esac
+  out=$(printf '%s' "$region_json" | jq -r \
+    --arg mt "$mt" --argjson cpus "$cpus" --arg disks "$disks" \
+    --arg extip "$extip" --argjson have "$have" '
+    ((.quotas // []) | map({key: .metric, value: .}) | from_entries) as $by
+    | ($mt | split("-")[0] | ascii_upcase) as $fam
+    | (if ($fam == "E2" or $fam == "N1" or $fam == "F1" or $fam == "G1") then "CPUS"
+       elif $by[$fam + "_CPUS"] != null then $fam + "_CPUS"
+       else "CPUS" end) as $cpum
+    | ([{m: $cpum, per: $cpus}, {m: "INSTANCES", per: 1}]
+       + ($disks | split(",") | map(select(length > 0) | split(":")
+           | {t: .[0], gb: ((.[1] // "0") | tonumber? // 0)}
+           | select(.gb > 0)
+           | {m: (if .t == "pd-standard" then "DISKS_TOTAL_GB"
+                  elif (.t == "pd-ssd" or .t == "pd-balanced" or .t == "pd-extreme") then "SSD_TOTAL_GB"
+                  elif .t == "local-ssd" then "LOCAL_SSD_TOTAL_GB"
+                  else null end),
+              per: .gb}
+           | select(.m != null)))
+       + (if $extip == "true" then [{m: "IN_USE_ADDRESSES", per: 1}] else [] end))
+    | group_by(.m) | map({m: .[0].m, per: (map(.per) | add)})
+    | map(. as $d | $by[$d.m] as $r | select($r != null)
+        | {m: $d.m,
+           lim: (($r.limit / $d.per) | floor),
+           free: ((([($r.limit - $r.usage), 0] | max) / $d.per) | floor)}
+        | .now = ([.lim, ($have + .free)] | min))
+    | if (map(select(.m == $cpum)) | length) == 0 then "unknown no-\($cpum)-quota"
+      else (min_by([.now, .m])) as $b
+        | "\($b.now) \(map(.lim) | min) \($b.m)"
+      end' 2>/dev/null) || out=""
+  case "$out" in
+    '' ) echo "unknown unreadable-region"; return 1 ;;
+    unknown*) echo "$out"; return 1 ;;
+  esac
+  echo "$out"
+}
+
 # recycle_surge_floor <published_jobs> <jobs_per_host> <min_hosts>
 #
 # The fewest RUNNING hosts an idle drain may leave while a recycle is live:

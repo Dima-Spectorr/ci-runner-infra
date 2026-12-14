@@ -68,6 +68,11 @@
 #   19 spot                     true | false — whether the hosts are Spot VMs,
 #                               so a failed job whose host vanished is re-run
 #                               (preempt-decision.sh)
+#   20 max_hosts_dynamic        true | false — the pool has NO configured
+#                               ceiling: column 6 is then 0 and ignored, and the
+#                               controller derives the ceiling every tick from
+#                               the region's quota (pool_quota_ceiling in
+#                               recycle-decision.sh)
 #
 # Echoes rows and returns 0 when at least one row is valid; returns 1 when the
 # document cannot be parsed at all or yields no valid row.
@@ -141,17 +146,20 @@ pool_table_parse() {
       # Spot: this column arms the controller re-running failed jobs, and the
       # string "false" being true in jq would re-run genuine failures on an
       # on-demand pool whose hosts happened to be recycled.
-      (if (.spot == true or .spot == "true") then "true" else "false" end)
+      (if (.spot == true or .spot == "true") then "true" else "false" end),
+      # Compared like the booleans above, and absent is false: a table written
+      # before the column existed names a number, and must keep meaning it.
+      (if (.max_hosts_dynamic == true or .max_hosts_dynamic == "true") then "true" else "false" end)
     ] | @tsv | gsub("\u001f"; " ")' 2>/dev/null | tr '\t' '\037') || {
     echo "reject::the pool table is not valid JSON" >&2
     return 1
   }
 
   local name mig region slots minh maxh grace reg_grace ticks recycle
-  local host_os mint role beacon pin labels cordon_stop jph spot
+  local host_os mint role beacon pin labels cordon_stop jph spot dyn
   local kept=0 why
   while IFS=$'\037' read -r name mig region slots minh maxh grace reg_grace \
-    ticks recycle host_os mint role beacon pin labels cordon_stop jph spot; do
+    ticks recycle host_os mint role beacon pin labels cordon_stop jph spot dyn; do
     [ -n "${name:-}" ] || continue
 
     # First reason wins, and every test is guarded on the ones before it, so a
@@ -229,10 +237,10 @@ pool_table_parse() {
       continue
     fi
 
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$name" "$mig" "$region" "$slots" "$minh" "$maxh" "$grace" "$reg_grace" \
       "$ticks" "$recycle" "$host_os" "$mint" "$role" "$beacon" "$pin" "$labels" \
-      "$cordon_stop" "$jph" "$spot"
+      "$cordon_stop" "$jph" "$spot" "${dyn:-false}"
     kept=$((kept + 1))
   done <<POOL_TABLE_EOF
 $rows

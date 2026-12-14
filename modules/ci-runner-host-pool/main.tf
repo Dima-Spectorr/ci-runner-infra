@@ -59,6 +59,17 @@ locals {
   # of demand, and the max_hosts cap is max_hosts of these.
   jobs_per_host = max(1, var.slots_per_host - var.autoscaler_headroom_slots)
 
+  # `max_hosts = null`: no configured ceiling. The controller derives it from
+  # the region's quota every tick and owns the autoscaler's maxNumReplicas
+  # (google_compute_region_autoscaler.hosts_dynamic). A number keeps the static
+  # autoscaler and every behaviour it always had.
+  max_hosts_dynamic = var.max_hosts == null
+
+  # The single-pool controller's key for it, ONLY on a dynamic pool: rendered
+  # on every pool it would rewrite the metadata — and so replace the
+  # controller — of every pool that names a number, for no behaviour change.
+  controller_dynamic_metadata = local.max_hosts_dynamic ? { "ci-max-hosts-dynamic" = "true" } : {}
+
   # null = on where the hosts obey ci-cordon (Linux's slot sweep), off on Windows.
   recycle_cordon_stops_agents = coalesce(var.recycle_cordon_stops_agents, var.host_os == "linux")
 
@@ -869,6 +880,9 @@ resource "google_compute_region_instance_group_manager" "hosts" {
 }
 
 resource "google_compute_region_autoscaler" "hosts" {
+  # A pool that names a number. A null max_hosts gets `hosts_dynamic` below.
+  count = local.max_hosts_dynamic ? 0 : 1
+
   project = var.project_id
   region  = var.region
   name    = "${var.name}-autoscaler"
@@ -950,6 +964,82 @@ resource "google_compute_region_autoscaler" "hosts" {
         disabled              = scaling_schedules.value.disabled
       }
     }
+  }
+}
+
+# The static autoscaler gained a `count`; every existing pool keeps it at the
+# address it already has in state, so a pool that names a number plans no
+# change at all.
+moved {
+  from = google_compute_region_autoscaler.hosts
+  to   = google_compute_region_autoscaler.hosts[0]
+}
+
+# THE AUTOSCALER OF A POOL WITH NO CONFIGURED CEILING (`max_hosts = null`).
+#
+# A GCE autoscaler requires a numeric maxNumReplicas, and the only honest number
+# for a pool that should follow demand is what the region's quota can give it.
+# Terraform cannot read that: the google provider has no compute-quota data
+# source (`google_compute_regions` returns names only), and the Cloud Quotas one
+# (`google_cloud_quotas_quota_info`) returns limits without usage, needs a
+# second API enabled and a quota-viewer grant on every apply identity, and —
+# declared here even at count 0 — would fail `init` for every consumer whose
+# lock file predates it. So the controller derives it, from `compute.regions.get`
+# on each tick (refresh_dynamic_ceiling), and writes it here; Terraform creates
+# the autoscaler and then leaves max_replicas alone, so there is no perpetual
+# plan diff and no number of Terraform's own to fight the controller's.
+#
+# Why this does not repeat the stranding the static autoscaler's comment warns
+# about: the value the controller writes is the quota LIMIT divided by one
+# host's consumption — the most hosts the region could ever create for this
+# pool. A controller that dies leaves exactly that, which the quota enforces
+# anyway; and a controller that stops publishing leaves an ONLY_UP autoscaler
+# holding its size, as before.
+#
+# The value at create is the warm floor (at least 1) until the controller's
+# first tick replaces it — a bootstrap, not a ceiling: it is overwritten within
+# one tick of the controller seeing the pool. The controller's identity holds
+# compute.autoscalers.update through roles/compute.instanceAdmin.v1, which it
+# already has to delete hosts; no grant is added.
+#
+# Everything else is the static autoscaler's, line for line, for the reasons
+# recorded there. Keep the two in step.
+resource "google_compute_region_autoscaler" "hosts_dynamic" {
+  count = local.max_hosts_dynamic ? 1 : 0
+
+  project = var.project_id
+  region  = var.region
+  name    = "${var.name}-autoscaler"
+  target  = google_compute_region_instance_group_manager.hosts.id
+
+  autoscaling_policy {
+    min_replicas    = var.min_hosts
+    max_replicas    = max(var.min_hosts, 1)
+    cooldown_period = var.cooldown_period_sec
+    mode            = "ONLY_UP"
+
+    metric {
+      name                       = "${var.metric_prefix}/ci_demand"
+      filter                     = "resource.type = \"generic_node\" AND metric.labels.repo = \"${local.repo_full}\" AND metric.labels.pool = \"${var.name}\""
+      single_instance_assignment = local.jobs_per_host
+    }
+
+    dynamic "scaling_schedules" {
+      for_each = var.warm_schedules
+      content {
+        name                  = scaling_schedules.key
+        min_required_replicas = scaling_schedules.value.min_required_replicas
+        schedule              = scaling_schedules.value.schedule
+        duration_sec          = scaling_schedules.value.duration_sec
+        time_zone             = scaling_schedules.value.time_zone
+        description           = scaling_schedules.value.description
+        disabled              = scaling_schedules.value.disabled
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [autoscaling_policy[0].max_replicas]
   }
 }
 
@@ -1041,6 +1131,8 @@ resource "google_compute_instance_template" "controller" {
   # is absent. Rendering the table here instead would rewrite the metadata of
   # every controller in the fleet to say what it already says, for no behaviour
   # change, on the same apply that is trying to change something else.
+  # The dynamic-ceiling key (controller_dynamic_metadata) is merged in last,
+  # after the map below: see the local for why it is empty on most pools.
   metadata = merge(local.controller_registration_metadata, {
     startup-script = local.controller_startup
 
@@ -1061,7 +1153,7 @@ resource "google_compute_instance_template" "controller" {
     "ci-region"                  = var.region
     "ci-slots"                   = tostring(var.slots_per_host)
     "ci-min-hosts"               = tostring(var.min_hosts)
-    "ci-max-hosts"               = tostring(var.max_hosts)
+    "ci-max-hosts"               = local.max_hosts_dynamic ? "0" : tostring(var.max_hosts)
     "ci-drain-grace-seconds"     = tostring(var.drain_grace_seconds)
     "ci-register-grace-seconds"  = tostring(var.register_grace_seconds)
     "ci-orphan-confirm-ticks"    = tostring(var.orphan_confirm_ticks)
@@ -1097,7 +1189,7 @@ resource "google_compute_instance_template" "controller" {
     "ci-health-port" = var.controller_autohealing ? tostring(var.controller_health_port) : ""
 
     "block-project-ssh-keys" = "true"
-  })
+  }, local.controller_dynamic_metadata)
 
   # The group below refers to this template by id, so the new one must exist
   # before the old one can go.
