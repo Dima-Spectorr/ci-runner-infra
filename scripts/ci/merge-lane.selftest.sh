@@ -1766,7 +1766,7 @@ never_counts_the_full_check_as_required() {
   code=$(code_of "$1")
   matches "$code" '^      printf .%s %s\\n. "\$full_bucket" "\$name" >>"\$LANE_FULL_SINK"$' || return 1
   matches "$code" '^    if \[ "\$_n" = "\$FULL_CHECK" \]; then$' || return 1
-  printf '%s\n' "$code" | grep -A1 '>>"\$LANE_FULL_SINK"$' | grep -qx '      continue'
+  printf '%s\n' "$code" | grep -A1 '>>"\$LANE_FULL_SINK"$' | grep -cx '      continue' >/dev/null
 }
 hands_the_full_tier_inputs_through() {
   local code
@@ -4604,7 +4604,7 @@ full_mutant() {
     bad "mutation changed nothing, so it asserts nothing: $desc"
   else
     out="$(behavioural_full_gate_cases "$tmp" "$DECISION")"
-    if printf '%s\n' "$out" | grep -q "^FAIL $id\( \|$\)"; then ok; else bad "mutation not detected by '$id': $desc"; fi
+    if printf '%s\n' "$out" | grep -c "^FAIL $id\( \|$\)" >/dev/null; then ok; else bad "mutation not detected by '$id': $desc"; fi
   fi
   rm -f "$tmp"
 }
