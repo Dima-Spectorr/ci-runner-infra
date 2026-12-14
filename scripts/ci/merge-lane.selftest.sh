@@ -2338,7 +2338,7 @@ check hands_the_full_tier_inputs_through "$CALLEE" "the callee does not hand ful
 check hands_the_full_batch_max_through "$CALLEE" "the callee does not hand full-batch-max to the driver, or it is not off by default (#1840)"
 check hands_the_full_min_base_through "$CALLEE" "the callee does not hand full-min-base to the driver, or it is not off by default (#1838)"
 check full_min_base_config_guard "$DRIVER" "a full-min-base that is not a sha is no longer ignored, or it stops the lane (#1838)"
-check full_tier_config_guards "$DRIVER""an unusable full-workflow no longer stops the lane, or full-batch-max without full-check stops it (#1840 F2)"
+check full_tier_config_guards "$DRIVER" "an unusable full-workflow no longer stops the lane, or full-batch-max without full-check stops it (#1840 F2)"
 check dispatches_only_from_the_deciding_walk "$DRIVER" "a fetch job can dispatch, so one pass starts the workflow once per job"
 check dispatches_with_the_run_token "$DRIVER" "the base-health dispatch does not use the run's own token"
 check dispatches_once_a_pass "$DRIVER" "the one-dispatch-a-pass marker is never cleared, so a red base dispatches once a run"
