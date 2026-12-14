@@ -1045,9 +1045,9 @@ ok_name no feat/lane/batch-55-1-1
 APP='the-merge-app[bot]' ACT='github-actions[bot]'
 is ok "provenance: the App's tip, the lane's run, the base's workflow" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" blob1 blob1
 is ok "provenance: dispatched moments ago, no run yet" lane_batch_provenance "$APP" "$APP" none - "$ACT" - -
-is "refuse:its tip is authored by 'Dima-Spectorr', not the merge App 'the-merge-app[bot]'" "provenance: a human's tip" lane_batch_provenance Dima-Spectorr "$APP" completed "$ACT" "$ACT" blob1 blob1
+is "refuse:its tip is authored by 'some-human', not the merge App 'the-merge-app[bot]'" "provenance: a human's tip" lane_batch_provenance some-human "$APP" completed "$ACT" "$ACT" blob1 blob1
 is "refuse:its tip is authored by 'the-merge-app[bot]', not the merge App 'unknown'" "provenance: unknown App trusts nothing" lane_batch_provenance "$APP" "" completed "$ACT" "$ACT" blob1 blob1
-is "refuse:its run was triggered by 'Dima-Spectorr', not the lane's 'github-actions[bot]'" "provenance: a human-started run" lane_batch_provenance "$APP" "$APP" in_progress Dima-Spectorr "$ACT" - -
+is "refuse:its run was triggered by 'some-human', not the lane's 'github-actions[bot]'" "provenance: a human-started run" lane_batch_provenance "$APP" "$APP" in_progress some-human "$ACT" - -
 is "refuse:the full workflow at its tip (blob2) is not the one at its base (blob1)" "provenance: the workflow changed" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" blob2 blob1
 is "refuse:the full workflow at its tip (unread) is not the one at its base (blob1)" "provenance: the workflow unread" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" "" blob1
 

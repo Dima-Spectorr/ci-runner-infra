@@ -4757,7 +4757,7 @@ behavioural_full_batch_cases() {
   }
   # _reset: no live batch, base at B0, #7 on SA and #9 on SB open.
   _reset() {
-    rm -rf "$fix"/* && : >"$fix/calls" && : >"$fix/refs" && : >"$fix/runs"
+    rm -rf "${fix:?}"/* && : >"$fix/calls" && : >"$fix/refs" && : >"$fix/runs"
     echo 0 >"$fix/behind"
     echo "$B0" >"$fix/tip"
     printf 'open\nfalse\n-\n%s\nfeat-7\n' "$SA" >"$fix/pull-7"
@@ -4930,7 +4930,7 @@ behavioural_full_batch_cases() {
   _c batch-forged-author "a green batch whose tip the merge App did not write must vouch and merge nothing" \
     bash -c '! grep -qE "check-runs|^merge" "$1"' _ "$fix/calls"
   _reset
-  LIVE_ACTOR='Dima-Spectorr'
+  LIVE_ACTOR='some-human'
   _live lane/batch-1-1-1 completed success 1 "7:$SA,9:$SB"
   lane_full_batch_step 4 >"$fix/out" 2>&1
   _c batch-forged-actor "a green run the lane did not dispatch must vouch and merge nothing" \

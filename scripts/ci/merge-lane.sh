@@ -87,7 +87,7 @@ fi
 # is authored by the-merge-app[bot] (probe on ci-runner-infra). The App's login
 # is read from the lane's own token, never assumed (`lane_full_batch_load`).
 FULL_BATCH_DISPATCH_ACTOR="${FULL_BATCH_DISPATCH_ACTOR:-github-actions[bot]}"
-FULL_BATCH_APP_LOGIN="${MERGE_APP_SLUG:+$MERGE_APP_SLUG[bot]}"
+FULL_BATCH_APP_LOGIN="${MERGE_APP_SLUG:+${MERGE_APP_SLUG}[bot]}"
 if [ "$FULL_BATCH_MAX" -gt 0 ] && [ -z "$FULL_BATCH_APP_LOGIN" ]; then
   echo "::warning::lane: full-batch-max is $FULL_BATCH_MAX but the merge App's slug is unknown, so no batch could be proven the lane's — nothing is batched"
   FULL_BATCH_MAX=0
@@ -2407,7 +2407,9 @@ lane_full_batch_build() {
     echo "lane: dry-run — would build $branch on ${base:0:8} from $* and dispatch $FULL_WORKFLOW on it"
     return 1
   fi
-  if ! err="$(gh api -X POST "repos/$R/git/refs" -f ref="refs/heads/$branch" -f sha="$base" --silent 2>&1)"; then
+  # `</dev/null`: the call needs no input, and `quotes_what_github_actually_said`
+  # counts the merge-path captures by their exact `--silent 2>&1)` ending.
+  if ! err="$(gh api -X POST "repos/$R/git/refs" -f ref="refs/heads/$branch" -f sha="$base" --silent 2>&1 </dev/null)"; then
     echo "::warning::lane: could not create $branch: ${err//$'\n'/ } — nothing batched this pass"
     return 1
   fi
@@ -2429,7 +2431,7 @@ lane_full_batch_build() {
         if ! gh api -X PATCH "repos/$R/git/refs/heads/$branch" -f sha="$tip" -F force=true --silent 2>/dev/null; then
           echo "::warning::lane: could not reset $branch after taking #$num out — the batch is abandoned; its heads run alone"
           LANE_BATCH_DELETE+=("$branch")
-          for c in "${in[@]}" "${alone[@]}"; do IFS=: read -r num sha ref <<<"$c"; lane_full_dispatch_one "$num" "$sha" "$ref"; done
+          for cc in "${in[@]}" "${alone[@]}"; do IFS=: read -r num sha ref <<<"$cc"; lane_full_dispatch_one "$num" "$sha" "$ref"; done
           return 1
         fi
         continue
@@ -2470,7 +2472,7 @@ lane_full_batch_build() {
 lane_full_batch_check() {
   local err
   if err="$(gh api -X POST "repos/$R/check-runs" -f name="$FULL_CHECK" -f head_sha="$2" -f status=completed \
-    -f conclusion="$3" -f details_url="$5" -f "output[title]=$FULL_CHECK: $3 (batched)" -f "output[summary]=$4" --silent 2>&1)"; then
+    -f conclusion="$3" -f details_url="$5" -f "output[title]=$FULL_CHECK: $3 (batched)" -f "output[summary]=$4" --silent 2>&1 </dev/null)"; then
     return 0
   fi
   echo "::warning::lane: could not post '$FULL_CHECK' ($3) on #$1 @ ${2:0:8}: ${err//$'\n'/ } — the merge App needs 'Checks: Read & write', accepted on this installation"
