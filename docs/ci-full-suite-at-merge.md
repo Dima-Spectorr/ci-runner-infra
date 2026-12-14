@@ -1,0 +1,120 @@
+# Full suite at merge time — spec + plan (DRAFT, awaiting approval)
+
+Status: Step 1 implemented in the pull request that closes #1839 (approved 2026-12-14). First consumer: IntegrateIT. Extends
+[`ci-tiered-model.md`](ci-tiered-model.md) and [`merge-lane.md`](merge-lane.md).
+
+## Problem (measured, IntegrateIT, 2026-12-13 → 14, ~130 PRs/day)
+
+- Every push runs the whole affected-package suite. 83% of PRs touch admin-api,
+  so even a 1-line change runs 9 shards × 10–13 min ≈ 90 runner-minutes.
+- PR check: p50 21 min, p90 36 min. Open → merged: p50 35 min, p90 111 min.
+  CI green → merged: 1.4 min (the merge lane is not the bottleneck).
+- T1 (impact tests, ~6 min) already exists, but runs **beside** the full suite,
+  not instead of it. In 60 of 79 red runs T1 caught the failure; no sampled
+  failure was caught by the full suite alone.
+- `main` went red ~3×/day from PRs that passed alone and broke together
+  (merge-lane.md, "The merged-result check"). Nothing tests the combination.
+
+## Decision taken (owner, 2026-12-14)
+
+Pushes to a PR run the quick tier only. The full suite runs **once, at merge
+time**, and nothing reaches `main` without it.
+
+## Design
+
+### Two checks, two moments
+
+| Check | When | Runs | Required |
+|---|---|---|---|
+| `ci` (quick) | every push to a PR | lane classifier, T0 gates, data-model, generic-binary, T1 impact tests + lint of changed files, typecheck of affected packages, path-scoped suites (python, assistant-chain) | yes |
+| `ci-full` (new) | once per merge, dispatched by the merge lane | build, package lint, test shards — exactly what `test 1..N` runs today | yes |
+
+`ci-full` is a new workflow in the consumer (`pr-full.yml`, `workflow_dispatch`
+with a ref input). It is the current full-suite jobs moved out of `pr-check.yml`
+with no change to what they test. A docs-only change (lane verdict `none`)
+reports `ci-full` green without claiming a runner.
+
+### The lane drives `ci-full`
+
+New merge-lane inputs: `full-check` (check name) and `full-workflow` (file).
+Unset → today's behaviour, byte for byte.
+
+New verdicts, in the existing decision table:
+
+| verdict | meaning |
+|---|---|
+| `dispatch:full` | all quick required checks green on the head, no `ci-full` on it, not draft, no hold — dispatch the full workflow on the head |
+| `wait:full` | `ci-full` is running for this head |
+| `skip:full-red` | `ci-full` failed on this head — one comment with the failing job; the author's next push starts over |
+
+Invariant A still holds: `ci-full` must be green on the exact sha merged.
+
+### Phase 2 — batch the full run
+
+With ~130 PRs/day, one full run per PR is still ~130 × 90 runner-min. The lane
+instead builds `lane/batch-<run>` = base tip + up to `full-batch-max` ready
+heads merged in order, and dispatches **one** `ci-full` on it.
+
+- Green → the lane posts `ci-full` = success on each member's head sha
+  ("vouched by batch <sha>"), then merges them in that order with `sha=` pinned
+  (the same pattern as the merged-result vouch).
+- Red → split the batch in half and retry each half; a single-PR batch that is
+  red is `skip:full-red` for that PR only.
+- The batch is tested on the **combined** result. That closes the
+  "green alone, broken together" gap that turns `main` red today.
+
+### Rollback
+
+One repository variable, `FULL_AT_MERGE` (default off). Off: `pr-check.yml`
+runs the full jobs inline as today, and `ci-full` is not required. The ruleset
+change is the last rollout step and the first rollback step.
+
+### Security (P2, needs security-reviewer before merge)
+
+- Dispatch is by the merge App on in-repo branches only; fork PRs are never
+  dispatched. The full workflow keeps the permissions the PR's own run has
+  today (`contents: read`, `id-token: write` on the test shards); no new secret.
+- Posting `ci-full` on a head sha needs `checks: write` on the merge App. That
+  is a permission change, which the installation must accept, and a forged
+  green is the threat. Only the lane posts it, only after reading a green
+  `ci-full` run whose head is the batch branch it created.
+
+## What this changes for a developer — honest numbers
+
+| | Today | Phase 1 (per PR) | Phase 2 (batched) | Phase 3 (+ shards) |
+|---|---|---|---|---|
+| Feedback on every push (red or green) | ~21 min | **~8–10 min** | ~8–10 min | ~8–10 min |
+| 1-line fix after a red run | ~21 min again | **~8–10 min** | ~8–10 min | ~8–10 min |
+| Open → merged (single push) | ~22 min | ~22–25 min (same) | ~25 min, but the developer is not waiting | **~15–18 min** |
+| Full-suite runs per day | ~1 per push | ~1 per merged PR | ~1 per batch of 4–6 | same |
+| `main` broken by "green alone" pairs | ~3×/day | same | **caught before merge** | same |
+
+Phase 1 alone does **not** make merges faster. It makes feedback fast and
+stops burning the full suite on red or replaced pushes. The time to merge only
+drops when batching (Phase 2) frees enough pool capacity to run more, shorter
+shards (Phase 3).
+
+## Plan — one focused PR each
+
+1. **ci-runner-infra — lane dispatches and waits for `ci-full`** (Phase 1):
+   inputs, verdicts, the self-test cases for each verdict, docs. Release.
+2. **IntegrateIT — split `pr-check.yml`** into quick + `pr-full.yml`, behind
+   `FULL_AT_MERGE`. Wire the lane inputs. Report mode for one day (the lane logs
+   what it would dispatch), then arm, then add `ci-full` to the ruleset.
+3. **ci-runner-infra — batching** (Phase 2): batch branch, vouch post, split on
+   red, merge App `checks: write`. security-reviewer. Release; IntegrateIT bumps
+   the pin and sets `full-batch-max`.
+4. **IntegrateIT — spend the freed capacity**: raise the shard count until the
+   full run is ~6–7 min (Phase 3).
+
+Measured after each step against today's baseline (same scripts): feedback
+time, open → merged p50/p90, runner-hours per merged PR, `main` red count.
+
+### Follow-ups (P3, one rolling issue)
+
+- Test shards stop waiting for `gates`/`anchor` (~3–4 min on the full run).
+- admin-api lint is the slowest quick-tier job in ~15% of runs → split or cache.
+- `ui-tests` is not required: put it in the quick tier for UI paths, or the full tier.
+- Codex review fires on every run while disabled → drop the trigger.
+- Three `check_run` listeners fire on every check in the repo → trigger from the deploy.
+- `main-health` and the warm push run overlap → fold into one.
