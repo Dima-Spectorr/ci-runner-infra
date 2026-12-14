@@ -580,6 +580,21 @@ on:
         required: false
         default: ''
         type: string
+      full-batch-max:
+        description: >-
+          Opt-in, with `full-check`. Above 0 (at most 16), the lane batches up
+          to this many ready pull requests into ONE full run on their combined
+          result: a `lane/batch-*` branch (the base tip with each head merged
+          in order), dispatched with inputs pr=batch, head-sha, members and
+          base-sha. Green, each member gets `full-check` on its own head and
+          merges in order; red, the batch splits in half until the breaking
+          pull request is alone. The merge App needs Checks Read and write,
+          and `full-workflow` must implement the batch contract in
+          docs/merge-lane.md. 0, the default, runs one full run per pull
+          request.
+        required: false
+        default: 0
+        type: number
       priority-label-prefix:
         description: >-
           Labels beginning with this prefix carry a number that orders the lane,
@@ -875,6 +890,7 @@ jobs:
           MERGED_RESULT_READ_TOKEN: ${{ github.token }}
           FULL_CHECK: ${{ inputs.full-check }}
           FULL_WORKFLOW: ${{ inputs.full-workflow }}
+          FULL_BATCH_MAX: ${{ inputs.full-batch-max }}
           PRIORITY_PREFIX: ${{ inputs.priority-label-prefix }}
           BASE_HEALTH_GRACE: ${{ inputs.base-health-grace-seconds }}
           BASE_HEALTH_MAX_STALENESS: ${{ inputs.base-health-max-staleness-seconds }}

@@ -70,6 +70,14 @@ FULL_CHECK="${FULL_CHECK:-}"
 FULL_WORKFLOW="${FULL_WORKFLOW:-}"
 if [ -n "$FULL_CHECK" ] && ! [[ "$FULL_WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
   echo "::error::full-check is '$FULL_CHECK' but full-workflow '$FULL_WORKFLOW' is not a workflow file name in .github/workflows — the lane cannot run the full tier, and will not merge without it"
+fi
+# The full tier, batched (`full-batch-max`, #1840). 0, the default, is the
+# per-PR full run of #1839 byte for byte: no branch, no extra read. See
+# `lane_full_batch_step`.
+FULL_BATCH_MAX="$(lane_full_batch_max "${FULL_BATCH_MAX:-}")"
+if [ "$FULL_BATCH_MAX" -gt 0 ] && [ -z "$FULL_CHECK" ]; then
+  echo "::warning::lane: full-batch-max is $FULL_BATCH_MAX but full-check is empty — there is no full tier to batch, so nothing is batched"
+  FULL_BATCH_MAX=0
   exit 1
 fi
 # Named environment variables the check's container is handed
@@ -2179,6 +2187,20 @@ lane_full_gate() {
   fi
 
   LANE_FULL_VERDICT="$plan"
+  # BATCHED (#1840): a head ready for its full run joins the next batch instead
+  # of being dispatched alone — unless a batch already holds it on this head.
+  if [ "$plan" = dispatch:full ] && [ "${FULL_BATCH_MAX:-0}" -gt 0 ]; then
+    lane_full_batch_load
+    if [ -n "$LANE_BATCH_UNREAD" ]; then
+      LANE_FULL_VERDICT="wait:full-unread batches unread"
+    elif [ "${LANE_BATCH_MEMBER[$num]:-}" != "" ] && [ "${LANE_BATCH_MEMBER[$num]%% *}" = "$sha" ]; then
+      LANE_FULL_VERDICT="wait:full(batch) ${LANE_BATCH_MEMBER[$num]#* }"
+    else
+      LANE_BATCH_NEXT+=("$num:$sha:$ref")
+      LANE_FULL_VERDICT="wait:full(batch-next)"
+    fi
+    return 0
+  fi
   case "$plan" in
     dispatch:full)
       LANE_FULL_DISPATCHED[$sha]=1
@@ -2235,6 +2257,311 @@ lane_comment_full_red_once() {
     "$(full_red_marker "$sha")")" --silent 2>&1; then
     echo "::warning::could not comment #$num's red '$FULL_CHECK' — it is still visible in the run log" >&2
   fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# THE FULL TIER, BATCHED (`full-batch-max`, #1840).
+#
+# The decisions are pure functions in merge-lane-decision.sh
+# (`lane_batch_select`, `lane_batch_split`, `lane_batch_chain`,
+# `lane_batch_verdict`, `lane_batch_manifest`); these gather facts and act.
+#
+# A BATCH IS ITS BRANCH. `lane/batch-<run>-<attempt>-<seq>` is the base tip with
+# each member's head merged in order through the merges API (a `--no-ff` merge
+# commit each, made server-side: no checkout, no hook, no token in a git
+# process). Every merge commit carries the manifest line, so the branch's tip
+# says what it is. Each pass lists the live `lane/batch-*` branches and the
+# full workflow's runs on them, and that is the whole state: nothing is kept
+# between runs, and a cancelled lane loses nothing.
+#
+# WHO WRITES WHAT. The branch and its merges: the merge App (GH_TOKEN), which
+# already updates pull request branches. The dispatch: the run's own token
+# (LANE_RERUN_TOKEN), as the per-PR dispatch. The vouch — a `full-check`
+# check-run on a member's head — the merge App, which needs `Checks: Read &
+# write` for it; see docs/merge-lane.md, "Batching the full tier".
+# ---------------------------------------------------------------------------
+declare -A LANE_BATCH_MEMBER=()
+LANE_BATCH_LOADED_PASS=''
+LANE_BATCH_UNREAD=''
+LANE_BATCHES=()
+LANE_BATCH_NEXT=()
+LANE_BATCH_SEQ=0
+LANE_BATCH_DELETE=()
+LANE_BATCH_MERGED=0
+# A branch with no run yet is a dispatch moments old — until this many seconds.
+FULL_BATCH_DISPATCH_GRACE="${FULL_BATCH_DISPATCH_GRACE:-600}"
+# Branch deletions a pass may make: a backlog of finished batches drains over a
+# few passes instead of spending one pass's quota on housekeeping.
+FULL_BATCH_DELETE_MAX="${FULL_BATCH_DELETE_MAX:-10}"
+
+# lane_full_batch_load — once a pass: every live batch, its run, its members.
+# Fills LANE_BATCHES (`branch tip status conclusion url attempt root base
+# members`) and LANE_BATCH_MEMBER[pr] = `<head> <branch>`. An unreadable list
+# sets LANE_BATCH_UNREAD: no head is batched or dispatched on a blind pass.
+lane_full_batch_load() {
+  [ "$LANE_BATCH_LOADED_PASS" != "${LANE_PASS_NO:-0}" ] || return 0
+  LANE_BATCH_LOADED_PASS="${LANE_PASS_NO:-0}"
+  LANE_BATCH_MEMBER=() LANE_BATCHES=() LANE_BATCH_NEXT=() LANE_BATCH_DELETE=() LANE_BATCH_UNREAD=''
+  local refs runs branch tip read date msg man status conclusion url line age now m
+  if ! refs="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/git/matching-refs/heads/lane/batch-" \
+    --jq '.[] | (.ref | sub("^refs/heads/"; "")) + " " + .object.sha' 2>/dev/null)" \
+    || ! runs="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/actions/workflows/$FULL_WORKFLOW/runs?event=workflow_dispatch&per_page=100" \
+      --jq '.workflow_runs[] | select(.head_branch | startswith("lane/batch-")) | [.head_branch, .head_sha, .status, (.conclusion // "-"), .html_url] | join(" ")' 2>/dev/null)"; then
+    LANE_BATCH_UNREAD=1
+    echo "lane: cannot read the lane/batch-* branches or the runs of $FULL_WORKFLOW on them — nothing is batched this pass"
+    return 0
+  fi
+  now="$(date -u +%s)"
+  while read -r branch tip; do
+    [ -n "$branch" ] || continue
+    if ! read="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/commits/$tip" --jq '.commit.committer.date, .commit.message' 2>/dev/null)"; then
+      LANE_BATCH_UNREAD=1
+      echo "lane: cannot read the tip of $branch — nothing is batched this pass"
+      return 0
+    fi
+    date="${read%%$'\n'*}" msg="${read#*$'\n'}"
+    if ! man="$(lane_batch_manifest "$msg")"; then
+      echo "lane: $branch carries no batch manifest — deleted as not the lane's"
+      LANE_BATCH_DELETE+=("$branch")
+      continue
+    fi
+    # The NEWEST run on this branch AT THIS TIP. The list is newest first.
+    line="$(awk -v b="$branch" -v s="$tip" '$1 == b && $2 == s { print $3, $4, $5; exit }' <<<"$runs")"
+    if [ -n "$line" ]; then
+      read -r status conclusion url <<<"$line"
+    else
+      age=$((now - $(date -u -d "$date" +%s 2>/dev/null || echo "$now")))
+      status=none conclusion=- url=-
+      [ "$age" -le "$FULL_BATCH_DISPATCH_GRACE" ] || status=none-stale
+    fi
+    LANE_BATCHES+=("$branch $tip $status $conclusion $url $man")
+    read -r _ _ _ m <<<"$man"
+    for m in ${m//,/ }; do LANE_BATCH_MEMBER[${m%%:*}]="${m#*:} $branch"; done
+  done <<<"$refs"
+}
+
+# One per-PR full run (#1839's dispatch), for a head the batch cannot hold: it
+# conflicts with the batch, or its batch split past the depth. Never twice.
+lane_full_dispatch_one() { # <num> <sha> <ref>
+  local num="$1" sha="$2" ref="$3" err
+  [ -z "${LANE_FULL_DISPATCHED[$sha]:-}" ] || return 0
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "lane: dry-run — would dispatch $FULL_WORKFLOW on #$num ($ref @ ${sha:0:8}) alone"
+    return 0
+  fi
+  if err="$(GH_TOKEN="$LANE_RERUN_TOKEN" LANE_SNAP='' LANE_REPLAY='' gh api -X POST "repos/$R/actions/workflows/$FULL_WORKFLOW/dispatches" -f ref="$ref" -f "inputs[pr]=$num" -f "inputs[head-sha]=$sha" 2>&1)"; then
+    LANE_FULL_DISPATCHED[$sha]=1
+    echo "::notice::lane: dispatched $FULL_WORKFLOW on #$num ($ref @ ${sha:0:8}) alone"
+  else
+    echo "::warning::lane: could not dispatch $FULL_WORKFLOW on #$num alone: ${err//$'\n'/ }"
+  fi
+}
+
+# lane_full_batch_build <attempt> <root> <base-sha> <pr:sha:ref>... — the
+# branch, the merges, the dispatch. A member that conflicts with the batch so
+# far is left out and runs alone. Returns 0 when a batch was dispatched.
+lane_full_batch_build() {
+  local attempt="$1" root="$2" base="$3" branch c num sha ref members='' tip='' out err
+  shift 3
+  local -a alone=() in=()
+  LANE_BATCH_SEQ=$((LANE_BATCH_SEQ + 1))
+  branch="lane/batch-${GITHUB_RUN_ID:-0}-$attempt-$LANE_BATCH_SEQ"
+  [ -n "$root" ] || root="${GITHUB_RUN_ID:-0}-$LANE_BATCH_SEQ"
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "lane: dry-run — would build $branch on ${base:0:8} from $* and dispatch $FULL_WORKFLOW on it"
+    return 1
+  fi
+  if ! err="$(gh api -X POST "repos/$R/git/refs" -f ref="refs/heads/$branch" -f sha="$base" --silent 2>&1)"; then
+    echo "::warning::lane: could not create $branch: ${err//$'\n'/ } — nothing batched this pass"
+    return 1
+  fi
+  tip="$base"
+  for c in "$@"; do
+    IFS=: read -r num sha ref <<<"$c"
+    if out="$(gh api -X POST "repos/$R/merges" -f base="$branch" -f head="$sha" \
+      -f commit_message="$(printf 'merge-lane batch: #%s %s\n\n%s' "$num" "$sha" "$(lane_batch_manifest_line "$base" "$attempt" "$root" "${members:+$members,}$num:$sha")")" \
+      --jq '.sha // ""' 2>&1)" && [[ "$out" =~ ^[0-9a-f]{40}$ ]]; then
+      tip="$out"
+      members="${members:+$members,}$num:$sha"
+      in+=("$c")
+    else
+      # A 409 is a conflict with what the batch already holds. Anything else —
+      # an empty 204, a 5xx — is not a merge either; that head runs alone.
+      echo "lane: #$num left out of $branch (${out//$'\n'/ }) — it runs $FULL_WORKFLOW alone"
+      alone+=("$c")
+    fi
+  done
+  for c in "${alone[@]}"; do IFS=: read -r num sha ref <<<"$c"; lane_full_dispatch_one "$num" "$sha" "$ref"; done
+  if [ -z "$members" ]; then
+    LANE_BATCH_DELETE+=("$branch")
+    return 1
+  fi
+  if err="$(GH_TOKEN="$LANE_RERUN_TOKEN" LANE_SNAP='' LANE_REPLAY='' gh api -X POST "repos/$R/actions/workflows/$FULL_WORKFLOW/dispatches" -f ref="$branch" -f "inputs[pr]=batch" -f "inputs[head-sha]=$tip" -f "inputs[members]=$members" -f "inputs[base-sha]=$base" 2>&1)"; then
+    echo "::notice::lane: dispatched $FULL_WORKFLOW on $branch @ ${tip:0:8} for ${members//,/ } (attempt $attempt, base ${base:0:8})"
+    for c in ${members//,/ }; do LANE_FULL_DISPATCHED[${c#*:}]=1; done
+    return 0
+  fi
+  LANE_BATCH_DELETE+=("$branch")
+  if [ "$(lane_full_dispatch_refused "${err//$'\n'/ }")" = "update:behind(full-workflow-missing)" ]; then
+    echo "::warning::lane: $FULL_WORKFLOW refused the batch dispatch (${err//$'\n'/ }) — it must declare string inputs 'members' and 'base-sha' (docs/merge-lane.md, \"Batching the full tier\"); its members run alone"
+    for c in "${in[@]}"; do IFS=: read -r num sha ref <<<"$c"; lane_full_dispatch_one "$num" "$sha" "$ref"; done
+  else
+    echo "::warning::lane: could not dispatch $FULL_WORKFLOW on $branch: ${err//$'\n'/ } — tried again next pass"
+  fi
+  return 1
+}
+
+# lane_full_batch_check <num> <head> <conclusion> <summary> <details-url> — the
+# `full-check` check-run on a MEMBER's head, as the merge App. Returns 1 when
+# GitHub refused it: nothing that depends on it happens.
+lane_full_batch_check() {
+  local err
+  if err="$(gh api -X POST "repos/$R/check-runs" -f name="$FULL_CHECK" -f head_sha="$2" -f status=completed \
+    -f conclusion="$3" -f details_url="$5" -f "output[title]=$FULL_CHECK: $3 (batched)" -f "output[summary]=$4" --silent 2>&1)"; then
+    return 0
+  fi
+  echo "::warning::lane: could not post '$FULL_CHECK' ($3) on #$1 @ ${2:0:8}: ${err//$'\n'/ } — the merge App needs 'Checks: Read & write', accepted on this installation"
+  return 1
+}
+
+# lane_full_batch_step <merges-allowed> — after the walk, in the deciding walk
+# only: settle every live batch, start the next one, delete what is done.
+# Sets LANE_BATCH_MERGED to the merges it made, which count as actions.
+lane_full_batch_step() {
+  local allowed="$1" entry branch tip status conclusion url base attempt root members verdict
+  local m pr head f tipnow chain k i merged_now ok expect msha parent st ref
+  local -a mem=() chainargs=() fresh=() keep=() halves=() sel=()
+  declare -A HEAD_NOW=() REF_NOW=()
+  LANE_BATCH_MERGED=0
+  [ "${FULL_BATCH_MAX:-0}" -gt 0 ] && [ "$LANE_WALK_ROLE" = decide ] || return 0
+  lane_full_batch_load
+  [ -z "$LANE_BATCH_UNREAD" ] || return 0
+  for entry in "${LANE_BATCHES[@]}"; do
+    read -r branch tip status conclusion url base attempt root members <<<"$entry"
+    verdict="$(lane_batch_verdict "$status" "$conclusion" "$attempt" "$members" "" "")"
+    [ "$verdict" != wait ] || { echo "lane: $branch — $FULL_WORKFLOW ${status} for ${members//,/ }"; continue; }
+    # Every member read fresh: open, merged, on which head, merged as what.
+    IFS=, read -r -a mem <<<"$members"
+    chainargs=() ok=ok
+    for m in "${mem[@]}"; do
+      pr="${m%%:*}" head="${m#*:}"
+      if ! mapfile -t fresh < <(LANE_SNAP='' gh api "repos/$R/pulls/$pr" \
+        --jq '.state, (.merged | tostring), (.merge_commit_sha // "-"), .head.sha, .head.ref' 2>/dev/null) || [ "${#fresh[@]}" -ne 5 ]; then
+        chainargs+=("$pr:$head:unread:-:-")
+        continue
+      fi
+      HEAD_NOW[$pr]="${fresh[3]}" REF_NOW[$pr]="${fresh[4]}"
+      parent=-
+      if [ "${fresh[1]}" = true ]; then
+        parent="$(LANE_SNAP='' gh api "repos/$R/commits/${fresh[2]}" --jq '.parents[0].sha' 2>/dev/null)" || parent=-
+      elif [ "${fresh[0]}" != open ] || [ "${fresh[3]}" != "$head" ]; then
+        [ "$ok" != ok ] || ok="moved:#$pr"
+      fi
+      chainargs+=("$pr:$head:${fresh[1]}:${fresh[2]}:${parent:--}")
+    done
+    chain=''
+    if [ "$conclusion" = success ]; then
+      if tipnow="$(lane_read_base_tip)"; then chain="$(lane_batch_chain "$base" "$tipnow" "${chainargs[@]}")"; else chain="moved:unread"; fi
+    fi
+    verdict="$(lane_batch_verdict "$status" "$conclusion" "$attempt" "$members" "$chain" "$ok")"
+    echo "lane: $branch ($FULL_WORKFLOW $conclusion, attempt $attempt, ${members//,/ }) — $verdict${url:+ $url}"
+    case "$verdict" in
+      vouch:*)
+        k="${verdict#vouch:}" expect="$tipnow"
+        # THE ONLY PATH THAT POSTS A GREEN `full-check`, and only after reading
+        # a COMPLETED, SUCCESSFUL run of `full-workflow` whose head is this
+        # `lane/batch-*` branch AT the tip that carries the manifest. A member
+        # is vouched only if that tip CONTAINS its head: a manifest naming a
+        # head the tested tree does not hold vouches for nothing.
+        for ((i = k; i < ${#mem[@]}; i++)); do
+          head="${mem[i]#*:}"
+          if [ "$(LANE_SNAP='' gh api "repos/$R/compare/$head...$tip" --jq '.behind_by' 2>/dev/null)" != 0 ]; then
+            echo "::warning::lane: $branch's tip ${tip:0:8} does not contain #${mem[i]%%:*}'s head ${head:0:8} — not vouched; the batch is deleted"
+            LANE_BATCH_DELETE+=("$branch")
+            continue 2
+          fi
+        done
+        if [ "$DRY_RUN" = "true" ]; then
+          echo "lane: dry-run — would vouch and merge ${members//,/ } from $branch"
+          continue
+        fi
+        merged_now=0
+        for ((i = k; i < ${#mem[@]}; i++)); do
+          pr="${mem[i]%%:*}" head="${mem[i]#*:}"
+          if [ "$LANE_BATCH_MERGED" -ge "$allowed" ]; then
+            echo "lane: $branch — max-actions reached; #$pr and the rest merge on the next run (its own merges are all that moved the base)"
+            break
+          fi
+          lane_full_batch_check "$pr" "$head" success "vouched by batch ${tip:0:12}, run $url — $FULL_CHECK passed on the combined result of ${members//,/ } on ${base:0:12}" "$url" || break
+          lane_take_action "$pr" "$head" "merge:batch $branch" || break
+          LANE_BATCH_MERGED=$((LANE_BATCH_MERGED + 1)) merged_now=$((merged_now + 1))
+          # Re-read before the next: the base must be this merge and nothing
+          # else, or the rest is no longer the tree the full run tested.
+          msha="$(LANE_SNAP='' gh api "repos/$R/pulls/$pr" --jq '.merge_commit_sha // ""' 2>/dev/null)" || msha=''
+          parent="$(LANE_SNAP='' gh api "repos/$R/commits/$msha" --jq '.parents[0].sha' 2>/dev/null)" || parent=''
+          if [ -z "$msha" ] || [ "$parent" != "$expect" ] || [ "$(lane_read_base_tip)" != "$msha" ]; then
+            echo "::warning::lane: $LANE_BASE moved by more than #$pr's merge — the rest of $branch is not merged; it is rebuilt"
+            break
+          fi
+          expect="$msha"
+        done
+        [ "$((k + merged_now))" -lt "${#mem[@]}" ] || LANE_BATCH_DELETE+=("$branch")
+        ;;
+      rebuild:*)
+        LANE_BATCH_DELETE+=("$branch")
+        ;;
+      split)
+        LANE_BATCH_DELETE+=("$branch")
+        keep=()
+        for m in "${mem[@]}"; do [ "${HEAD_NOW[${m%%:*}]:-}" != "${m#*:}" ] || keep+=("$m"); done
+        mapfile -t halves < <(lane_batch_split "$(IFS=,; echo "${keep[*]}")")
+        for f in "${halves[@]}"; do
+          [ -n "$f" ] || continue
+          sel=()
+          for m in ${f//,/ }; do sel+=("$m:${REF_NOW[${m%%:*}]}"); done
+          if [ "$LANE_BATCH_MERGED" -eq 0 ]; then lane_full_batch_build "$((attempt + 1))" "$root" "$LANE_PASS_BASE" "${sel[@]}" || true; fi
+        done
+        ;;
+      red)
+        LANE_BATCH_DELETE+=("$branch")
+        pr="${members%%:*}" head="${members#*:}"
+        if [ "${HEAD_NOW[$pr]:-}" = "$head" ] && [ "$DRY_RUN" != "true" ]; then
+          lane_full_batch_check "$pr" "$head" failure "$FULL_CHECK failed on batch ${tip:0:12} ($url), which held only this pull request on ${base:0:12}" "$url" \
+            && lane_comment_full_red_once "$pr" "$head"
+        fi
+        ;;
+      alone)
+        LANE_BATCH_DELETE+=("$branch")
+        for m in "${mem[@]}"; do
+          pr="${m%%:*}" head="${m#*:}"
+          [ "${HEAD_NOW[$pr]:-}" != "$head" ] || lane_full_dispatch_one "$pr" "$head" "${REF_NOW[$pr]}"
+        done
+        ;;
+    esac
+  done
+
+  # THE NEXT BATCH, from the heads the walk found ready — onto the tip this
+  # pass read, so never after this pass merged anything (the next pass reads
+  # the new one).
+  if [ "$LANE_BATCH_MERGED" -eq 0 ] && [ "${#LANE_BATCH_NEXT[@]}" -gt 0 ]; then
+    mapfile -t sel < <(lane_batch_select "$FULL_BATCH_MAX" "${LANE_BATCH_NEXT[@]}")
+    if [ "${#sel[@]}" -ge 2 ]; then
+      lane_full_batch_build 1 '' "$LANE_PASS_BASE" "${sel[@]}" || true
+    elif [ "${#LANE_BATCH_NEXT[@]}" -eq 1 ]; then
+      IFS=: read -r pr head ref <<<"${LANE_BATCH_NEXT[0]}"
+      lane_full_dispatch_one "$pr" "$head" "$ref"
+    fi
+  fi
+
+  # Housekeeping, bounded. A 404/422 is a branch already gone.
+  st=0
+  for branch in "${LANE_BATCH_DELETE[@]}"; do
+    [ "$st" -lt "$FULL_BATCH_DELETE_MAX" ] || { echo "lane: $(( ${#LANE_BATCH_DELETE[@]} - st )) finished batch branch(es) left for the next pass"; break; }
+    st=$((st + 1))
+    if [ "$DRY_RUN" = "true" ]; then echo "lane: dry-run — would delete $branch"; continue; fi
+    gh api -X DELETE "repos/$R/git/refs/heads/$branch" --silent 2>/dev/null || echo "lane: could not delete $branch — tried again next pass"
+  done
   return 0
 }
 
@@ -3199,6 +3526,17 @@ lane_walk() {
 
   # What a full walk costs here, for budgeting a read after a clock wait.
   LANE_LAST_WALK_SECONDS=$(($(date -u +%s) - walk_began))
+
+  # THE FULL TIER, BATCHED (#1840): settle the live batches and start the next.
+  # Merges a green batch's members, in order, as actions of this pass; a pass
+  # that merged any acts on nothing else, and the next pass re-reads the world.
+  if [ "${FULL_BATCH_MAX:-0}" -gt 0 ]; then
+    lane_full_batch_step "$((MAX_ACTIONS - acted))"
+    if [ "$LANE_BATCH_MERGED" -gt 0 ]; then
+      PASS_ACTED="$LANE_BATCH_MERGED"
+      return 0
+    fi
+  fi
 
   if [ "${#candidates[@]}" -eq 0 ]; then
     echo "lane: nothing actionable this pass"

@@ -969,6 +969,73 @@ clash_is __none__ "a modified file claims nothing" \
 clash_is __none__ "a removed holder frees its number" \
   "added${T}docs/adr/0249-mine.md${T}"$'\n'"removed${T}docs/adr/0249-x.md${T}" "docs/adr/0249-x.md"
 
+# ---------------------------------------------------------------------------
+# #1840 — THE FULL TIER, BATCHED. Exact match throughout.
+is() { # <want> <description> <command...>
+  local want="$1" desc="$2" got
+  shift 2
+  got="$("$@")" || true
+  if [ "$got" = "$want" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  want: %s\n  got:  %s\n' "$desc" "$want" "$got"
+  fi
+}
+B0=$(printf 'b%.0s' {1..40}); B0="${B0//b/0}"
+SA=$(printf 'a%.0s' {1..40}) SB=$(printf 'b%.0s' {1..40}) SC=$(printf 'c%.0s' {1..40}) SD=$(printf 'd%.0s' {1..40})
+M1=$(printf '1%.0s' {1..40}) M2=$(printf '2%.0s' {1..40})
+is 0 "batch max: empty is off" lane_full_batch_max ""
+is 0 "batch max: not a number is off" lane_full_batch_max "four"
+is 0 "batch max: negative is off" lane_full_batch_max "-3"
+is 4 "batch max: a number is itself" lane_full_batch_max " 4 "
+is 8 "batch max: leading zero is decimal, not octal" lane_full_batch_max "08"
+is 16 "batch max: capped at 16" lane_full_batch_max "40"
+
+MAN="$(lane_batch_manifest_line "$B0" 2 77-1 "7:$SA,9:$SB")"
+is "merge-lane-batch: base=$B0 attempt=2 root=77-1 members=7:$SA,9:$SB" "manifest line format" printf '%s' "$MAN"
+is "$B0 2 77-1 7:$SA,9:$SB" "manifest read back from a commit message" lane_batch_manifest "$(printf 'merge-lane batch: #9 %s\n\n%s\n' "$SB" "$MAN")"
+is "$B0 1 77-1 7:$SA" "the LAST manifest line wins" lane_batch_manifest "$(printf '%s\n%s\n' "$MAN" "$(lane_batch_manifest_line "$B0" 1 77-1 "7:$SA")")"
+is "" "no manifest: nothing" lane_batch_manifest "an ordinary commit"
+is "" "a short sha is not a manifest" lane_batch_manifest "merge-lane-batch: base=abc attempt=1 root=1 members=7:$SA"
+is "" "a member without a sha is not a manifest" lane_batch_manifest "merge-lane-batch: base=$B0 attempt=1 root=1 members=7"
+is "" "a member numbered 0 is not a manifest" lane_batch_manifest "merge-lane-batch: base=$B0 attempt=1 root=1 members=0:$SA"
+is "" "an empty member list is not a manifest" lane_batch_manifest "merge-lane-batch: base=$B0 attempt=1 root=1 members="
+
+is $'5:s5:r5\n9:s9:r9' "select: oldest first, up to max" lane_batch_select 2 12:s12:r12 9:s9:r9 5:s5:r5
+is "" "select: one candidate is not a batch" lane_batch_select 4 9:s9:r9
+is "" "select: max 1 is not a batch" lane_batch_select 1 9:s9:r9 5:s5:r5
+is $'5:s5:r5\n9:s9:r9\n12:s12:r12' "select: fewer than max takes them all, numerically" lane_batch_select 4 12:s12:r12 9:s9:r9 5:s5:r5
+
+is $'1:a,2:b\n3:c,4:d' "split: even halves" lane_batch_split "1:a,2:b,3:c,4:d"
+is $'1:a,2:b\n3:c' "split: odd, first half larger" lane_batch_split "1:a,2:b,3:c"
+is $'1:a\n2:b' "split: two to one each" lane_batch_split "1:a,2:b"
+is "1:a" "split: one stays one" lane_batch_split "1:a"
+
+is "ok:0" "chain: nothing merged, tip is the base" lane_batch_chain "$B0" "$B0" "7:$SA:false:-:-" "9:$SB:false:-:-"
+is "ok:1" "chain: first member landed on the base, tip is its merge" lane_batch_chain "$B0" "$M1" "7:$SA:true:$M1:$B0" "9:$SB:false:-:-"
+is "ok:2" "chain: both landed in order" lane_batch_chain "$B0" "$M2" "7:$SA:true:$M1:$B0" "9:$SB:true:$M2:$M1"
+is "moved:the base is at cccccccc, not 00000000" "chain: someone else pushed, nothing of ours landed" lane_batch_chain "$B0" "$SC" "7:$SA:false:-:-" "9:$SB:false:-:-"
+is "moved:the base is at cccccccc, not 11111111" "chain: someone pushed after our first merge" lane_batch_chain "$B0" "$SC" "7:$SA:true:$M1:$B0" "9:$SB:false:-:-"
+is "moved:#7 landed on dddddddd, not 00000000" "chain: our member landed on someone else's commit" lane_batch_chain "$B0" "$M1" "7:$SA:true:$M1:$SD" "9:$SB:false:-:-"
+is "moved:#9 merged after an unmerged member" "chain: out of order" lane_batch_chain "$B0" "$M2" "7:$SA:false:-:-" "9:$SB:true:$M2:$B0"
+is "moved:unread #9" "chain: an unread member is not a landed one" lane_batch_chain "$B0" "$B0" "7:$SA:false:-:-" "9:$SB:unread:-:-"
+is "moved:unread" "chain: an unread tip" lane_batch_chain "$B0" "" "7:$SA:false:-:-"
+
+is wait "verdict: queued" lane_batch_verdict queued - 1 "7:a,9:b" "" ""
+is wait "verdict: in progress" lane_batch_verdict in_progress - 1 "7:a,9:b" "" ""
+is wait "verdict: no run yet, inside the grace" lane_batch_verdict none - 1 "7:a,9:b" "" ""
+is "rebuild:no run was started for it" "verdict: no run past the grace" lane_batch_verdict none-stale - 1 "7:a,9:b" "" ""
+is "vouch:0" "verdict: green, base unmoved, heads unchanged" lane_batch_verdict completed success 1 "7:a,9:b" ok:0 ok
+is "vouch:1" "verdict: green, first member already merged" lane_batch_verdict completed success 1 "7:a,9:b" ok:1 ok
+is "rebuild:the base is at cccccccc, not 00000000" "verdict: green but the base moved" lane_batch_verdict completed success 1 "7:a,9:b" "moved:the base is at cccccccc, not 00000000" ok
+is "rebuild:head #9 moved" "verdict: green but a head moved" lane_batch_verdict completed success 1 "7:a,9:b" ok:0 "moved:#9"
+is split "verdict: red, two members, attempt 1" lane_batch_verdict completed failure 1 "7:a,9:b" "" ok
+is split "verdict: red, attempt 2 still splits" lane_batch_verdict completed failure 2 "7:a,9:b,11:c" "" ok
+is alone "verdict: red at the split depth runs each alone" lane_batch_verdict completed failure 3 "7:a,9:b" "" ok
+is red "verdict: red with one member" lane_batch_verdict completed failure 3 "7:a" "" ok
+is red "verdict: red with one member at attempt 1" lane_batch_verdict completed failure 1 "7:a" "" ok
+is "rebuild:its run ended cancelled" "verdict: cancelled is rebuilt" lane_batch_verdict completed cancelled 1 "7:a,9:b" "" ok
+is "rebuild:its run ended timed_out" "verdict: timed out is rebuilt" lane_batch_verdict completed timed_out 1 "7:a,9:b" "" ok
+
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane-decision: $FAIL failed, $PASS passed"
   exit 1

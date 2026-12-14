@@ -1,6 +1,6 @@
 # Full suite at merge time — spec + plan (DRAFT, awaiting approval)
 
-Status: Step 1 implemented in the pull request that closes #1839 (approved 2026-12-14). First consumer: IntegrateIT. Extends
+Status: Step 1 implemented in the pull request that closes #1839 (approved 2026-12-14); step 3 (batching) in the one that closes #1840. First consumer: IntegrateIT. Extends
 [`ci-tiered-model.md`](ci-tiered-model.md) and [`merge-lane.md`](merge-lane.md).
 
 ## Problem (measured, IntegrateIT, 2026-12-13 → 14, ~130 PRs/day)
@@ -74,10 +74,19 @@ change is the last rollout step and the first rollback step.
 - Dispatch is by the merge App on in-repo branches only; fork PRs are never
   dispatched. The full workflow keeps the permissions the PR's own run has
   today (`contents: read`, `id-token: write` on the test shards); no new secret.
-- Posting `ci-full` on a head sha needs `checks: write` on the merge App. That
-  is a permission change, which the installation must accept, and a forged
-  green is the threat. Only the lane posts it, only after reading a green
-  `ci-full` run whose head is the batch branch it created.
+- Posting `ci-full` on a head sha (Phase 2, #1840) uses the merge App's token,
+  which needs `Checks: Read & write` — a permission change each installation
+  must accept. The run's own token was rejected: it would need `checks: write`
+  on the reusable lane job, and a callee asking for more than its caller grants
+  fails at startup for every consumer that has not edited its caller. So the
+  required `ci-full` must not be pinned to one integration (per-PR runs post it
+  as GitHub Actions, batches as the merge App).
+- A forged green is the threat. Exactly one code path posts a green `ci-full`:
+  after reading a completed, successful `workflow_dispatch` run of the full
+  workflow whose `head_branch` is a `lane/batch-*` branch and whose `head_sha`
+  is that branch's tip carrying the lane's manifest, and only for a member whose
+  head that tip contains (`compare` `behind_by == 0`). Base or head moved → no
+  vouch. Details: merge-lane.md, "Batching the full tier".
 
 ## What this changes for a developer — honest numbers
 
