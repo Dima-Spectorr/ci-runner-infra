@@ -701,6 +701,235 @@ lane_full_dispatch_refused() {
 }
 
 # ---------------------------------------------------------------------------
+# THE FULL TIER, BATCHED (`full-batch-max`, #1840). Phase 2 of
+# docs/ci-full-suite-at-merge.md: instead of one full run per ready pull
+# request, the lane merges up to `full-batch-max` of them onto the base tip as
+# a `lane/batch-*` branch and runs the full tier ONCE on that combined result.
+# Green: each member gets `full-check` and merges in order. Red: the batch is
+# split in half until the pull request that breaks it is alone.
+#
+# The lane keeps no state. A batch is its branch, and the branch's tip commit
+# carries the manifest these functions read back (`lane_batch_manifest`).
+# ---------------------------------------------------------------------------
+
+# How deep a batch may split before its members are run alone (#1840).
+#
+# A batch of N halves to single pull requests in ceil(log2 N) splits, and that
+# is the only way a ONE-culprit batch is ever split. Two red halves of the same
+# batch mean the cause is not one member — a red base, a flaky shard, two bad
+# pull requests — and splitting further would spend up to 2N-1 full runs
+# answering a question bisection cannot answer. So after the second split
+# (attempt 3) a red batch is not split again: each member falls back to the
+# per-PR full run of Phase 1, judged on its own head, where a red base or a
+# flake is charged to nobody's combination. Total full runs for one original
+# batch of N are therefore at most 1 + 2 + 4 + N.
+LANE_FULL_BATCH_SPLIT_DEPTH=3
+
+# lane_full_batch_max <raw> — the input as a count: a non-negative integer, at
+# most 16 (a batch that large reds on almost anything and bisects at length);
+# anything else is 0, which is Phase 1 byte for byte.
+lane_full_batch_max() {
+  local raw="${1:-}"
+  raw="${raw//[[:space:]]/}"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    raw=$((10#$raw))
+    [ "$raw" -le 16 ] || raw=16
+    echo "$raw"
+  else
+    echo 0
+  fi
+}
+
+# lane_batch_manifest_line <base-sha> <attempt> <root> <members>
+# The one line the lane writes into every merge commit it makes on a batch
+# branch. `members` is `<pr>:<head-sha>,...` in merge order.
+lane_batch_manifest_line() {
+  printf 'merge-lane-batch: base=%s attempt=%s root=%s members=%s\n' "$1" "$2" "$3" "$4"
+}
+
+# lane_batch_manifest <commit-message> — prints `base attempt root members`
+# from the LAST manifest line in the message, or nothing (and 1) when there is
+# none or it does not parse. Every field is validated: a sha is 40 hex, a
+# member is `<digits>:<40 hex>`, and a manifest with no member is no manifest.
+lane_batch_manifest() {
+  local msg="${1:-}" line='' l base attempt root members m
+  while IFS= read -r l; do
+    l="${l%$'\r'}"
+    [[ "$l" == 'merge-lane-batch: '* ]] && line="$l"
+  done <<<"$msg"
+  [ -n "$line" ] || return 1
+  [[ "$line" =~ ^merge-lane-batch:\ base=([0-9a-f]{40})\ attempt=([0-9]+)\ root=([A-Za-z0-9_-]+)\ members=([0-9a-f:,]+)$ ]] || return 1
+  base="${BASH_REMATCH[1]}" attempt="${BASH_REMATCH[2]}" root="${BASH_REMATCH[3]}" members="${BASH_REMATCH[4]}"
+  [[ "$members" =~ ^[0-9]+:[0-9a-f]{40}(,[0-9]+:[0-9a-f]{40})*$ ]] || return 1
+  for m in ${members//,/ }; do [ "${m%%:*}" -gt 0 ] 2>/dev/null || return 1; done
+  echo "$base $attempt $root $members"
+}
+
+# lane_batch_branch_name <name> — 0 only for a name the lane makes:
+# `lane/batch-<run>-<attempt>-<seq>`, all three numbers. Anything else listed
+# under the prefix is never read as a batch and never deleted (F6).
+lane_batch_branch_name() {
+  [[ "${1:-}" =~ ^lane/batch-[0-9]+-[0-9]+-[0-9]+$ ]]
+}
+
+# lane_batch_provenance <tip-author> <app-login> <status> <run-actor>
+#                       <dispatch-actor> <workflow-blob-at-tip> <at-base>
+#
+# Is this batch the lane's own? (#1840, security review F1/F5.) Measured
+# 2026-12-14: a merges-API commit the merge App makes is authored by
+# `<app-slug>[bot]` (committer web-flow, verified); a dispatch made with a lane
+# job's own token has `triggering_actor` github-actions[bot]. So:
+#   - the tip's author is the merge App (an empty <app-login> trusts nothing);
+#   - a run that exists was triggered by <dispatch-actor> (a human re-run is a
+#     different actor, and is rebuilt rather than believed);
+#   - a COMPLETED run's full workflow at the tip is byte-identical (same blob)
+#     to the one at the base, read: a batch whose members changed what
+#     `full-check` runs can neither vouch nor charge a red.
+# Prints `ok` or `refuse:<why>`. Fails closed: anything unread refuses.
+lane_batch_provenance() {
+  local author="${1:-}" app="${2:-}" status="${3:-}" actor="${4:-}" want="${5:-}" wf_tip="${6:-}" wf_base="${7:-}"
+  if [ -z "$app" ] || [ "$author" != "$app" ]; then
+    echo "refuse:its tip is authored by '${author:-unread}', not the merge App '${app:-unknown}'"
+    return 0
+  fi
+  case "$status" in
+    none | none-stale) ;;
+    *)
+      if [ -z "$want" ] || [ "$actor" != "$want" ]; then
+        echo "refuse:its run was triggered by '${actor:-unread}', not the lane's '$want'"
+        return 0
+      fi
+      ;;
+  esac
+  if [ "$status" = completed ]; then
+    if [ -z "$wf_tip" ] || [ -z "$wf_base" ] || [ "$wf_tip" = - ] || [ "$wf_tip" != "$wf_base" ]; then
+      echo "refuse:the full workflow at its tip (${wf_tip:-unread}) is not the one at its base (${wf_base:-unread})"
+      return 0
+    fi
+  fi
+  echo ok
+}
+
+# lane_batch_select <max> <candidate>... — which ready pull requests form the
+# next batch: up to <max>, OLDEST FIRST (lowest number), each `<pr>:<sha>:<ref>`.
+# Prints one per line. Fewer than two is not a batch — a lone pull request runs
+# the per-PR full run, which needs no branch — and prints nothing.
+lane_batch_select() {
+  local max="${1:-0}"
+  shift || true
+  [[ "$max" =~ ^[0-9]+$ ]] && [ "$max" -ge 2 ] && [ "$#" -ge 2 ] || return 0
+  printf '%s\n' "$@" | LC_ALL=C sort -t: -k1,1n | head -n "$max"
+}
+
+# lane_batch_split <members> — the two halves of a member list, one per line,
+# the first half the larger when the count is odd. One member prints itself.
+lane_batch_split() {
+  local -a m=()
+  IFS=, read -r -a m <<<"${1:-}"
+  local n="${#m[@]}" half
+  [ "$n" -gt 0 ] || return 0
+  if [ "$n" -eq 1 ]; then echo "${m[0]}"; return 0; fi
+  half=$(((n + 1) / 2))
+  (IFS=,; echo "${m[*]:0:half}")
+  (IFS=,; echo "${m[*]:half}")
+}
+
+# lane_batch_chain <base-sha> <tip-sha> <member>... — how far a GREEN batch has
+# already landed, and whether anything else did.
+#
+# Each <member> is `<pr>:<head>:<merged>:<merge-sha>:<parent-sha>`, in batch
+# order, from a fresh read of the pull request (`merged` true|false, the merge
+# commit and its first parent; `-` when not merged). The base may have moved
+# since the batch was built ONLY by the batch's own merges, in order: the first
+# landed member's merge commit sits on <base-sha>, the next on that, and the tip
+# is the last of them. Anything else on the base means the combined result the
+# full run tested is no longer what merging the rest would produce.
+#
+# Prints `ok:<k>` — the first k members have landed, the tip is the last of
+# them (k=0: the tip is still <base-sha>) — or `moved:<why>`.
+lane_batch_chain() {
+  local base="${1:-}" tip="${2:-}" expect member pr head merged msha parent k=0 gap=''
+  shift 2 || true
+  [[ "$base" =~ ^[0-9a-f]{40}$ ]] && [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || { echo "moved:unread"; return 0; }
+  expect="$base"
+  for member in "$@"; do
+    IFS=: read -r pr head merged msha parent <<<"$member"
+    if [ "$merged" = true ]; then
+      [ -z "$gap" ] || { echo "moved:#$pr merged after an unmerged member"; return 0; }
+      [ "$parent" = "$expect" ] || { echo "moved:#$pr landed on ${parent:0:8}, not ${expect:0:8}"; return 0; }
+      expect="$msha"
+      k=$((k + 1))
+    elif [ "$merged" = false ]; then
+      gap=1
+    else
+      echo "moved:unread #$pr"
+      return 0
+    fi
+  done
+  if [ "$tip" = "$expect" ]; then echo "ok:$k"; else echo "moved:the base is at ${tip:0:8}, not ${expect:0:8}"; fi
+}
+
+# lane_batch_verdict <status> <conclusion> <attempt> <members> <chain> <heads>
+#
+# What to do with one batch this pass. <status>/<conclusion> are its run's
+# (`none` status: no run found yet; `none-stale`: none, and the branch is older
+# than the dispatch grace). <chain> is `lane_batch_chain`'s answer (asked only
+# of a green batch, so anything for the rest). <heads> is `ok` when every
+# member NOT YET MERGED is still open on the head the batch merged, else
+# `moved:<pr>`.
+#
+# Prints one of:
+#   wait               queued, in progress, or dispatched moments ago
+#   vouch:<k>          green, base moved by nothing but its own first k members,
+#                      every remaining head unchanged: vouch and merge the rest
+#   rebuild:<why>      green but stale, or cancelled/timed out, or orphaned:
+#                      delete the branch; its members are candidates again
+#   split              red with more than one member: test each half
+#   red                red with one member: that pull request is `skip:full-red`
+#   alone              red past LANE_FULL_BATCH_SPLIT_DEPTH: each member runs
+#                      the per-PR full run on its own head
+lane_batch_verdict() {
+  local status="${1:-}" conclusion="${2:-}" attempt="${3:-}" members="${4:-}" chain="${5:-}" heads="${6:-}"
+  case "$status" in
+    none-stale)
+      echo "rebuild:no run was started for it"
+      return 0
+      ;;
+    completed) ;;
+    *)
+      echo wait
+      return 0
+      ;;
+  esac
+  case "$conclusion" in
+    success)
+      case "$chain" in
+        ok:*) ;;
+        *)
+          echo "rebuild:${chain#moved:}"
+          return 0
+          ;;
+      esac
+      if [ "$heads" != ok ]; then
+        echo "rebuild:head ${heads#moved:} moved"
+        return 0
+      fi
+      echo "vouch:${chain#ok:}"
+      ;;
+    failure)
+      if [[ "$members" != *,* ]]; then
+        echo red
+      elif [[ "$attempt" =~ ^[0-9]+$ ]] && [ "$attempt" -lt "$LANE_FULL_BATCH_SPLIT_DEPTH" ]; then
+        echo split
+      else
+        echo alone
+      fi
+      ;;
+    *) echo "rebuild:its run ended ${conclusion:-without a conclusion}" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # lane_batch_size — how many of one pass's ranking the lane may act on.
 #
 #   lane_batch_size <strict> <max_actions> <acted> <base_red>
