@@ -701,6 +701,67 @@ lane_full_dispatch_refused() {
 }
 
 # ---------------------------------------------------------------------------
+# THE FULL TIER'S MINIMUM BASE (`full-min-base`, #1838).
+#
+# `workflow_dispatch` runs `full-workflow` AS DEFINED AT THE DISPATCHED REF:
+# the pull request's branch, never the base. So a fix to the caller's full tier
+# on the base reaches no open pull request until that branch takes the base in.
+# Measured on IntegrateIT, 2026-12-14: in the full tier's first armed hour,
+# `full-check` failed on every branch cut before a clone fix that was already
+# on main (IntegrateIT #41959).
+#
+# `full-min-base` names the base-branch commit such a fix landed in. A head
+# that does not contain it is updated from the base before its full run is
+# dispatched or it joins a batch — the ordinary update, as for a branch that
+# predates the workflow file (`update:behind(full-workflow-missing)`). Empty,
+# the default, makes no read and changes nothing.
+#
+# lane_full_min_base_sha <input> — the input lower-cased when it is a commit
+#   sha (7 to 40 hex digits), empty when unset, `invalid` otherwise. An invalid
+#   one is a configuration error the caller logs and then IGNORES: a typo must
+#   never hold the queue.
+# ---------------------------------------------------------------------------
+lane_full_min_base_sha() {
+  local v="${1:-}"
+  v="${v//[[:space:]]/}"
+  v="${v,,}"
+  if [ -z "$v" ]; then
+    echo ''
+  elif [[ "$v" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "$v"
+  else
+    echo invalid
+  fi
+}
+
+# lane_full_min_base_on_base <status> — is the minimum base ON the base branch?
+#   <status> is `.status` of `compare/{base}...{min-base}`, `missing` when that
+#   compare answered 404 or 422 (no such commit), empty when it was unread.
+#   identical | behind          -> yes  (the base tip, or an ancestor of it)
+#   ahead | diverged | missing  -> no   (a configuration error: ignored)
+#   anything else               -> ''   (unread: asked again)
+lane_full_min_base_on_base() {
+  case "${1:-}" in
+    identical | behind) echo yes ;;
+    ahead | diverged | missing) echo no ;;
+    *) echo '' ;;
+  esac
+}
+
+# lane_full_min_base_verdict <status> — does the head contain the minimum base?
+#   <status> is `.status` of `compare/{min-base}...{head}`, empty when unread.
+#   ahead | identical -> ''  (it does: the dispatch goes ahead)
+#   behind | diverged -> update:behind(full-min-base)
+#   anything else     -> wait:full-unread full-min-base unread
+lane_full_min_base_verdict() {
+  case "${1:-}" in
+    ahead | identical) echo '' ;;
+    behind | diverged) echo "update:behind(full-min-base)" ;;
+    *) echo "wait:full-unread full-min-base unread" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # THE FULL TIER, BATCHED (`full-batch-max`, #1840). Phase 2 of
 # docs/ci-full-suite-at-merge.md: instead of one full run per ready pull
 # request, the lane merges up to `full-batch-max` of them onto the base tip as

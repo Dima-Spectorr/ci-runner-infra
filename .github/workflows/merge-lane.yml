@@ -595,6 +595,19 @@ on:
         required: false
         default: 0
         type: number
+      full-min-base:
+        description: >-
+          Opt-in, with `full-check`. A commit sha on the base branch that every
+          head must contain before the lane dispatches `full-workflow` for it
+          or puts it in a batch. A dispatch runs the workflow as defined on the
+          HEAD branch, so a fix to the full tier on the base reaches no older
+          branch until it takes the base in. A head without this commit is
+          `update:behind(full-min-base)` and updated first. A sha not on the
+          base branch is logged as an error and ignored. Bump it to the commit
+          of each full-tier fix. Empty (the default) changes nothing.
+        required: false
+        default: ''
+        type: string
       priority-label-prefix:
         description: >-
           Labels beginning with this prefix carry a number that orders the lane,
@@ -891,6 +904,7 @@ jobs:
           FULL_CHECK: ${{ inputs.full-check }}
           FULL_WORKFLOW: ${{ inputs.full-workflow }}
           FULL_BATCH_MAX: ${{ inputs.full-batch-max }}
+          FULL_MIN_BASE: ${{ inputs.full-min-base }}
           # The App the token above belongs to: a batch tip must be authored
           # by `<slug>[bot]` before the lane believes it (#1840).
           MERGE_APP_SLUG: ${{ steps.token.outputs.app-slug }}

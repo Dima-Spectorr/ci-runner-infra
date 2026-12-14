@@ -1788,6 +1788,21 @@ hands_the_full_batch_max_through() {
   matches "$code" '^          FULL_BATCH_MAX: \$\{\{ inputs\.full-batch-max \}\}$' || return 1
   printf '%s\n' "$code" | sed -n '/^      full-batch-max:$/,/^        type: number$/p' | grep -cx '        default: 0' >/dev/null
 }
+# #1838: `full-min-base` reaches the driver, off by default; a value that is
+# not a sha is logged and IGNORED — never a stopped lane, never a held queue.
+hands_the_full_min_base_through() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" '^          FULL_MIN_BASE: \$\{\{ inputs\.full-min-base \}\}$' || return 1
+  printf '%s\n' "$code" | sed -n '/^      full-min-base:$/,/^        type: string$/p' | grep -cx "        default: ''" >/dev/null
+}
+full_min_base_config_guard() {
+  local code block
+  code=$(code_of "$1")
+  block="$(printf '%s\n' "$code" | sed -n '/^if \[ "\$FULL_MIN_BASE" = invalid \]; then$/,/^fi$/p')"
+  matches "$block" "^  FULL_MIN_BASE=''$" || return 1
+  ! matches "$block" 'exit'
+}
 dispatches_only_from_the_deciding_walk() {
   matches "$(code_of "$1")" '^  \[ "\$LANE_WALK_ROLE" = decide \] \|\| return 0$'
 }
@@ -2321,6 +2336,8 @@ check reads_the_full_check_with_the_required_ones "$DRIVER" "the full-check's st
 check never_counts_the_full_check_as_required "$DRIVER" "the full-check is counted as a required check, so it is missing until dispatched and never dispatched (#1839)"
 check hands_the_full_tier_inputs_through "$CALLEE" "the callee does not hand full-check / full-workflow to the driver (#1839)"
 check hands_the_full_batch_max_through "$CALLEE" "the callee does not hand full-batch-max to the driver, or it is not off by default (#1840)"
+check hands_the_full_min_base_through "$CALLEE" "the callee does not hand full-min-base to the driver, or it is not off by default (#1838)"
+check full_min_base_config_guard "$DRIVER" "a full-min-base that is not a sha is no longer ignored, or it stops the lane (#1838)"
 check full_tier_config_guards "$DRIVER" "an unusable full-workflow no longer stops the lane, or full-batch-max without full-check stops it (#1840 F2)"
 check dispatches_only_from_the_deciding_walk "$DRIVER" "a fetch job can dispatch, so one pass starts the workflow once per job"
 check dispatches_with_the_run_token "$DRIVER" "the base-health dispatch does not use the run's own token"
@@ -2734,6 +2751,14 @@ mutate "the callee drops full-batch-max" "$CALLEE" \
   '/^          FULL_BATCH_MAX: /d' hands_the_full_batch_max_through
 mutate "full-batch-max defaults on" "$CALLEE" \
   '/^      full-batch-max:$/,/^        type: number$/s/^        default: 0$/        default: 4/' hands_the_full_batch_max_through
+mutate "the callee drops full-min-base" "$CALLEE" \
+  '/^          FULL_MIN_BASE: /d' hands_the_full_min_base_through
+mutate "full-min-base defaults to a sha" "$CALLEE" \
+  "/^      full-min-base:\$/,/^        type: string\$/s/^        default: ''\$/        default: 'abcdef1'/" hands_the_full_min_base_through
+mutate "an invalid full-min-base is kept" "$DRIVER" \
+  "/^if \\[ \"\\\$FULL_MIN_BASE\" = invalid \\]; then\$/,/^fi\$/{/^  FULL_MIN_BASE=''\$/d;}" full_min_base_config_guard
+mutate "an invalid full-min-base stops the lane" "$DRIVER" \
+  "s/^  FULL_MIN_BASE=''\$/  FULL_MIN_BASE=''; exit 1/" full_min_base_config_guard
 mutate "an unusable full-workflow only logs" "$DRIVER" \
   '/^  echo "::error::full-check is /{n;d;}' full_tier_config_guards
 mutate "full-batch-max without full-check kills the lane" "$DRIVER" \
@@ -4668,6 +4693,232 @@ full_mutant "a red full run is never commented" \
   '/^      lane_comment_full_red_once "\$num" "\$sha"$/d' full-red-comment
 full_mutant "a red full run is commented on every pass" \
   's@if printf .%s\\n. "\$bodies" | grep -cF -- "\$(full_red_marker "\$sha")" >/dev/null; then return 0; fi@:@' full-red-comment-once
+
+# #1838: `full-min-base`. `lane_full_gate` and its minimum-base arm are run,
+# with the shipped decisions, against a stub `gh`: unset makes exactly the calls
+# it made before; a head without the commit is updated instead of dispatched or
+# batched; one compare per candidate, one proof per run; a minimum base that is
+# not on the base branch is an error logged once and then ignored; an unread
+# answer is a wait. Prints `PASS <id>` / `FAIL <id> — why`, so `minbase_mutant`
+# can require a mutated file to fail a NAMED case.
+# shellcheck disable=SC2034,SC2317,SC2329  # fixture variables and stubs are read by the evalled driver.
+behavioural_full_min_base_cases() {
+  local driver="$1" decision="$2" fix f
+  fix="$(mktemp -d)"
+  local R="owner/repo" GH_TOKEN=app-token FULL_CHECK=ci-full FULL_WORKFLOW=pr-full.yml BUDGET=1800 LANE_BASE=main
+  local LANE_WALK_ROLE=decide DRY_RUN=false LANE_RERUN_TOKEN=run-token LANE_FULL_VERDICT FULL_MIN_BASE FULL_BATCH_MAX=0
+  local LANE_FULL_MIN_BASE_ON_BASE='' LANE_FULL_MIN_BASE_VERDICT='' LANE_BATCH_UNREAD=''
+  local -A LANE_FULL_DISPATCHED=() LANE_BATCH_MEMBER=()
+  local -a LANE_BATCH_NEXT=()
+  eval "$(sed -n "/^lane_full_gate() {/,/^}/p; /^lane_full_min_base_gate() {/,/^}/p; /^lane_full_bucket() {/,/^}/p; /^lane_comment_full_red_once() {/,/^}/p; /^full_red_marker() /p" "$driver")"
+  eval "$(sed -n "/^lane_full_verdict() {/,/^}/p; /^lane_full_dispatch_refused() {/,/^}/p; /^lane_full_min_base_sha() {/,/^}/p; /^lane_full_min_base_on_base() {/,/^}/p; /^lane_full_min_base_verdict() {/,/^}/p" "$decision")"
+  for f in lane_full_gate lane_full_min_base_gate lane_full_bucket lane_full_verdict \
+    lane_full_min_base_sha lane_full_min_base_on_base lane_full_min_base_verdict; do
+    if ! declare -F "$f" >/dev/null 2>&1; then
+      echo "FAIL mb-lifted — $f could not be lifted, so no full-min-base case ran"
+      rm -rf "$fix"
+      return
+    fi
+  done
+  lane_full_batch_load() { :; } # the batch arm's read: no live batch here
+  gh() {
+    printf '%s %s\n' "$GH_TOKEN" "$*" >>"$fix/calls"
+    case "$*" in
+      *'-X POST'*'/dispatches'*) : ;;
+      *'/compare/main...'*)
+        cat "$fix/onbase"
+        return "$(cat "$fix/onbase-rc")"
+        ;;
+      *'/compare/'*'...headsha'*)
+        cat "$fix/head"
+        return "$(cat "$fix/head-rc")"
+        ;;
+      *'/pulls/7 '*) printf 'feat-branch\nowner/repo\nowner/repo\n' ;;
+      *'actions/workflows/pr-full.yml/runs?head_sha='*) echo none ;;
+      *) echo "min-base stub: unexpected gh call '$*'" >&2; return 1 ;;
+    esac
+  }
+  printf 'absent ci-full\n' >"$fix/states"
+  # _mbr <min-base-input> <proof-answer> <proof-rc> <head-answer> <head-rc> — a fresh run.
+  _mbr() {
+    FULL_MIN_BASE="$(lane_full_min_base_sha "$1")"
+    LANE_FULL_MIN_BASE_ON_BASE=''
+    LANE_FULL_DISPATCHED=()
+    LANE_BATCH_NEXT=()
+    FULL_BATCH_MAX=0
+    printf '%s\n' "$2" >"$fix/onbase"
+    printf '%s' "$3" >"$fix/onbase-rc"
+    printf '%s\n' "$4" >"$fix/head"
+    printf '%s' "$5" >"$fix/head-rc"
+    : >"$fix/calls"
+    : >"$fix/out"
+  }
+  # _mb <id> <want-verdict> [head-sha] — one candidate, in the same run as the last.
+  _mb() {
+    local id="$1" want="$2" sha="${3:-headsha1111}"
+    lane_full_gate 7 "$sha" "merge:ready green=2 total=2" "$fix/states" 10 >>"$fix/out" 2>&1
+    if [ "$LANE_FULL_VERDICT" = "$want" ]; then echo "PASS $id"; else
+      echo "FAIL $id — verdict '$LANE_FULL_VERDICT', want '$want'; calls: $(tr '\n' ' ' <"$fix/calls") output: $(tr '\n' ' ' <"$fix/out")"
+    fi
+  }
+  _mbc() { # <id> <condition-description> <command...>
+    local id="$1" desc="$2"
+    shift 2
+    if "$@"; then echo "PASS $id"; else echo "FAIL $id — $desc; calls: $(tr '\n' ' ' <"$fix/calls") output: $(tr '\n' ' ' <"$fix/out")"; fi
+  }
+  _count() { grep -cF -- "$1" "$2" || true; }
+  local PROOF='app-token api repos/owner/repo/compare/main...abcdef1?per_page=1 --jq .status'
+  local HEADCMP='app-token api repos/owner/repo/compare/abcdef1...headsha1111?per_page=1 --jq .status'
+
+  # Unset: byte for byte the calls #1839 made — the head, the runs, the dispatch.
+  _mbr "" behind 0 behind 0
+  _mb mb-unset dispatch:full
+  printf '%s\n' \
+    'app-token api repos/owner/repo/pulls/7 --jq .head.ref, (.head.repo.full_name // ""), .base.repo.full_name' \
+    'app-token api repos/owner/repo/actions/workflows/pr-full.yml/runs?head_sha=headsha1111&per_page=1 --jq .workflow_runs[0].status // "none"' \
+    'run-token api -X POST repos/owner/repo/actions/workflows/pr-full.yml/dispatches -f ref=feat-branch -f inputs[pr]=7 -f inputs[head-sha]=headsha1111' \
+    >"$fix/want-calls"
+  _mbc mb-unset-calls "unset must make exactly the calls it made before full-min-base existed" cmp -s "$fix/want-calls" "$fix/calls"
+
+  # The normaliser, as the driver applies it at start-up.
+  _mbc mb-sha-upper "a padded upper-case sha must normalise to lower case" [ "$(lane_full_min_base_sha ' ABCDEF1 ')" = abcdef1 ]
+  _mbc mb-sha-invalid "a branch name must be invalid, never used as a sha" [ "$(lane_full_min_base_sha main)" = invalid ]
+  _mbc mb-sha-short "six hex digits must be invalid" [ "$(lane_full_min_base_sha abcdef)" = invalid ]
+
+  # Contains it: the dispatch goes ahead, after one proof and one compare.
+  _mbr ABCDEF1 behind 0 ahead 0
+  _mb mb-contains dispatch:full
+  _mbc mb-contains-call "the head must be compared as {min-base}...{head}, once" [ "$(_count "$HEADCMP" "$fix/calls")" = 1 ]
+  _mbc mb-proof-call "the minimum base must be proven on the base as {base}...{min-base}" [ "$(_count "$PROOF" "$fix/calls")" = 1 ]
+  _mbc mb-contains-dispatched "a head that contains it must be dispatched" grep -qF '/dispatches -f ref=feat-branch' "$fix/calls"
+  _mbr abcdef1 identical 0 identical 0
+  _mb mb-identical dispatch:full
+
+  # Does not contain it: updated, not dispatched, not remembered as dispatched.
+  _mbr abcdef1 behind 0 behind 0
+  _mb mb-behind "update:behind(full-min-base)"
+  _mbc mb-behind-no-dispatch "a head without the minimum base must not be dispatched" bash -c '! grep -q dispatches "$1"' _ "$fix/calls"
+  _mbc mb-behind-forgotten "an updated head must not count as dispatched" [ -z "${LANE_FULL_DISPATCHED[headsha1111]:-}" ]
+  _mbc mb-behind-said "the update must be explained in the log" grep -qF 'does not contain full-min-base abcdef1' "$fix/out"
+  _mb mb-second-candidate "update:behind(full-min-base)" headsha2222
+  _mbc mb-validate-once "the proof must be made once a run, not once a candidate" [ "$(_count "$PROOF" "$fix/calls")" = 1 ]
+  _mbr abcdef1 behind 0 diverged 0
+  _mb mb-diverged "update:behind(full-min-base)"
+
+  # Already dispatched for this sha in this run: no read at all.
+  _mbr abcdef1 behind 0 behind 0
+  LANE_FULL_DISPATCHED[headsha1111]=1
+  _mb mb-dispatched-once "wait:full dispatched=this-run"
+  _mbc mb-dispatched-no-compare "a head already dispatched for must cost no compare" bash -c '! grep -q compare "$1"' _ "$fix/calls"
+
+  # Not on the base: an error, once, and then ignored — never a held queue.
+  _mbr abcdef1 'gh: Not Found (HTTP 404)' 1 behind 0
+  _mb mb-bad-sha dispatch:full
+  _mbc mb-bad-sha-error "an unknown sha must be logged as an error naming it" grep -qF '::error::lane: full-min-base abcdef1 is not a commit on main' "$fix/out"
+  _mbc mb-bad-sha-no-compare "an ignored minimum base must cost no head compare" bash -c '! grep -qF "compare/abcdef1..." "$1"' _ "$fix/calls"
+  _mb mb-bad-sha-second dispatch:full headsha2222
+  _mbc mb-bad-sha-once "the error must be logged once a run, with one proof" \
+    [ "$(_count '::error::' "$fix/out"):$(_count "$PROOF" "$fix/calls")" = 1:1 ]
+  _mbr abcdef1 'gh: No common ancestor (HTTP 422)' 1 behind 0
+  _mb mb-422 dispatch:full
+  _mbr abcdef1 ahead 0 behind 0
+  _mb mb-off-base dispatch:full
+  _mbc mb-off-base-error "a commit on another branch must be logged as an error" grep -qF '::error::lane: full-min-base abcdef1' "$fix/out"
+
+  # Unread: a wait, asked again — never a dispatch, never a configuration error.
+  _mbr abcdef1 'gh: HTTP 502: Bad Gateway' 1 ahead 0
+  _mb mb-unread "wait:full-unread full-min-base unread"
+  _mbc mb-unread-no-error "an unread proof must not be called a configuration error" bash -c '! grep -q "::error::" "$1"' _ "$fix/out"
+  _mb mb-unread-again "wait:full-unread full-min-base unread" headsha2222
+  _mbc mb-unread-asked-again "an unread proof must be asked again on the next candidate" [ "$(_count "$PROOF" "$fix/calls")" = 2 ]
+  _mbr abcdef1 behind 0 '' 1
+  _mb mb-head-unread "wait:full-unread full-min-base unread"
+  _mbc mb-head-unread-no-dispatch "an unread head compare must not dispatch" bash -c '! grep -q dispatches "$1"' _ "$fix/calls"
+
+  # Batched: the same check, before the head joins the next batch.
+  _mbr abcdef1 behind 0 behind 0
+  FULL_BATCH_MAX=4
+  _mb mb-batch-behind "update:behind(full-min-base)"
+  _mbc mb-batch-behind-not-queued "a head without the minimum base must not join a batch" [ "${#LANE_BATCH_NEXT[@]}" = 0 ]
+  _mbr abcdef1 behind 0 ahead 0
+  FULL_BATCH_MAX=4
+  _mb mb-batch-contains "wait:full(batch-next)"
+  _mbc mb-batch-contains-queued "a head that contains it must join the next batch" [ "${LANE_BATCH_NEXT[*]:-}" = "7:headsha1111:feat-branch" ]
+  rm -rf "$fix"
+}
+
+# <description> <file> <sed-program> <id> — the mutated file must FAIL case <id>.
+minbase_mutant() {
+  local desc="$1" file="$2" prog="$3" id="$4" tmp out
+  tmp=$(mktemp)
+  if ! sed "$prog" "$file" >"$tmp" 2>/dev/null; then
+    bad "the mutation program is not valid sed, so it asserts nothing: $desc"
+  elif cmp -s "$tmp" "$file"; then
+    bad "mutation changed nothing, so it asserts nothing: $desc"
+  else
+    if [ "$file" = "$DRIVER" ]; then
+      out="$(behavioural_full_min_base_cases "$tmp" "$DECISION")"
+    else
+      out="$(behavioural_full_min_base_cases "$DRIVER" "$tmp")"
+    fi
+    if printf '%s\n' "$out" | grep -c "^FAIL $id\( \|$\)" >/dev/null; then ok; else bad "mutation not detected by '$id': $desc"; fi
+  fi
+  rm -f "$tmp"
+}
+
+_mb_out="$(behavioural_full_min_base_cases "$DRIVER" "$DECISION")"
+while IFS= read -r _mb_line; do
+  case "$_mb_line" in
+    PASS\ *) ok ;;
+    FAIL\ *) bad "behavioural full-min-base: ${_mb_line#FAIL }" ;;
+    '') : ;;
+    *) bad "behavioural full-min-base: unparseable result line '$_mb_line'" ;;
+  esac
+done <<<"$_mb_out"
+minbase_mutant "the minimum base is never asked" "$DRIVER" \
+  's@^  if \[ "\$plan" = dispatch:full \] && \[ -n "\${FULL_MIN_BASE:-}" \]; then$@  if false; then@' mb-behind
+minbase_mutant "the minimum base is asked while unset" "$DRIVER" \
+  's@^  if \[ "\$plan" = dispatch:full \] && \[ -n "\${FULL_MIN_BASE:-}" \]; then$@  if [ "$plan" = dispatch:full ]; then@' mb-unset-calls
+minbase_mutant "the gate's answer is ignored" "$DRIVER" \
+  's@^    \[ -z "\$LANE_FULL_MIN_BASE_VERDICT" \] || plan="\$LANE_FULL_MIN_BASE_VERDICT"$@    :@' mb-behind
+minbase_mutant "the head is compared the wrong way round" "$DRIVER" \
+  's@compare/\$FULL_MIN_BASE\.\.\.\$sha?per_page=1@compare/$sha...$FULL_MIN_BASE?per_page=1@' mb-contains-call
+minbase_mutant "the proof compares the wrong way round" "$DRIVER" \
+  's@compare/\$LANE_BASE\.\.\.\$FULL_MIN_BASE?per_page=1@compare/$FULL_MIN_BASE...$LANE_BASE?per_page=1@' mb-proof-call
+minbase_mutant "the proof is made for every candidate" "$DRIVER" \
+  's@^  if \[ -z "\$LANE_FULL_MIN_BASE_ON_BASE" \]; then$@  if true; then@' mb-validate-once
+minbase_mutant "an unknown sha is a wait, not a configuration error" "$DRIVER" \
+  "s@^        \\*'HTTP 404'\\* | \\*'HTTP 422'\\*) out=missing ;;\$@        *'HTTP 422'*) out=missing ;;@" mb-bad-sha
+minbase_mutant "an unread proof is a configuration error" "$DRIVER" \
+  "s@^        \\*) out='' ;;\$@        *) out=missing ;;@" mb-unread
+minbase_mutant "a configuration error is not logged" "$DRIVER" \
+  's@^      echo "::error::lane: full-min-base .*$@      :@' mb-bad-sha-error
+minbase_mutant "an update is not explained" "$DRIVER" \
+  's@^    echo "lane: #\$num — \${sha:0:8} does not contain full-min-base .*$@    :@' mb-behind-said
+minbase_mutant "a head behind the minimum base is treated as unread" "$DECISION" \
+  '/^lane_full_min_base_verdict() {$/,/^}$/s@^    behind | diverged) echo@    diverged) echo@' mb-behind
+minbase_mutant "a diverged head is treated as unread" "$DECISION" \
+  '/^lane_full_min_base_verdict() {$/,/^}$/s@^    behind | diverged) echo@    behind) echo@' mb-diverged
+minbase_mutant "a head ahead of the minimum base is not taken as containing it" "$DECISION" \
+  "/^lane_full_min_base_verdict() {\$/,/^}\$/s@^    ahead | identical) echo '' ;;\$@    identical) echo '' ;;@" mb-contains
+minbase_mutant "an unread head compare is taken as containing it" "$DECISION" \
+  "/^lane_full_min_base_verdict() {\$/,/^}\$/s@^    \\*) echo \"wait:full-unread full-min-base unread\" ;;\$@    *) echo '' ;;@" mb-head-unread
+minbase_mutant "an ancestor of the base tip is not on the base" "$DECISION" \
+  '/^lane_full_min_base_on_base() {$/,/^}$/s@^    identical | behind) echo yes ;;$@    identical) echo yes ;;@' mb-behind
+minbase_mutant "an unknown sha is not a configuration error" "$DECISION" \
+  '/^lane_full_min_base_on_base() {$/,/^}$/s@^    ahead | diverged | missing) echo no ;;$@    ahead | diverged) echo no ;;@' mb-bad-sha
+minbase_mutant "a commit on another branch is taken as on the base" "$DECISION" \
+  '/^lane_full_min_base_on_base() {$/,/^}$/s@^    ahead | diverged | missing) echo no ;;$@    ahead | diverged) echo yes ;; missing) echo no ;;@' mb-off-base
+minbase_mutant "an unread proof is taken as on the base" "$DECISION" \
+  "/^lane_full_min_base_on_base() {\$/,/^}\$/s@^    \\*) echo '' ;;\$@    *) echo yes ;;@" mb-unread
+minbase_mutant "the sha is not lower-cased" "$DECISION" \
+  '/^lane_full_min_base_sha() {$/,/^}$/{/^  v="\${v,,}"$/d;}' mb-sha-upper
+minbase_mutant "a branch name is taken as a sha" "$DECISION" \
+  '/^lane_full_min_base_sha() {$/,/^}$/s@^    echo invalid$@    echo "$v"@' mb-sha-invalid
+minbase_mutant "a too-short sha is accepted" "$DECISION" \
+  '/^lane_full_min_base_sha() {$/,/^}$/s@{7,40}@{1,40}@' mb-sha-short
+minbase_mutant "a batched head skips the minimum base" "$DRIVER" \
+  's@^  if \[ "\$plan" = dispatch:full \] && \[ -n "\${FULL_MIN_BASE:-}" \]; then$@  if [ "$plan" = dispatch:full ] \&\& [ -n "${FULL_MIN_BASE:-}" ] \&\& [ "${FULL_BATCH_MAX:-0}" -eq 0 ]; then@' mb-batch-behind-not-queued
 
 # #1840: the full tier, batched. `lane_full_batch_step` and the gate's batch
 # arm are run, with the shipped decisions, against a stub `gh` and a stub

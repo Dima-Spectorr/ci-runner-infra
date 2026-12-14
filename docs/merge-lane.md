@@ -2367,6 +2367,7 @@ so a head the lane has not dispatched for yet is not `skip:missing-required`:
 | `skip:full-fork` | the head branch is in a fork | nothing — a fork's code never runs with this repository's secrets |
 | `skip:full-no-check` | a run of `full-workflow` completed on the head sha and posted no `full-check` | nothing — usually a renamed job; it is not dispatched again |
 | `update:behind(full-workflow-missing)` | the dispatch was refused with a 422 or 404: `workflow_dispatch` reads the workflow file **at the dispatched ref**, so a branch cut before the caller added `full-workflow` (422 "does not have 'workflow_dispatch' trigger", or 404 when the file is absent) cannot run it — measured on IntegrateIT 2026-12-14, after `pr-full.yml` landed on main | the ordinary update: the branch is updated from the base, its quick CI re-runs on a head that has the workflow, and the next pass dispatches there. Not counted as a dispatched run, and the pass goes on. A fork stays `skip:full-fork` |
+| `update:behind(full-min-base)` | `full-min-base` is set and the head does not contain that commit (`compare/{full-min-base}...{head}` is `behind` or `diverged`) | the same ordinary update, before the dispatch or the batch; see "A fix to the full tier reaches no older branch" below |
 | `wait:full-unread` | a read the gate needed failed, or the dispatch was refused for another reason (a 403 from a caller without `actions: write`, a 5xx) | asked again on the next pass; the refusal is a warning naming the cause |
 
 A green `full-check` with everything else green is the ordinary `merge:ready`.
@@ -2387,6 +2388,28 @@ A green `full-check` with everything else green is the ordinary `merge:ready`.
   `drop:budget-exceeded … full=pending`, like any stuck required check.
 - **A halted lane dispatches nothing.** The base-health halt stops the walk, so
   full runs start when the base answers again.
+
+**A fix to the full tier reaches no older branch (`full-min-base`).**
+`workflow_dispatch` runs `full-workflow` **as defined at the dispatched ref** —
+the pull request's head branch, not the base. So when the caller fixes its full
+tier on the base, every open pull request cut before the fix still runs the old
+definition, and fails the same way, until its branch takes the base in.
+Measured on IntegrateIT, 2026-12-14: in the full tier's first armed hour every
+older branch failed `full-check` on a clone bug already fixed on main
+(IntegrateIT #41959). The input `full-min-base` closes that: a commit sha on the
+base branch that every head must contain before the lane dispatches its full
+run or puts it in a batch. A head that does not (`compare/{full-min-base}...{head}`
+is `behind` or `diverged`) is `update:behind(full-min-base)` — the ordinary
+update, so its quick tier re-runs on a head that has the fix and the next pass
+dispatches there. It costs one compare per candidate per pass, only while the
+input is set, plus one per run proving the commit is on the base branch. A sha
+that is not (unknown, or on another branch) is logged once as an `::error::` and
+ignored for the run: a typo never holds the queue. **When you fix your full
+tier, bump `full-min-base` in the `merge-lane.yml` caller to the base commit
+that carries the fix** — in a follow-up pull request once the fix has merged,
+since only then does its (squash) commit exist on the base; until it is on the
+base the lane ignores the value. Leave it pointing at the newest fix;
+an older value is harmless, merely weaker. Empty, the default, changes nothing.
 
 **What the caller provides.**
 
