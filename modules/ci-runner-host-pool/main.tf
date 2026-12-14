@@ -65,6 +65,11 @@ locals {
   # autoscaler and every behaviour it always had.
   max_hosts_dynamic = var.max_hosts == null
 
+  # The single-pool controller's key for it, ONLY on a dynamic pool: rendered
+  # on every pool it would rewrite the metadata — and so replace the
+  # controller — of every pool that names a number, for no behaviour change.
+  controller_dynamic_metadata = local.max_hosts_dynamic ? { "ci-max-hosts-dynamic" = "true" } : {}
+
   # null = on where the hosts obey ci-cordon (Linux's slot sweep), off on Windows.
   recycle_cordon_stops_agents = coalesce(var.recycle_cordon_stops_agents, var.host_os == "linux")
 
@@ -1126,10 +1131,9 @@ resource "google_compute_instance_template" "controller" {
   # is absent. Rendering the table here instead would rewrite the metadata of
   # every controller in the fleet to say what it already says, for no behaviour
   # change, on the same apply that is trying to change something else.
-  # The dynamic-ceiling key only on a pool that has one: rendered on every pool
-  # it would rewrite the metadata — and so replace the controller — of every
-  # pool that names a number, for no behaviour change.
-  metadata = merge(local.controller_registration_metadata, local.max_hosts_dynamic ? { "ci-max-hosts-dynamic" = "true" } : {}, {
+  # The dynamic-ceiling key (controller_dynamic_metadata) is merged in last,
+  # after the map below: see the local for why it is empty on most pools.
+  metadata = merge(local.controller_registration_metadata, {
     startup-script = local.controller_startup
 
     "ci-github-owner"        = var.github_owner
@@ -1185,7 +1189,7 @@ resource "google_compute_instance_template" "controller" {
     "ci-health-port" = var.controller_autohealing ? tostring(var.controller_health_port) : ""
 
     "block-project-ssh-keys" = "true"
-  })
+  }, local.controller_dynamic_metadata)
 
   # The group below refers to this template by id, so the new one must exist
   # before the old one can go.
