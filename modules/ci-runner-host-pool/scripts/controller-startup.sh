@@ -487,6 +487,7 @@ if [ -z "${POOLS_JSON:-}" ]; then
     --arg pin "$(md "instance/attributes/ci-pin-orphan-grace-seconds")" \
     --arg labels "$(md "instance/attributes/ci-runner-labels")" \
     --arg spot "$(md "instance/attributes/ci-spot")" \
+    --arg dyn "$(md "instance/attributes/ci-max-hosts-dynamic")" \
     'def nz: if . == "" then null else . end;
      [ { name: $name, mig: $mig, region: $region,
          slots: ($slots | nz), min_hosts: ($minh | nz), max_hosts: ($maxh | nz),
@@ -508,6 +509,9 @@ if [ -z "${POOLS_JSON:-}" ]; then
          # Absent on every controller rendered before the key existed: null,
          # so the parser default (false) applies and nothing is re-run.
          spot: ($spot | nz),
+         # Absent on every controller rendered before the key existed: null,
+         # so the parser default (false) applies and the number above stands.
+         max_hosts_dynamic: ($dyn | nz),
          runner_labels: $labels } ]')
 fi
 
@@ -515,7 +519,7 @@ POOLS=()
 declare -A P_MIG=() P_REGION=() P_SLOTS=() P_MIN=() P_MAX=() P_GRACE=()
 declare -A P_REGGRACE=() P_TICKS=() P_RECYCLE=() P_CORDON_STOP=() P_HOST_OS=() P_MINT=() P_JPH=()
 declare -A P_ROLE=() P_BEACON=() P_PIN=() P_LABELS=() P_LABELS_JSON=()
-declare -A P_MATCH_JSON=() P_MATCH_CSV=() P_SPOT=()
+declare -A P_MATCH_JSON=() P_MATCH_CSV=() P_SPOT=() P_DYN=()
 
 # Rejected rows are counted and published (ci_pool_table_rejected), not merely
 # logged: a pool that silently stopped being served looks exactly like a pool
@@ -546,10 +550,11 @@ POOL_TABLE_REJECTED=0
 # collapse. See the note in pool-table.sh.
 while IFS=$'\t' read -r p_name p_mig p_region p_slots p_min p_max p_grace \
   p_reggrace p_ticks p_recycle p_hostos p_mint p_role p_beacon p_pin p_labels \
-  p_cordonstop p_jph p_spot; do
+  p_cordonstop p_jph p_spot p_dyn; do
   [ -n "$p_name" ] || continue
   POOLS+=("$p_name")
   P_SPOT["$p_name"]="${p_spot:-false}"
+  P_DYN["$p_name"]="${p_dyn:-false}"
   P_MIG["$p_name"]="$p_mig"
   P_REGION["$p_name"]="$p_region"
   P_SLOTS["$p_name"]="$p_slots"
@@ -675,6 +680,8 @@ pool_select() {
   RUNNER_MATCH_LABELS="${P_MATCH_CSV[$POOL]}"
   POOL_LABELS_JSON="${P_LABELS_JSON[$POOL]}"
   POOL_SPOT="${P_SPOT[$POOL]:-false}"
+  POOL_DYNAMIC="${P_DYN[$POOL]:-false}"
+  CEILING_SOURCE=""
 
   MIG_BASE=""
   MIG_TARGET=0
@@ -692,6 +699,11 @@ pool_select() {
 # before the first select cannot kill the tick under `set -u`.
 POOL=""
 POOL_SPOT=false
+# A pool with no configured ceiling (`max_hosts = null`): MAX_HOSTS is then
+# derived every tick by refresh_dynamic_ceiling, and CEILING_SOURCE names the
+# quota metric that set it. false until a pool is selected and says otherwise.
+POOL_DYNAMIC=false
+CEILING_SOURCE=""
 DEMAND_EXPIRED=0
 MIG=""
 REGION=""
@@ -2820,6 +2832,113 @@ template_state() {
   else
     echo "stale"
   fi
+}
+
+# refresh_dynamic_ceiling — MAX_HOSTS for a pool with NO configured ceiling.
+#
+# A pool whose `max_hosts` is null has no hand-picked number anywhere: its
+# ceiling is what the region's quota can still give it, read this tick
+# (`compute.regions.get`) and turned into hosts by pool_quota_ceiling
+# (recycle-decision.sh). Called ONLY for such a pool, after collect_mig, so a
+# pool that names a number keeps exactly the path it always had.
+#
+# TWO numbers come out, and they go to two places:
+#   * the CEILING (usage-aware: hosts it has + what the free quota buys) caps
+#     the published demand, through MAX_HOSTS and recycle_surge_demand, as a
+#     configured max_hosts always did — so the autoscaler is never asked for a
+#     host the region cannot create;
+#   * the LIMIT (quota limit / per-host consumption, usage ignored) is written
+#     to the autoscaler's maxNumReplicas, which Terraform leaves to this
+#     function (`ignore_changes` on the dynamic autoscaler). It moves only when
+#     a quota limit or the host shape does, so it is rewritten rarely, and a
+#     controller that dies leaves a value the quota enforces anyway.
+#
+# Scale-in is untouched: the autoscaler is ONLY_UP and idle hosts leave through
+# drain_host, whose decisions read no ceiling.
+#
+# A read that fails HOLDS the last derived ceiling (or, before the first one,
+# the MIG's current target) — it never guesses a number and never drops the
+# pool to zero on a transient API error. The host shape (machine type, vCPUs,
+# disks, external IP) is cached per instance template, so a steady tick costs
+# one regions.get.
+refresh_dynamic_ceiling() {
+  local sf="$STATE_DIR/ceiling-$POOL" shape="" region_json tpl zone
+  local mt="" cpus="" disks="" extip="false" have out ceiling limit_hosts source held asmax
+  region_json=$(timeout 60 gcloud compute regions describe "$REGION" \
+    --project="$PROJECT" --format=json 2>/dev/null) || region_json=""
+  if [ -n "$MIG_TEMPLATE" ]; then
+    shape=$(awk -v t="$MIG_TEMPLATE" '$1 == t { print $2, $3, $4, $5; exit }' "$sf.shape" 2>/dev/null) || shape=""
+  fi
+  if [ -z "$shape" ] && [ -n "$MIG_TEMPLATE" ] && [ -n "$region_json" ]; then
+    tpl=$(timeout 60 gcloud compute instance-templates describe "$MIG_TEMPLATE" \
+      --project="$PROJECT" \
+      --format="json(properties.machineType,properties.disks,properties.networkInterfaces)" 2>/dev/null) || tpl=""
+    mt=$(printf '%s' "$tpl" | jq -r '(.properties.machineType // "") | split("/") | last // ""' 2>/dev/null) || mt=""
+    disks=$(printf '%s' "$tpl" | jq -r '[.properties.disks[]?
+      | if .type == "SCRATCH" then "local-ssd:\(.diskSizeGb // .initializeParams.diskSizeGb // 375)"
+        else "\((.initializeParams.diskType // "pd-standard") | split("/") | last):\(.initializeParams.diskSizeGb // .diskSizeGb // 0)"
+        end] | join(",")' 2>/dev/null) || disks=""
+    extip=$(printf '%s' "$tpl" | jq -r 'if ([.properties.networkInterfaces[]?.accessConfigs[]?] | length) > 0
+      then "true" else "false" end' 2>/dev/null) || extip="false"
+    zone=$(printf '%s' "$region_json" | jq -r '(.zones[0] // "") | split("/") | last // ""' 2>/dev/null) || zone=""
+    cpus=""
+    if [ -n "$mt" ] && [ -n "$zone" ]; then
+      cpus=$(timeout 60 gcloud compute machine-types describe "$mt" --zone="$zone" \
+        --project="$PROJECT" --format="value(guestCpus)" 2>/dev/null) || cpus=""
+    fi
+    if [ -n "$mt" ] && [ -n "$cpus" ]; then
+      shape="$mt $cpus ${disks:--} ${extip:-false}"
+      printf '%s %s\n' "$MIG_TEMPLATE" "$shape" >"$sf.shape" 2>/dev/null || true
+    fi
+  fi
+  read -r mt cpus disks extip <<<"$shape" || true
+  [ "${disks:-}" != "-" ] || disks=""
+
+  # The pool's own instances are inside `usage`; the walk's list is this
+  # tick's, and the MIG target stands in when the list could not be read.
+  if [ "${HOSTS_LISTED:-0}" = 1 ]; then
+    have=$(printf '%s\n' "${HOSTS:-}" | grep -c . || true)
+  else
+    have="${MIG_TARGET:-0}"
+  fi
+
+  if out=$(pool_quota_ceiling "$region_json" "${mt:-}" "${cpus:-}" "${disks:-}" "${extip:-false}" "$have"); then
+    read -r ceiling limit_hosts source <<<"$out"
+    # The warm floor is configured, and the autoscaler holds it regardless; a
+    # ceiling under it would only make the published demand disagree with it.
+    [ "$ceiling" -ge "$MIN_HOSTS" ] || ceiling="$MIN_HOSTS"
+    MAX_HOSTS="$ceiling"
+    CEILING_SOURCE="quota:$source"
+    printf '%s\n' "$ceiling" >"$sf.last" 2>/dev/null || true
+
+    # maxNumReplicas must be at least minNumReplicas and at least 1.
+    asmax="$limit_hosts"
+    [ "$asmax" -ge "$MIN_HOSTS" ] || asmax="$MIN_HOSTS"
+    [ "$asmax" -ge 1 ] || asmax=1
+    if [ "$(cat "$sf.asmax" 2>/dev/null || true)" != "$asmax" ]; then
+      if timeout 60 gcloud compute instance-groups managed update-autoscaling "$MIG" \
+        --region="$REGION" --project="$PROJECT" --max-num-replicas="$asmax" >/dev/null 2>&1; then
+        printf '%s\n' "$asmax" >"$sf.asmax" 2>/dev/null || true
+        event INFO pool-ceiling-autoscaler "" \
+          "pool $POOL: autoscaler maxNumReplicas set to $asmax (quota limit, $source)" \
+          max_replicas="$asmax" source="$source"
+      else
+        log "pool $POOL: could not set autoscaler maxNumReplicas to $asmax — retried next tick"
+      fi
+    fi
+  else
+    held=$(cat "$sf.last" 2>/dev/null || true)
+    case "$held" in '' | *[!0-9]*) held="${MIG_TARGET:-0}" ;; esac
+    MAX_HOSTS="$held"
+    CEILING_SOURCE="held:${out#unknown }"
+  fi
+
+  # One line per pool per tick on the VM; to Cloud Logging when the ceiling or
+  # what set it changes (and on the heartbeat), so "why did the pool stop
+  # growing" is answered by a query, not a shell.
+  throttled_event "$sf.event" "$MAX_HOSTS-$CEILING_SOURCE" INFO pool-ceiling "" \
+    "pool $POOL: ceiling $MAX_HOSTS hosts ($CEILING_SOURCE, has $have)" \
+    ceiling_hosts="$MAX_HOSTS" source="$CEILING_SOURCE"
 }
 
 # --- orphan registrations ----------------------------------------------------
@@ -5720,6 +5839,10 @@ tick_pool() {
   # AFTER collect_hosts and collect_host_boots: "is the host gone" is read off
   # this tick's MIG list and boot times. A no-op on a non-Spot pool.
   rerun_preempted_jobs
+  # AFTER collect_hosts and collect_mig (it counts this tick's instances and
+  # reads the current template) and BEFORE anything reads MAX_HOSTS. A pool
+  # that names a number never enters it.
+  if [ "$POOL_DYNAMIC" = true ]; then refresh_dynamic_ceiling; fi
 
   local pool_size=0 slots_busy=0 idle_max=0 draining=0 stale_hosts=0
   # Slots that answered, summed only over hosts the runner list could speak
@@ -6415,6 +6538,13 @@ tick_pool() {
   # Published so saturation is expressible as a ratio in one alert policy that
   # works for every pool, rather than a per-pool threshold copied by hand.
   queue_series "ci_hosts_max" "$MAX_HOSTS"
+  # A pool with no configured ceiling also says WHERE its ceiling came from:
+  # `quota:<METRIC>` names the binding quota, `held:<reason>` a tick that could
+  # not read it and kept the last value. Only such a pool publishes it, so a
+  # pool that names a number publishes exactly what it always did.
+  if [ "$POOL_DYNAMIC" = true ]; then
+    queue_series "ci_pool_ceiling_hosts" "$MAX_HOSTS" "\"source\":\"${CEILING_SOURCE:-unknown}\""
+  fi
   queue_series "ci_hosts_draining" "$draining"
   queue_series "ci_slots_total" "$((pool_size * SLOTS))"
   queue_series "ci_slots_busy" "$slots_busy"

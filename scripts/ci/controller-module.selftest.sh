@@ -99,7 +99,7 @@ columns=$(
       tr -d '(. ='
   } | sort -u
 )
-check "the parser still declares nineteen columns" 19 \
+check "the parser still declares twenty columns" 20 \
   "$(printf '%s\n' "$columns" | grep -c .)"
 
 # `value = {` inside the pool_descriptor output, keys only.

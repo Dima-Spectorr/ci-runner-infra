@@ -213,6 +213,20 @@ want_field 'the string "false" does not arm preempted-job re-runs' 19 false
 run '[{"name":"p","mig":"m","region":"r","runner_labels":"a","spot":true}]'
 want_field "a real true does arm preempted-job re-runs" 19 true
 
+# Column 20: the pool has no configured ceiling and derives one from quota. A
+# table written before the column existed names a number and must keep meaning
+# it, so absent and the string "false" are both false. Spot is set opposite to
+# it in the last case, so a swap of columns 19 and 20 cannot pass.
+run '[{"name":"p","mig":"m","region":"r","runner_labels":"a"}]'
+want_field "a pool that never heard of max_hosts_dynamic keeps its number" 20 false
+run '[{"name":"p","mig":"m","region":"r","runner_labels":"a","max_hosts_dynamic":"false"}]'
+want_field 'the string "false" does not make a pool dynamic' 20 false
+run '[{"name":"p","mig":"m","region":"r","runner_labels":"a","max_hosts":null,"max_hosts_dynamic":true,"spot":false}]'
+want_field "a real true makes the pool dynamic" 20 true
+want_field "and spot stays its own column beside it" 19 false
+want_field "a dynamic pool with no max_hosts still parses its column 6 as 0" 6 0
+want_rows "a dynamic pool is a row, not a rejection" 1
+
 # --- rejections, one per validation branch ------------------------------------
 # Each of these is a row the controller must refuse to act on, and must SAY it
 # refused: a rejection nobody can see is the dropped-pool failure above.

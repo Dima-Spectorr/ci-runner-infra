@@ -182,6 +182,29 @@ and not one the controller patches at runtime: a runtime patch fights the next
 `ci_recycle_surge_hosts` shows how many hosts are in the set. Windows pools take
 the same path, through the same Linux controller.
 
+**A pool with no configured ceiling (`max_hosts = null`).** The pool follows
+demand up to what the region can actually create for it, and no number is
+hand-picked anywhere. Each tick the controller reads `compute.regions.get` and
+derives, for every quota one host consumes — the CPU quota of the host's
+machine family (`N2_CPUS`, `C3_CPUS`…; `CPUS` for N1/E2), `INSTANCES`, the
+disk-type quota (`SSD_TOTAL_GB` for pd-ssd/pd-balanced, `DISKS_TOTAL_GB` for
+pd-standard) and, with an external IP, `IN_USE_ADDRESSES` —
+`hosts it has + floor((limit − usage) / per-host)`; the smallest is the
+ceiling, and replaces `max_hosts` in the `ci_demand` cap above. The autoscaler's
+`max_replicas` is the quota *limit* divided the same way: Terraform creates a
+separate `hosts_dynamic` autoscaler and leaves that one field to the controller
+(`ignore_changes`), because the provider has no data source that reads compute
+quota usage. A value the controller leaves behind is one the quota enforces
+anyway, so the stranding argument above does not apply to it. Scale-in is
+unchanged — idle hosts still drain to `min_hosts`. `ci_pool_ceiling_hosts`
+carries the ceiling with `source=quota:<METRIC>` (or `held:<reason>` on a tick
+that could not read the quota and kept the last value), and a `pool-ceiling`
+event reaches Cloud Logging when it changes. Switching an existing pool to
+`null` replaces its autoscaler once (a destroy the apply guard asks an operator
+to confirm). The controller's existing `roles/compute.instanceAdmin.v1` already
+carries `compute.regions.get`, `compute.machineTypes.get` and
+`compute.autoscalers.update`; nothing is granted for it.
+
 It defaulted to `0` — off — until 2026-08-27, so that a rule which deletes
 machines on nobody's trigger had a switch that stopped it without a rollback.
 The switch is still there (set it to `0`), but it is no longer what you get by

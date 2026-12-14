@@ -18,6 +18,13 @@ one `e2-micro` controller.
 Concurrency is `max_hosts × slots_per_host`, **not** `max_hosts`. Two hosts of
 four slots serve eight concurrent jobs.
 
+Or set `max_hosts = null` and pick no number at all: the controller derives the
+ceiling every tick from the region's quota (the binding one of the machine
+family's CPU quota, `INSTANCES` and the disk quota, divided by what one host
+uses) and the pool grows with demand up to it, still draining to `min_hosts`
+when idle. `ci_pool_ceiling_hosts{source=quota:<METRIC>}` says which quota
+stopped it. See the README's recycle section for the mechanics.
+
 The same module also serves **Windows** hosts (`host_os = "windows"`), warm and
 scaling to zero like these — but with a different isolation model and a security
 posture you opt into knowingly. Read [Windows](#windows) before you declare one.
