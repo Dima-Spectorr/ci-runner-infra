@@ -81,6 +81,14 @@ if [ "$FULL_BATCH_MAX" -gt 0 ] && [ -z "$FULL_CHECK" ]; then
   echo "::warning::lane: full-batch-max is $FULL_BATCH_MAX but full-check is empty — there is no full tier to batch, so nothing is batched"
   FULL_BATCH_MAX=0
 fi
+# The full tier's minimum base (`full-min-base`, #1838). Empty, the default,
+# makes no read and changes nothing. Not a sha is a configuration error that is
+# logged and ignored, never a stopped lane. See `lane_full_min_base_gate`.
+FULL_MIN_BASE="$(lane_full_min_base_sha "${FULL_MIN_BASE:-}")"
+if [ "$FULL_MIN_BASE" = invalid ]; then
+  echo "::error::lane: full-min-base is not a commit sha (7 to 40 hex digits) — it is ignored, and the full tier is dispatched as if it were unset"
+  FULL_MIN_BASE=''
+fi
 # Who a batch must come from (#1840, F1). Measured 2026-12-14: a dispatch made
 # with a lane job's own token shows `triggering_actor` github-actions[bot]
 # (IntegrateIT run 48585050150), and a merges-API commit made by the merge App
@@ -2197,6 +2205,13 @@ lane_full_gate() {
     fi
     plan="$(lane_full_verdict "$verdict" "$bucket" "$same" "$run" "" "$age" "$BUDGET")"
   fi
+  # THE MINIMUM BASE (`full-min-base`, #1838): a head that predates the
+  # caller's current full tier is updated before it is dispatched or batched,
+  # because the dispatch runs the workflow as defined on the head branch.
+  if [ "$plan" = dispatch:full ] && [ -n "${FULL_MIN_BASE:-}" ]; then
+    lane_full_min_base_gate "$num" "$sha"
+    [ -z "$LANE_FULL_MIN_BASE_VERDICT" ] || plan="$LANE_FULL_MIN_BASE_VERDICT"
+  fi
 
   LANE_FULL_VERDICT="$plan"
   # BATCHED (#1840): a head ready for its full run joins the next batch instead
@@ -2248,6 +2263,54 @@ lane_full_gate() {
       echo "lane: #$num — $FULL_WORKFLOW already ran on ${sha:0:8} and posted no '$FULL_CHECK' check-run, so it is not dispatched again; is the job still named '$FULL_CHECK'?"
       ;;
   esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# lane_full_min_base_gate <num> <sha> — `full-min-base` (#1838), asked only of
+# a head already bound for `dispatch:full` and only when the input is set.
+#
+# Sets LANE_FULL_MIN_BASE_VERDICT: empty when the head contains the minimum
+# base (the dispatch goes ahead), `update:behind(full-min-base)` when it does
+# not, `wait:full-unread ...` when a read failed. The decisions are the pure
+# `lane_full_min_base_on_base` / `lane_full_min_base_verdict`.
+#
+# COST: one compare per candidate per pass (`{min}...{head}`), plus ONE per run
+# (`{base}...{min}`) proving the minimum base is on the base branch. A minimum
+# base that is not — an unknown sha (404/422), a commit on another branch — is
+# a configuration error: logged once as an error and then ignored for the rest
+# of the run, so a typo never holds the queue. An unread proof is asked again.
+# ---------------------------------------------------------------------------
+LANE_FULL_MIN_BASE_ON_BASE=''
+LANE_FULL_MIN_BASE_VERDICT=''
+lane_full_min_base_gate() {
+  local num="$1" sha="$2" out
+  LANE_FULL_MIN_BASE_VERDICT=''
+  if [ -z "$LANE_FULL_MIN_BASE_ON_BASE" ]; then
+    if ! out="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/compare/$LANE_BASE...$FULL_MIN_BASE?per_page=1" --jq '.status' 2>&1 </dev/null)"; then
+      case "$out" in
+        *'HTTP 404'* | *'HTTP 422'*) out=missing ;;
+        *) out='' ;;
+      esac
+    fi
+    LANE_FULL_MIN_BASE_ON_BASE="$(lane_full_min_base_on_base "$out")"
+    if [ "$LANE_FULL_MIN_BASE_ON_BASE" = no ]; then
+      echo "::error::lane: full-min-base ${FULL_MIN_BASE:0:12} is not a commit on $LANE_BASE (compare: ${out:-unread}) — it is ignored for the rest of this run, and the full tier is dispatched as if it were unset. Set it to the $LANE_BASE commit that carries the full tier's fix."
+    fi
+  fi
+  case "$LANE_FULL_MIN_BASE_ON_BASE" in
+    no) return 0 ;;
+    yes) ;;
+    *)
+      LANE_FULL_MIN_BASE_VERDICT="wait:full-unread full-min-base unread"
+      return 0
+      ;;
+  esac
+  out="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/compare/$FULL_MIN_BASE...$sha?per_page=1" --jq '.status' 2>/dev/null </dev/null)" || out=''
+  LANE_FULL_MIN_BASE_VERDICT="$(lane_full_min_base_verdict "$out")"
+  if [ "$LANE_FULL_MIN_BASE_VERDICT" = "update:behind(full-min-base)" ]; then
+    echo "lane: #$num — ${sha:0:8} does not contain full-min-base ${FULL_MIN_BASE:0:12} ($out), so $FULL_WORKFLOW would run as defined before it: the branch is updated from $LANE_BASE and dispatched on a later pass"
+  fi
   return 0
 }
 

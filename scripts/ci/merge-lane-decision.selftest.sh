@@ -710,6 +710,36 @@ refused "wait:full-unread dispatch refused" "a 403 — no actions: write — is 
   "gh: Resource not accessible by integration (HTTP 403)"
 refused "wait:full-unread dispatch refused" "a 5xx is not an update" "gh: HTTP 502: Bad Gateway"
 refused "wait:full-unread dispatch refused" "an empty error is not an update" ""
+# The full tier's minimum base (`full-min-base`, #1838). <fn> <want> <desc> <arg>
+minbase() {
+  local fn="$1" want="$2" desc="$3" got
+  got=$("$fn" "$4")
+  if [ "$got" = "$want" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  arg: %s\n  want: %s\n  got:  %s\n' "$desc" "$4" "$want" "$got"
+  fi
+}
+minbase lane_full_min_base_sha "" "unset is unset — no read is made" ""
+minbase lane_full_min_base_sha "" "blank is unset" "   "
+minbase lane_full_min_base_sha "0123abc" "a 7-digit sha is a sha" "0123abc"
+minbase lane_full_min_base_sha "0123456789abcdef0123456789abcdef01234567" "a 40-digit sha is a sha" \
+  "0123456789abcdef0123456789abcdef01234567"
+minbase lane_full_min_base_sha "deadbeef" "upper case and padding are normalised" " DEADBEEF "
+minbase lane_full_min_base_sha invalid "6 digits is too short to be a sha" "0123ab"
+minbase lane_full_min_base_sha invalid "41 digits is not a sha" "0123456789abcdef0123456789abcdef012345678"
+minbase lane_full_min_base_sha invalid "a branch name is not a sha" "main"
+minbase lane_full_min_base_on_base yes "the base tip itself is on the base" identical
+minbase lane_full_min_base_on_base yes "an ancestor of the base tip is on the base" behind
+minbase lane_full_min_base_on_base no "a commit ahead of the base is on another branch" ahead
+minbase lane_full_min_base_on_base no "a diverged commit is on another branch" diverged
+minbase lane_full_min_base_on_base no "an unknown sha (404/422) is a configuration error" missing
+minbase lane_full_min_base_on_base "" "an unread proof is asked again, never 'no'" ""
+minbase lane_full_min_base_on_base "" "an unknown answer is asked again" weird
+minbase lane_full_min_base_verdict "" "a head ahead of the minimum base contains it" ahead
+minbase lane_full_min_base_verdict "" "a head that IS the minimum base contains it" identical
+minbase lane_full_min_base_verdict "update:behind(full-min-base)" "a head behind the minimum base is updated" behind
+minbase lane_full_min_base_verdict "update:behind(full-min-base)" "a diverged head lacks it and is updated" diverged
+minbase lane_full_min_base_verdict "wait:full-unread full-min-base unread" "an unread compare is a wait, never a dispatch" ""
 # The quick checks alone never drop a head whose full run is the only thing
 # outstanding: with every OTHER required check green, pending + missing is 0.
 expect "merge:ready" "quick checks green and old: the in-flight budget does not fire, the full gate decides" \
