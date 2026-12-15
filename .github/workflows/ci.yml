@@ -731,6 +731,12 @@ jobs:
       - name: git object seed self-test
         run: bash scripts/ci/git-seed.selftest.sh
 
+      # The action archive cache (#1859) ships in the same snapshot. Its failure
+      # that matters is an archive accepted outside the runner's exact layout, or
+      # a copy that lands in a slot's writable cache.
+      - name: action archive cache self-test
+        run: bash scripts/ci/action-archives.selftest.sh
+
   shell-contracts:
     name: Shell — snapshots, brokers and identity contracts
     runs-on: ubuntu-latest

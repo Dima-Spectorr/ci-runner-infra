@@ -118,6 +118,16 @@
 #                     code never touches `.git` first. A host trusts none of it:
 #                     it re-derives every object id and refuses on any mismatch.
 #                     See docs/publishing-a-cache-snapshot.md.
+#   CACHE_ACTION_ARCHIVES_REPO
+#                     optional, BUILD job only. A checkout of the default branch
+#                     (usually `.`). Ships `action-archives/<owner>_<repo>/<sha>.tar.gz`
+#                     for every action pinned to a 40-hex SHA in its
+#                     `.github/workflows` and `.github/actions`, following pinned
+#                     composite actions and reusable workflows a bounded depth, so
+#                     a host's runners copy them instead of downloading (#1859).
+#                     Tags, branches, `./` and `docker://` are skipped. Staged
+#                     BEFORE the prepare command runs. Downloads anonymously; an
+#                     archive that does not download is left out, not fatal.
 # =============================================================================
 set -euo pipefail
 
@@ -135,7 +145,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)" || exit 1
 # entry that is not on ITS list, so a name added here without being added there
 # is shipped, downloaded and discarded — bytes against the size bound for
 # nothing. Kept in the same order as the host's for diffing by eye.
-CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer git-seed terraform-plugins)
+CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer action-archives git-seed terraform-plugins)
 
 die() { printf 'publish-cache-snapshot: %s\n' "$*" >&2; exit 1; }
 log() { printf 'publish-cache-snapshot: %s\n' "$*"; }
@@ -164,7 +174,7 @@ CACHE_MAX_BYTES="${CACHE_MAX_BYTES:-4294967296}"
 #
 # The floor is what stops the ratio from refusing a valid archive. Tar's default
 # blocking factor is 20 512-byte records, so nothing it writes is shorter than
-# 10240 bytes, and the eleven cache directories alone cost 5632 bytes of headers
+# 10240 bytes, and the twelve cache directories alone cost 6144 bytes of headers
 # before one file goes in. Scaled all the way down the bound lands below that: a
 # staging tree that gzips to 400 bytes gets a 3200-byte bound and `head` cuts the
 # stream mid-archive. The result is not the refusal it looks like: measured on GNU
@@ -256,6 +266,8 @@ fi
 # never got is the shape of failure this layer cannot see from a host.
 [ -z "${CACHE_GIT_SEED_REPO:-}" ] || [ "$BUILDING" = 1 ] \
   || die "CACHE_GIT_SEED_REPO belongs in the build job; the publish job only receives an archive"
+[ -z "${CACHE_ACTION_ARCHIVES_REPO:-}" ] || [ "$BUILDING" = 1 ] \
+  || die "CACHE_ACTION_ARCHIVES_REPO belongs in the build job; the publish job only receives an archive"
 
 if [ "$PUBLISHING" = 1 ]; then
   : "${CACHE_POOL:?CACHE_POOL is required (the pool name)}"
@@ -524,6 +536,102 @@ stage_git_seed() { # <checkout> <dest>
   log "git seed staged: $sha, $(wc -c <"$dest/seed.pack" | tr -d ' ') bytes"
 }
 
+# The action archive cache (#1859), in the runner's own layout:
+# action-archives/<owner>_<repo>/<sha>.tar.gz (actions/runner ActionManager.cs,
+# read through ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE). Fixed bounds, not knobs: a
+# workflow tree that pins more than this is a review question, not a setting.
+ACTION_ARCHIVES_MAX_COUNT=200
+ACTION_ARCHIVES_MAX_BYTES=536870912
+ACTION_ARCHIVES_MAX_DEPTH=3
+
+# action_refs <file|dir>... — each `uses: owner/repo[/path]@<40-hex>` in the YAML
+# under the arguments, once. Only a full SHA names an immutable archive: a tag or
+# a branch is skipped, and `./local` and `docker://` never match the owner shape.
+# The patterns are double-quoted on purpose: build-cache-snapshot.selftest.sh
+# reads every single-quoted name predicate in this file as the credential-name list.
+action_refs() {
+  find "$@" -type f \( -name "*.yml" -o -name "*.yaml" \) -print0 2>/dev/null \
+    | xargs -0r cat -- \
+    | sed -nE "s/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+(\/[^@\"'[:space:]]*)?@[0-9a-f]{40})([\"'[:space:]#].*)?$/\2/p" \
+    | sort -u
+}
+
+# action_archive_fetch <owner> <repo> <sha> <out> <max bytes> — anonymous, from
+# the same archive service the runner's tarball link redirects to. curl stops a
+# transfer that passes --max-filesize, and the caller re-checks the size on disk.
+action_archive_fetch() {
+  curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 300 \
+    --max-filesize "$5" -o "$4" "https://codeload.github.com/$1/$2/tar.gz/$3"
+}
+
+# stage_action_archives <checkout> <dest> — every SHA-pinned action the checkout's
+# workflows and local actions use, then the ones THOSE use (a composite action's
+# steps, a reusable workflow's jobs), ACTION_ARCHIVES_MAX_DEPTH levels deep. A
+# reusable workflow is fetched to be read and not shipped: GitHub resolves it
+# server-side and the runner never downloads it. Nothing here is fatal past the
+# argument checks — an archive that is missing only means that action downloads.
+stage_action_archives() { # <checkout> <dest>
+  local repo="$1" dest="$2" work refs next ref name rest owner rname path sha tmp top size
+  local depth=0 fetched=0 bytes=0 shipped=0 skipped=0 capped=""
+  local -A seen=()
+  [ -d "$repo/.github" ] \
+    || die "CACHE_ACTION_ARCHIVES_REPO has no .github directory: $(safe_path "$repo")"
+  command -v curl >/dev/null 2>&1 || die "curl is not on PATH"
+  mkdir -p "$dest"
+  work=$(mktemp -d "$ARCHIVE_DIR/actions.XXXXXX") || die "the action archives could not be staged"
+  refs=$(action_refs "$repo/.github/workflows" "$repo/.github/actions")
+  while [ -n "$refs" ] && [ "$depth" -lt "$ACTION_ARCHIVES_MAX_DEPTH" ]; do
+    depth=$((depth + 1))
+    next=""
+    while IFS= read -r ref; do
+      if [ -z "$ref" ] || [ -n "${seen[$ref]:-}" ]; then continue; fi
+      seen[$ref]=1
+      sha=${ref##*@}; name=${ref%@*}
+      owner=${name%%/*}; rest=${name#*/}; rname=${rest%%/*}
+      path=""; [ "$rest" = "$rname" ] || path=${rest#*/}
+      tmp="$work/${owner}_${rname}_$sha.tar.gz"
+      if [ ! -f "$tmp" ]; then
+        if [ "$fetched" -ge "$ACTION_ARCHIVES_MAX_COUNT" ] || [ "$bytes" -ge "$ACTION_ARCHIVES_MAX_BYTES" ]; then
+          capped=1; skipped=$((skipped + 1)); continue
+        fi
+        fetched=$((fetched + 1))
+        size=-1
+        if action_archive_fetch "$owner" "$rname" "$sha" "$tmp" "$((ACTION_ARCHIVES_MAX_BYTES - bytes))" 2>/dev/null; then
+          size=$(wc -c <"$tmp" | tr -d ' ')
+        fi
+        # One top-level directory is what the runner itself insists on.
+        if [ "$size" -le 0 ] || [ "$((bytes + size))" -gt "$ACTION_ARCHIVES_MAX_BYTES" ] \
+           || ! gzip -t "$tmp" 2>/dev/null \
+           || [ "$(tar -tzf "$tmp" 2>/dev/null | cut -d/ -f1 | sort -u | wc -l | tr -d ' ')" != 1 ]; then
+          log "action archive left out (did not download whole, or is not one directory): $(safe_path "$ref")"
+          rm -f "$tmp"; skipped=$((skipped + 1)); continue
+        fi
+        bytes=$((bytes + size))
+      fi
+      top=$(tar -tzf "$tmp" 2>/dev/null | head -n 1 | cut -d/ -f1)
+      : >"$work/next.yml"
+      case "$path" in
+        *.yml | *.yaml) tar -xzOf "$tmp" -- "$top/$path" >"$work/next.yml" 2>/dev/null || true ;;
+        *)
+          if [ ! -e "$dest/${owner}_${rname}/$sha.tar.gz" ]; then
+            mkdir -p "$dest/${owner}_${rname}"
+            cp -- "$tmp" "$dest/${owner}_${rname}/$sha.tar.gz"
+            shipped=$((shipped + 1))
+          fi
+          tar -xzOf "$tmp" -- "$top/${path:+$path/}action.yml" >"$work/next.yml" 2>/dev/null \
+            || tar -xzOf "$tmp" -- "$top/${path:+$path/}action.yaml" >"$work/next.yml" 2>/dev/null || true
+          ;;
+      esac
+      next+=$(action_refs "$work/next.yml")$'\n'
+    done <<<"$refs"
+    refs=$(printf '%s' "$next" | sed '/^$/d' | sort -u)
+  done
+  rm -rf "$work"
+  [ -z "$capped" ] || log "action archives hit their bound ($ACTION_ARCHIVES_MAX_COUNT fetches, $ACTION_ARCHIVES_MAX_BYTES bytes) — the rest download as before"
+  [ -z "$refs" ] || log "action archives stopped at depth $ACTION_ARCHIVES_MAX_DEPTH; $(printf '%s\n' "$refs" | grep -c .) deeper reference(s) not followed"
+  log "action archives staged: $shipped archive(s), $bytes bytes fetched, $skipped left out"
+}
+
 # The archive is deliberately NOT created here. Creating it before the prepare
 # command runs put an attacker-writable file in a directory that command can
 # simply list: `mktemp` randomises a name against GUESSING, not against `ls`, and
@@ -566,6 +674,11 @@ if [ "$BUILDING" = 1 ]; then
   # is what the host's own re-derivation of every object id is for.
   if [ -n "${CACHE_GIT_SEED_REPO:-}" ]; then
     stage_git_seed "$CACHE_GIT_SEED_REPO" "$STAGE/git-seed"
+  fi
+  # Before it too: the `uses:` lines are read from the checkout, which the
+  # install could otherwise rewrite first.
+  if [ -n "${CACHE_ACTION_ARCHIVES_REPO:-}" ]; then
+    stage_action_archives "$CACHE_ACTION_ARCHIVES_REPO" "$STAGE/action-archives"
   fi
 
   # Not logged with its value: a prepare command for a private registry routinely

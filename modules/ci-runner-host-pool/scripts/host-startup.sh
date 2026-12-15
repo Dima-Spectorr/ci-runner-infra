@@ -4542,7 +4542,7 @@ CACHE_STAGE="/opt/.ci-cache-incoming"
 
 # One subdirectory per tool, named for the tool rather than for the language, so
 # a tree lifted off a host is self-describing.
-CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer git-seed terraform-plugins)
+CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer action-archives git-seed terraform-plugins)
 
 # How far a snapshot is allowed to expand, and why it has a floor.
 #
@@ -4551,8 +4551,8 @@ CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer git-seed terrafo
 # on this disk at once, and a dependency cache compresses about threefold.
 #
 # But tar's default blocking factor is 20 512-byte records, so no archive is
-# shorter than 10240 bytes however little it holds, and the eleven directories
-# above already cost 5632 bytes of headers before one file goes in. Scaled all
+# shorter than 10240 bytes however little it holds, and the twelve directories
+# above already cost 6144 bytes of headers before one file goes in. Scaled all
 # the way down, the bound lands BELOW what a valid, nearly-empty archive weighs:
 # a tree that gzips to 400 bytes gets a 3200-byte bound and `head` cuts the stream
 # mid-archive. What happens next is worse than a wrong refusal. Measured on GNU
@@ -4873,9 +4873,11 @@ hydrate_shared_cache() {
   CACHE_STARTED=$(date +%s)
   hydrate_shared_cache_bounded || rc=$?
   install_git_seed
+  install_action_archives
   publish_cache_telemetry
   unset CACHE_TOKEN CACHE_DEADLINE CACHE_VERDICT CACHE_STARTED \
-        CACHE_SNAP_AGE_HOURS CACHE_SNAP_BYTES CACHE_DIRS_MOVED GIT_SEED_VERDICT
+        CACHE_SNAP_AGE_HOURS CACHE_SNAP_BYTES CACHE_DIRS_MOVED GIT_SEED_VERDICT \
+        ACTION_ARCHIVES_VERDICT
   return "$rc"
 }
 
@@ -4973,6 +4975,73 @@ git_seed_env() {
   printf 'Environment=GIT_ALTERNATE_OBJECT_DIRECTORIES=%s/objects\n' "$GIT_SEED_DIR"
 }
 
+# THE ACTION ARCHIVE CACHE (#1859): a snapshot's `action-archives/` holds pinned
+# action tarballs in the runner's own layout, <owner>_<repo>/<sha>.tar.gz (runner
+# ActionManager.cs, ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE). The runner File.Copy's a
+# hit instead of downloading it and verifies nothing, so the trust is the same as
+# the pnpm store this snapshot already ships, which jobs also execute.
+#
+# Executed content is never in the writable cache: the tree moves to a root-owned
+# directory, files 0444, deleted from the master before lock_shared_cache and
+# skipped by seed_slot_cache. Names, file types and the gzip magic are checked
+# strictly; any doubt removes it all, logs one line and publishes the reason as
+# `ci_cache_action_archives`. FAILS OPEN: the runner then downloads, as before.
+ACTION_ARCHIVES_NAME="action-archives"
+ACTION_ARCHIVES_DIR="/opt/ci-action-archives"
+ACTION_ARCHIVES_OK=""
+install_action_archives() {
+  local src="$CACHE_MASTER/$ACTION_ARCHIVES_NAME" out
+  ACTION_ARCHIVES_OK=""
+  rm -rf "$ACTION_ARCHIVES_DIR"
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    ACTION_ARCHIVES_VERDICT="absent"
+    return 0
+  fi
+  if [ -d "$src" ] && [ ! -L "$src" ] && [ -z "$(ls -A "$src" 2>/dev/null)" ]; then
+    ACTION_ARCHIVES_VERDICT="absent"
+  elif [ -d "$src" ] && [ ! -L "$src" ] && mv -T "$src" "$ACTION_ARCHIVES_DIR" 2>/dev/null \
+       && out=$(action_archives_check "$ACTION_ARCHIVES_DIR"); then
+    ACTION_ARCHIVES_OK=1
+    ACTION_ARCHIVES_VERDICT="installed"
+    log "action archives installed at $ACTION_ARCHIVES_DIR ($out) — runners copy pinned actions from it"
+  else
+    ACTION_ARCHIVES_VERDICT="${out:-not-a-directory}"
+    rm -rf "$ACTION_ARCHIVES_DIR"
+    log "action archives refused ($ACTION_ARCHIVES_VERDICT) — runners download actions"
+  fi
+  rm -rf "$src"
+  return 0
+}
+
+# Checked AFTER the move, where nothing else writes, then sealed. Prints the
+# archive count on success, the refusal reason otherwise.
+action_archives_check() { # <dir>
+  local dir="$1" p rel n=0 magic
+  while IFS= read -r -d '' p; do
+    rel=${p#"$dir"/}
+    if [ -L "$p" ]; then printf 'symlink'; return 1; fi
+    if [ -d "$p" ] && [[ "$rel" =~ ^[A-Za-z0-9_.-]+_[A-Za-z0-9_.-]+$ ]]; then continue; fi
+    if [[ ! "$rel" =~ ^[A-Za-z0-9_.-]+_[A-Za-z0-9_.-]+/[0-9a-f]{40}\.tar\.gz$ ]]; then printf 'bad-name'; return 1; fi
+    if [ ! -f "$p" ]; then printf 'not-a-file'; return 1; fi
+    magic=$(head -c 2 "$p" | od -An -tx1 | tr -d ' \n')
+    if [ "$magic" != "1f8b" ]; then printf 'not-gzip'; return 1; fi
+    n=$((n + 1))
+  done < <(find "$dir" -mindepth 1 -print0)
+  if [ "$n" -eq 0 ]; then printf 'empty'; return 1; fi
+  if ! chown -Rh root:root "$dir" || ! chmod 0755 "$dir" \
+     || ! find "$dir" -mindepth 1 -type d -exec chmod 0755 {} + \
+     || ! find "$dir" -type f -exec chmod 0444 {} +; then
+    printf 'seal-failed'; return 1
+  fi
+  printf '%s' "$n"
+}
+
+# The slot unit's line, only for archives this boot checked and sealed.
+action_archives_env() {
+  [ -n "${ACTION_ARCHIVES_OK:-}" ] || return 0
+  printf 'Environment=ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=%s\n' "$ACTION_ARCHIVES_DIR"
+}
+
 # One point per series, one flush, and never a reason to fail the boot. A host
 # that cannot publish still registers: the metric exists to explain a slow pool,
 # and refusing to serve jobs because the explanation did not send would be the
@@ -5003,6 +5072,8 @@ publish_cache_telemetry() {
     && queue_series "ci_cache_dirs_hydrated" "$CACHE_DIRS_MOVED"
   [ -n "${GIT_SEED_VERDICT:-}" ] \
     && queue_series "ci_cache_git_seed" 1 "\"verdict\":\"$(ts_label_value "$GIT_SEED_VERDICT")\""
+  [ -n "${ACTION_ARCHIVES_VERDICT:-}" ] \
+    && queue_series "ci_cache_action_archives" 1 "\"verdict\":\"$(ts_label_value "$ACTION_ARCHIVES_VERDICT")\""
 
   flush_series || log "cache telemetry did not publish — the hydrate itself was unaffected"
   return 0
@@ -5477,6 +5548,8 @@ seed_slot_cache() {
   for d in "${CACHE_DIRS[@]}"; do
     # Input to install_git_seed, never a slot's cache: it has its own read-only home.
     [ "$d" = "$GIT_SEED_NAME" ] && continue
+    # Same for the action archives: executed content, never in a writable cache.
+    [ "$d" = "$ACTION_ARCHIVES_NAME" ] && continue
     src="$CACHE_MASTER/$d"
     # Already seeded on an earlier boot: leave it exactly as the slot left it.
     # Re-seeding would delete a warm cache to replace it with a colder one. The
@@ -7172,6 +7245,8 @@ install_slot() {
   local TOOL_ENV; TOOL_ENV=$(tool_cache_env "$idx")
   # Empty unless this boot built and verified the git seed (install_git_seed).
   local SEED_ENV; SEED_ENV=$(git_seed_env)
+  # Empty unless this boot checked and sealed the action archives.
+  local ARCHIVE_ENV; ARCHIVE_ENV=$(action_archives_env)
 
   # What makes the remote build cache seamless: the repository sets nothing, and
   # a workflow that never heard of this fleet gets cache hits because `turbo`
@@ -7294,6 +7369,7 @@ $BROKER_ENV
 $CACHE_ENV
 $TOOL_ENV
 $SEED_ENV
+$ARCHIVE_ENV
 $TURBO_ENV
 $SHARE_ENV
 # The label a job pins the rest of its workflow run to. Read by the anchor job,

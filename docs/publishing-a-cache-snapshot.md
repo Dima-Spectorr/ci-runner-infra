@@ -252,6 +252,45 @@ the same — mount `/opt/ci-git-seed` read-only at the same path and pass the
 variable through — or git inside the container will find objects missing that
 the runner-side checkout borrowed.
 
+## The action archive cache (optional, Linux pools)
+
+Add `CACHE_ACTION_ARCHIVES_REPO: .` to the **build** job's `Build the snapshot`
+env (refused in the publish job, like the seed). The build then reads every
+`uses: <owner>/<repo>[/path]@<40-hex sha>` in the checkout's `.github/workflows`
+and `.github/actions`, follows pinned composite actions and reusable workflows
+three levels deep, downloads each action's tarball anonymously from the GitHub
+archive service, and ships it as `action-archives/<owner>_<repo>/<sha>.tar.gz` —
+the runner's own cache layout (`actions/runner` `ActionManager.cs`, read through
+`ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`). Only full-SHA pins are collected: a tag or
+branch names no fixed archive, and `./local` and `docker://` are not downloads. A
+reusable workflow is read for its steps but not shipped, because GitHub resolves
+it server-side. Fixed bounds: at most 200 downloads and 512 MiB; an archive that
+does not download (a private action, a network error) is logged and left out —
+that action simply downloads at job time, as before. It is staged **before**
+`CACHE_PREPARE` runs, so the install cannot rewrite the workflows it is read from.
+
+On boot a Linux host moves the tree to `/opt/ci-action-archives` — root-owned,
+directories `0755`, files `0444`, **never** inside the per-slot writable
+`/opt/ci-cache` copy — and every slot's runner gets
+`ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=/opt/ci-action-archives`. On a hit the runner
+copies the file instead of calling github.com, so "Set up job" stops depending on
+github.com's archive latency for pinned actions.
+
+**What the host checks.** The runner copies a hit and verifies nothing, so the
+trust is the same as the package caches this snapshot already ships, which jobs
+also execute. The host refuses the whole tree unless every entry is a
+`<owner>_<repo>` directory or a regular file named
+`<owner>_<repo>/<40 lowercase hex>.tar.gz` that starts with the gzip magic — no
+symlinks, no extra nesting, no other names, at least one archive.
+
+**It fails open.** A refusal removes the directory, logs one line, and the
+`ci_cache_action_archives` series carries the reason as its `verdict`:
+`installed`, `absent`, or the refusal (`bad-name`, `symlink`, `not-a-file`,
+`not-gzip`, `empty`, `not-a-directory`, `seal-failed`). Windows hosts report
+`unsupported` — the Windows runner wants `.zip` archives. A pin whose owner or
+repository is written in a different case from GitHub's canonical name misses
+the cache (the runner looks it up by the resolved name) and downloads as before.
+
 ## A Windows pool
 
 A Windows pool publishes into the **same bucket, the same way, with the same
