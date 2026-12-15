@@ -550,7 +550,15 @@ ACTION_ARCHIVES_MAX_DEPTH=3
 # The patterns are double-quoted on purpose: build-cache-snapshot.selftest.sh
 # reads every single-quoted name predicate in this file as the credential-name list.
 action_refs() {
-  find "$@" -type f \( -name "*.yml" -o -name "*.yaml" \) -print0 2>/dev/null \
+  # Only paths that exist: `find` exits 1 on a missing one (a repository with no
+  # .github/actions), and under pipefail that would end the publish.
+  local p
+  local -a have=()
+  for p in "$@"; do
+    if [ -e "$p" ]; then have+=("$p"); fi
+  done
+  [ "${#have[@]}" -gt 0 ] || return 0
+  find "${have[@]}" -type f \( -name "*.yml" -o -name "*.yaml" \) -print0 2>/dev/null \
     | xargs -0r cat -- \
     | sed -nE "s/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+(\/[^@\"'[:space:]]*)?@[0-9a-f]{40})([\"'[:space:]#].*)?$/\2/p" \
     | sort -u
@@ -608,7 +616,10 @@ stage_action_archives() { # <checkout> <dest>
         fi
         bytes=$((bytes + size))
       fi
-      top=$(tar -tzf "$tmp" 2>/dev/null | head -n 1 | cut -d/ -f1)
+      # awk reads the whole listing. A reader that stops early (`head -n 1`)
+      # makes tar die of a write error, and under pipefail that silently ended
+      # the publish with exit 2 on the first real-sized archive.
+      top=$(tar -tzf "$tmp" 2>/dev/null | awk -F/ 'NR == 1 { print $1 }')
       : >"$work/next.yml"
       case "$path" in
         *.yml | *.yaml) tar -xzOf "$tmp" -- "$top/$path" >"$work/next.yml" 2>/dev/null || true ;;
