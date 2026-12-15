@@ -4,7 +4,7 @@
 #
 # USAGE
 #   python3 select-tests.py [--root DIR] [--config FILE] [--base REF]
-#                           [--changed-files FILE|-] [--depth N]
+#                           [--changed-files FILE|-] [--depth N | --closure]
 #                           [--lane-decision FILE] [--output FILE]
 #
 #   Prints ONE JSON document (and writes it to --output when given):
@@ -21,7 +21,8 @@
 #       "lint": [{"package": "...", "files": [...]}],
 #       "unmapped": ["<changed file no adapter could place>", ...],
 #       "skipped_reason": "..." | null,
-#       "depth": N }
+#       "depth": N,            (null with --closure)
+#       "closure": true|false }
 #
 #   An empty `files` list in a target means "every test in that package" —
 #   the adapter could not narrow below the package, and says so in `reason`.
@@ -41,6 +42,24 @@
 #   This is the FIRST tier only. The package-level run every repository has
 #   today still runs afterwards (docs/ci-tiered-model.md) — this file decides
 #   what runs FIRST, never what is allowed to be skipped.
+#
+# --closure (the full reverse import closure, for a consumer's own
+# package-level tier on a pull request — docs/ci-tiered-model.md "Closure")
+#
+#   Walks importers with no depth bound. One edge kind changes meaning: a test
+#   runner config (vitest/jest/... config) reaches EVERY test of its package,
+#   because changing the config or a setup file it names changes how all of
+#   them run. With a bound that fan-out is a few hops from anything; without
+#   one it is reached from whatever production code a global setup happens to
+#   import (measured on IntegrateIT 2026-12-15: a database-template warm-up
+#   that imports one feature's schema code made every file of that feature
+#   reach all 3,476 tests of its package). Global setup and setup files run in
+#   EVERY run of the package, so any selected test of that package already
+#   executes them. So under --closure the fan-out applies only when the config
+#   itself, or a file it names directly, is in the change (distance <= 1);
+#   deeper, the config is an ordinary node and its tests are reached only
+#   through their own imports. Everything else - lane rule, hubs, alwaysRun,
+#   fail-safe `full` - is identical to the bounded walk.
 #
 # THE INVARIANT THAT MATTERS
 #
@@ -65,7 +84,7 @@ import subprocess
 import sys
 from collections import deque
 
-SELECTOR_VERSION = "1.0.0"
+SELECTOR_VERSION = "1.1.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags"}
@@ -355,6 +374,16 @@ def load_jsonc(root, rel):
 class Graph:
     def __init__(self):
         self.importers = {}   # node -> set((importer, weight))
+        self.fanout = {}      # runner config -> every test of its package
+
+    def without_fanout(self):
+        # A copy whose config -> test edges are gone (see --closure above).
+        g = Graph()
+        for dep, imps in self.importers.items():
+            drop = self.fanout.get(dep, ())
+            g.importers[dep] = {(i, w) for i, w in imps if i not in drop}
+        g.fanout = self.fanout
+        return g
 
     def edge(self, dep, importer, weight=1):
         if dep != importer:
@@ -595,6 +624,7 @@ def build_ts(root, files, graph, is_test, missing_index):
                     graph.edge(r, f)
             for t in tests_by_pkg.get(res.package_of(f), []):
                 graph.edge(f, t)
+                graph.fanout.setdefault(f, set()).add(t)
     # Every file of a workspace package feeds its virtual node at weight 0, so
     # an import the resolver could only place at package granularity still
     # reaches the right importers.
@@ -776,19 +806,20 @@ def self_digest():
         return None
 
 
-def base_record(changed, depth):
+def base_record(changed, depth, closure=False):
     return {
         "schema": SCHEMA,
         "selector": {"version": SELECTOR_VERSION, "sha256": self_digest()},
         "verdict": "full", "reason": "", "changed_files": sorted(changed),
         "targets": [], "tests": [], "always_run": [], "lint": [],
-        "unmapped": [], "skipped_reason": None, "depth": depth,
+        "unmapped": [], "skipped_reason": None,
+        "depth": None if closure else depth, "closure": bool(closure),
     }
 
 
-def select(root, changed, config, lane_script, depth_override=None):
+def select(root, changed, config, lane_script, depth_override=None, closure=False):
     depth = depth_override if depth_override is not None else config.get("depth", DEFAULT_DEPTH)
-    rec = base_record(changed, depth)
+    rec = base_record(changed, depth, closure)
 
     lane, why = lane_verdict(lane_script, changed, root)
     if lane == "none":
@@ -874,7 +905,18 @@ def select(root, changed, config, lane_script, depth_override=None):
                     if f.endswith(".py") and mod.split(".")[-1] in read_text(root, f):
                         starts.add(f)
 
-    reached = graph.reach(starts, depth)
+    if closure:
+        # Unbounded, with a runner config's fan-out only on a direct change
+        # (header, "--closure"). A config at distance 0 or 1 is the config
+        # itself or a file it names; any test of its package is then reached.
+        walk = graph.without_fanout()
+        reached = walk.reach(starts, len(walk.importers) + len(starts) + 1)
+        for cfg_file, cfg_tests in graph.fanout.items():
+            if reached.get(cfg_file, 2) <= 1:
+                for t in cfg_tests:
+                    reached.setdefault(t, 2)
+    else:
+        reached = graph.reach(starts, depth)
     tests = {n for n in reached if n in fileset and is_test(n)}
     always = {f for f in files if matches_any(f, config.get("alwaysRun") or [])}
 
@@ -929,15 +971,18 @@ def select(root, changed, config, lane_script, depth_override=None):
 
     rec.update(
         verdict="targets",
-        reason="; ".join(["depth-%d import graph from %d changed file(s)" % (depth, len(changed))] + reasons),
+        reason="; ".join([("full import closure" if closure else "depth-%d import graph" % depth)
+                          + " from %d changed file(s)" % len(changed)] + reasons),
         targets=out_targets,
         tests=sorted(tests - always),
         always_run=sorted(always),
         lint=[{"package": k or ".", "files": sorted(v)} for k, v in sorted(lint.items())],
         unmapped=sorted(unmapped),
-        skipped_reason=("tests further than %d import hop(s) from the change, and "
-                        "tests of packages the change cannot reach, run in the "
-                        "full-affected tier" % depth),
+        skipped_reason=(("tests no import path from the change reaches"
+                         if closure else
+                         "tests further than %d import hop(s) from the change, and "
+                         "tests of packages the change cannot reach, run in the "
+                         "full-affected tier" % depth)),
     )
     return rec
 
@@ -950,6 +995,8 @@ def main(argv):
     ap.add_argument("--base", default=None)
     ap.add_argument("--changed-files", default=None)
     ap.add_argument("--depth", type=int, default=None)
+    ap.add_argument("--closure", action="store_true",
+                    help="the full reverse import closure (no depth bound)")
     ap.add_argument("--lane-decision", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "lane-decision.sh"))
     ap.add_argument("--output", default=None)
@@ -968,10 +1015,13 @@ def main(argv):
             changed = changed_from_git(root, args.base)
         else:
             raise SelectError("one of --changed-files or --base is required")
+        if args.closure and args.depth is not None:
+            raise SelectError("--closure and --depth are exclusive")
         config, _ = load_config(cfg_path)
-        rec = select(root, changed, config, args.lane_decision, args.depth)
+        rec = select(root, changed, config, args.lane_decision, args.depth, args.closure)
     except Exception as exc:  # fail-safe: any error is the full run
-        rec = base_record(changed, args.depth if args.depth is not None else DEFAULT_DEPTH)
+        rec = base_record(changed, args.depth if args.depth is not None else DEFAULT_DEPTH,
+                          args.closure)
         rec.update(verdict="full", reason="selector error (fail-safe): %s: %s"
                    % (type(exc).__name__, exc))
     text = json.dumps(rec, indent=2, sort_keys=True)

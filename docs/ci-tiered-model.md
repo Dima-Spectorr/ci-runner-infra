@@ -56,7 +56,7 @@ selector walks a bounded **depth**, and why `vitest related` /
 
 ```
 python3 select-tests.py [--root DIR] [--config FILE] [--base REF]
-                        [--changed-files FILE|-] [--depth N]
+                        [--changed-files FILE|-] [--depth N | --closure]
                         [--lane-decision FILE] [--output FILE]
 ```
 
@@ -181,6 +181,32 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   selector and T1 run the pull request's own code; under
   `pull_request_target` that code would run with the base repository's token
   and secrets.
+
+---
+
+## Closure — `select-tests.py --closure` (a consumer's package tier, narrowed)
+
+`--closure` walks importers with **no depth bound** and returns the same record
+(`"closure": true`, `"depth": null`). It is not a T1 mode. A consumer whose
+package-level tier runs every test of every affected package on each pull
+request push may use it to run, of each such package, only the tests some
+import path from the change reaches (plus `alwaysRun`) — **on the pull request
+only, with the whole suite still run on every push to the default branch**, so
+anything the import graph misses is caught there, attributed to one merge.
+
+One edge changes meaning under `--closure`: a runner config's fan-out to every
+test of its package applies only when the config itself, or a file it names
+(setup, global setup), is in the change. Without a bound, the fan-out is
+otherwise reached from whatever production code a global setup imports —
+measured on IntegrateIT (2026-12-15): a database-template warm-up importing one
+feature's schema code made every file of that feature reach all 3,476 tests of
+its package, against 486–1,588 through the tests' own imports. A global setup
+runs in every run of its package, so any test selected there executes it.
+
+Everything else is the bounded walk's: the lane rule, `hubs` and every
+fail-safe still answer `full` (= run the package whole), and a file nothing
+names still widens to its whole package. A consumer that narrows with it must
+fail open to the whole package on any verdict but `targets`.
 
 ---
 
