@@ -616,10 +616,11 @@ src_has "the stranded ids join the fetch list, last" 'printf '"'"'%s'"'"' "$st_i
 # shellcheck disable=SC2016  # the controller source is the literal under test
 src_has "an offered run is exempt from the shelf life" '--argjson offer "$st_offer"'
 src_has "a run with no jobs is spent at once" "printf '%s 0 spent\\n'"
+# `grep -m1` on the FILE, not `grep | head -1`: no writer upstream to cut off (#1867).
 # shellcheck disable=SC2016  # the controller source is the literal under test
-_st_ids_at=$(grep -nF 'printf '"'"'%s'"'"' "$st_ids"' "$CONTROLLER" | head -1 | cut -d: -f1)
+_st_ids_at=$(grep -nF -m1 'printf '"'"'%s'"'"' "$st_ids"' "$CONTROLLER" | cut -d: -f1)
 # shellcheck disable=SC2016  # the controller source is the literal under test
-_ip_at=$(grep -nF 'printf '"'"'%s'"'"' "$runs_ip" | jq -r' "$CONTROLLER" | head -1 | cut -d: -f1)
+_ip_at=$(grep -nF -m1 'printf '"'"'%s'"'"' "$runs_ip" | jq -r' "$CONTROLLER" | cut -d: -f1)
 if [ -n "$_st_ids_at" ] && [ -n "$_ip_at" ] && [ "$_st_ids_at" -gt "$_ip_at" ]; then
   printf 'ok   %s\n' "stranded runs sort after in-progress work, never ahead of it"
 else

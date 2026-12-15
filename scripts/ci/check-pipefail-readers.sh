@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # =============================================================================
-# check-pipefail-readers.sh — an early-exiting reader at the end of a pipeline
-#                             is a 141, not a value
+# check-pipefail-readers.sh — an early-exiting reader anywhere after the first
+#                             stage of a pipeline is a 141, not a value
 #
 # USAGE
 #   bash scripts/ci/check-pipefail-readers.sh [--selftest] [--root=<dir>]
 #
 # PURPOSE
-#   Under `set -e` AND `pipefail`, a pipeline whose LAST stage stops reading
-#   early — `head`, `grep -q`, `grep -m`, `sed q` — takes its writer down with
-#   SIGPIPE. The writer exits 141, `pipefail` makes 141 the pipeline's status,
-#   and `set -e` kills the shell. The rules name the two shapes that reach:
+#   Under `set -e` AND `pipefail`, a pipeline in which ANY stage after the
+#   first stops reading early — `head`, `grep -q`, `grep -m`, `sed q` — takes
+#   its writer down with SIGPIPE. The writer exits 141 (GNU tar: 2), `pipefail`
+#   makes that the pipeline's status even when a later stage such as `cut`
+#   succeeds, and `set -e` kills the shell (#1867: `tar | head -n 1 | cut`
+#   passed this gate while it only looked at the last stage, and killed a real
+#   publish). The rules name the shapes that reach:
 #
 #     PFR1  a bare assignment `x="$(cmd | head -1)"` — the status of a simple
 #           assignment IS the status of its command substitution
@@ -200,7 +203,35 @@ def reader_name(segment):
     return None
 
 
-FUNCDEF = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*\(\)\s*", re.M)
+GUARD = re.compile(r"(^|\s)\|\|(\s|$)")
+
+
+def early_reader(parts):
+    """The first early-exiting reader at ANY stage after the first, or None.
+
+    Not only the last stage (#1867). `tar -tzf "$f" | head -n 1 | cut -d/ -f1`
+    ends in `cut`, which reads everything — but `head` still closes ITS input
+    after one line, the writer before it dies (GNU tar exits 2, most writers
+    141), and pipefail reports the rightmost non-zero status, so the healthy
+    `cut` at the end changes nothing. That exact line passed this gate with
+    0 findings and killed a real publish.
+
+    The FIRST stage is never a reader in this sense: `head -n1 file | cut` has
+    no writer upstream of `head` to kill. A `||` anywhere in the pipeline means
+    its status is consumed by an OR list (the PFR1/PFR2 waiver), so nothing is
+    returned then; PFR3's pipelines are already split on `||`/`&&` before they
+    get here.
+    """
+    if any(GUARD.search(p) for p in parts):
+        return None
+    for seg in parts[1:]:
+        name = reader_name(seg)
+        if name:
+            return name
+    return None
+
+
+FUNCDEF =re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*\(\)\s*", re.M)
 VERDICT_HEAD = re.compile(r"^\s*(?:if|elif|while|until)\s+")
 ENVPREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 OPENER = re.compile(
@@ -300,7 +331,7 @@ def verdict_reader(text, funcs):
         parts = split_pipeline(pipeline)
         if len(parts) < 2:
             continue
-        name = reader_name(parts[-1])
+        name = early_reader(parts)
         if not name:
             continue
         if in_process_writer(parts[0], funcs):
@@ -366,13 +397,13 @@ def crash_finding(text):
     m = ASSIGN.match(text)
     if m:
         inner = m.group(3)
-        name = reader_name(split_pipeline(inner)[-1]) if "|" in inner else None
+        name = early_reader(split_pipeline(inner)) if "|" in inner else None
         return ("PFR1", name) if name else None
     if STARTER.match(text) or "|" not in text:
         return None
     # An assignment this far in is `x=1 cmd | head` (an env prefix) or a
     # form ASSIGN did not recognise; treat it as a bare pipeline.
-    name = reader_name(split_pipeline(text)[-1])
+    name = early_reader(split_pipeline(text))
     return ("PFR2", name) if name else None
 
 
@@ -539,7 +570,7 @@ for path, offset, script, errexit, pipefail, raw in units:
         where = ",line=%d" % absline if absline else ""
         if rule == "PFR3":
             print(
-                "::error file=%s%s::[PFR3] `%s` ends this pipeline and its status IS the "
+                "::error file=%s%s::[PFR3] `%s` stops reading early in this pipeline and its status IS the "
                 "answer, while the writer is in-process: the reader exits on its first "
                 "match, the writer dies of EPIPE, and pipefail turns a pipeline that FOUND "
                 "its text into a false one. Use `grep -c ... >/dev/null` — it reads to end "
@@ -549,7 +580,7 @@ for path, offset, script, errexit, pipefail, raw in units:
             )
             continue
         print(
-            "::error file=%s%s::[%s] `%s` ends this pipeline, and the block runs with "
+            "::error file=%s%s::[%s] `%s` stops reading early in this pipeline, and the block runs with "
             "-e and pipefail: the writer takes SIGPIPE, exits 141, and that becomes the "
             "status of the %s. Read all of the output and take what you want in the shell. "
             "Offending line: %s"
@@ -668,6 +699,68 @@ SH
     *"[PFR2]"*) : ;;
     *) echo "::error::[PFR-SELFTEST] expected PFR2, got: $out" >&2; return 1 ;;
   esac
+
+  # MID-PIPELINE (#1867). The exact line that killed a real publish with exit 2:
+  # `cut` at the end reads everything, but `head` before it still closes the
+  # pipe on tar, and pipefail reports tar's status. A gate that looks only at
+  # the last stage reported 0 findings on it.
+  cat >"$tmp/bad.sh" <<'SH'
+set -euo pipefail
+top=$(tar -tzf "$tmp" 2>/dev/null | head -n 1 | cut -d/ -f1)
+SH
+  if out=$(scan "$tmp" 2>&1); then
+    echo "::error::[PFR-SELFTEST] the gate PASSED an assignment with head in the MIDDLE of its pipeline" >&2
+    return 1
+  fi
+  case "$out" in
+    *"file=bad.sh,line=2"*"[PFR1]"*) : ;;
+    *) echo "::error::[PFR-SELFTEST] expected PFR1 at bad.sh line 2 for a mid-pipeline head, got: $out" >&2; return 1 ;;
+  esac
+
+  # …the same in a bare statement, with `grep -m` as the mid-pipeline reader.
+  cat >"$tmp/bad.sh" <<'SH'
+set -euo pipefail
+git log --oneline | grep -m1 fix | cut -c1-7
+SH
+  if out=$(scan "$tmp" 2>&1); then
+    echo "::error::[PFR-SELFTEST] the gate PASSED a bare pipeline with grep -m in the middle" >&2
+    return 1
+  fi
+  case "$out" in
+    *"file=bad.sh,line=2"*"[PFR2]"*) : ;;
+    *) echo "::error::[PFR-SELFTEST] expected PFR2 at bad.sh line 2 for a mid-pipeline grep -m, got: $out" >&2; return 1 ;;
+  esac
+
+  # …and as a verdict over an in-process writer, with `sed q` mid-pipeline and
+  # a full reader (`grep -c`) at the end. The last stage being the recommended
+  # fix does not undo the early reader before it.
+  cat >"$tmp/bad.sh" <<'SH'
+set -uo pipefail
+if printf '%s\n' "$out" | sed 1q | grep -c needle >/dev/null; then echo yes; fi
+SH
+  if out=$(scan "$tmp" 2>&1); then
+    echo "::error::[PFR-SELFTEST] the gate PASSED a verdict pipeline with sed q in the middle" >&2
+    return 1
+  fi
+  case "$out" in
+    *"file=bad.sh,line=2"*"[PFR3]"*) : ;;
+    *) echo "::error::[PFR-SELFTEST] expected PFR3 at bad.sh line 2 for a mid-pipeline sed q, got: $out" >&2; return 1 ;;
+  esac
+
+  # NOT the first stage: an early reader that opens the pipeline reads a FILE,
+  # and there is no writer upstream of it to kill. Nor a guarded pipeline: `||`
+  # waives the status for a mid-pipeline reader exactly as for a last one.
+  cat >"$tmp/bad.sh" <<'SH'
+set -euo pipefail
+top=$(head -n 1 "$f" | cut -d/ -f1)
+grep -m1 needle "$f" | cut -d: -f1
+sed 1q "$f" | tr a-z A-Z
+tar -tzf "$f" | head -n 1 | cut -d/ -f1 || true
+SH
+  if ! out=$(scan "$tmp" 2>&1); then
+    echo "::error::[PFR-SELFTEST] the gate FAILED an early reader in the FIRST stage, or a guarded mid-pipeline one: $out" >&2
+    return 1
+  fi
 
   # An `if` condition over an EXTERNAL writer stays out of scope. There is no
   # process inside this shell to kill, so nothing inverts — and this is the form
