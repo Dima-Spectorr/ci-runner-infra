@@ -516,6 +516,29 @@ if ! [[ "$BASE_HEALTH_MAX_HOPS" =~ ^[0-9]+$ ]] || [ "$BASE_HEALTH_MAX_HOPS" -lt 
   exit 1
 fi
 
+# HOW MANY MERGES ONE GREEN BASE-HEALTH ANSWER MAY CARRY (`merges-per-verdict`).
+#
+# 1, the default, is the gate as it always was: every merge waits for the tip
+# it lands on to answer green. Above 1, a tip that has NOT answered is still
+# merged onto while the newest green answer below it is fewer than N commits
+# back — so one green answer carries at most N merges, and the next waits for a
+# real answer again. The count is read from the base's history every time
+# (`lane_verdict_share`), never kept in the run, so two lane runs share one
+# allowance instead of each spending their own. A RED answer on the tip or on
+# any commit between it and that green answer halts exactly as before.
+#
+# IntegrateIT, 2026-12-15: one merge per `main-health` answer capped the lane at
+# ~15 merges an hour while ~12 an hour turned green, and the median green PR
+# waited 5.5 minutes for its turn. The cost is the bound: N pull requests green
+# alone can land before an answer that says they are red together, so a red
+# answer has up to N suspects instead of one. Capped at 10.
+MERGES_PER_VERDICT="${MERGES_PER_VERDICT:-1}"
+if ! [[ "$MERGES_PER_VERDICT" =~ ^[0-9]+$ ]] || [ "$((10#$MERGES_PER_VERDICT))" -lt 1 ] || [ "$((10#$MERGES_PER_VERDICT))" -gt 10 ]; then
+  echo "lane: merges-per-verdict is '$MERGES_PER_VERDICT', which is not a whole number from 1 to 10" >&2
+  exit 1
+fi
+MERGES_PER_VERDICT="$((10#$MERGES_PER_VERDICT))"
+
 # A SHORT CLOCK IS WAITED OUT IN THE RUN, BECAUSE NO EVENT FIRES WHEN IT CLEARS
 # (#1402). The review grace and the base-health grace both end on a clock. A
 # reviewer or a health job that answers wakes the lane, and one that stays
@@ -617,6 +640,10 @@ LANE_VOUCH_RED=''
 # in this run, k>0 a tip created by the k-th consecutive vouched merge on top of
 # one. Empty for every tip while `merged-result-vouch-max` is 0.
 declare -A LANE_TIP_DEPTH=()
+# `<k>/<N> on <green sha>` when the last `lane_base_is_vouched` let the tip
+# through on a shared green answer (`merges-per-verdict`), empty otherwise.
+# Printed by the merge it enables, then cleared.
+LANE_VERDICT_SHARE=''
 # The merged-result check's facts for the candidate about to merge,
 # `<num> <sha> <rc> <tip> <tree>`, set by `lane_merged_result_guard` only when
 # the check actually ran, and cleared at its start.
@@ -638,6 +665,9 @@ if [ "$MERGED_RESULT_VOUCH_MAX" -gt 0 ]; then
   else
     echo "lane: merged-result vouch ON — up to $MERGED_RESULT_VOUCH_MAX consecutive merges whose check was green on their exact merged tree need no base-health answer before the next; base health still runs behind, and a red answer still halts"
   fi
+fi
+if [ "$MERGES_PER_VERDICT" -gt 1 ]; then
+  echo "lane: merges-per-verdict is $MERGES_PER_VERDICT — one green base-health answer carries up to $MERGES_PER_VERDICT merges, counted from the base's history; a red answer still halts"
 fi
 for c in "${REQUIRED[@]}"; do echo "lane: requires '$c'"; done
 
@@ -2843,12 +2873,70 @@ lane_base_window_answers() { # <tip-sha>
   return 2
 }
 
+# ---------------------------------------------------------------------------
+# MAY THIS UNANSWERED TIP RIDE THE NEWEST GREEN ANSWER BELOW IT?
+# (`merges-per-verdict`, only when it is above 1)
+#
+# Walks the FIRST-PARENT history of the tip down at most N-1 commits (and never
+# past `BASE_HEALTH_MAX_HOPS`) and stops at the first commit that answered.
+# A commit h hops below the tip that answered green has h merges stacked on it,
+# the tip included; one more is allowed while h < N. Read from the base every
+# time, so a second lane run sees the merges the first one made.
+#
+#   0  a green answer h < N commits down — merge, and LANE_VERDICT_SHARE says
+#      `<h+1>/<N> on <green sha>`
+#   1  a RED answer on the way down — halt; it is never walked past
+#   2  the history could not be read, or left the page — today's path decides
+#   3  N-1 commits down and nothing green — the allowance is used up; wait for a
+#      real answer (and the staleness window may not speak for it either)
+#
+# `LANE_BASE_VERDICT` is clobbered by the reads here and RESTORED by the caller.
+lane_verdict_share() { # <tip-sha>
+  local tip="$1" rows cur parent h=0 limit sha p
+  local -A first_parent=()
+  limit=$((MERGES_PER_VERDICT - 1))
+  [ "$limit" -le "$BASE_HEALTH_MAX_HOPS" ] || limit="$BASE_HEALTH_MAX_HOPS"
+  if ! rows="$(gh api "repos/$R/commits?sha=$tip&per_page=$((limit + 1))" \
+    --jq '.[] | .sha + " " + (.parents[0].sha // "-")' 2>/dev/null)" || [ -z "$rows" ]; then
+    echo "lane: could not read the history below ${tip:0:8} — merges-per-verdict cannot count this pass"
+    return 2
+  fi
+  while read -r sha p; do
+    if [ -n "$sha" ]; then first_parent[$sha]="$p"; fi
+  done <<<"$rows"
+  cur="$tip"
+  while [ "$h" -lt "$limit" ]; do
+    parent="${first_parent[$cur]:-}"
+    if [ -z "$parent" ] || [ "$parent" = - ]; then
+      echo "lane: the first-parent history below ${tip:0:8} left the page after $h commit(s) — merges-per-verdict cannot count this pass"
+      return 2
+    fi
+    h=$((h + 1))
+    lane_base_is_broken "$parent" || true
+    case "$LANE_BASE_VERDICT" in
+      healthy)
+        LANE_VERDICT_SHARE="$((h + 1))/$MERGES_PER_VERDICT on ${parent:0:12}"
+        echo "lane: ${tip:0:8} has not answered, but ${parent:0:8}, $h commit(s) below it, answered green — merge $((h + 1)) of the $MERGES_PER_VERDICT that answer may carry (merges-per-verdict)"
+        return 0
+        ;;
+      broken)
+        echo "::warning::lane: not merging — ${tip:0:8} has not answered, and ${parent:0:8}, $h commit(s) below it, is FAILING its base-health checks. The tip inherits that until something says otherwise."
+        return 1
+        ;;
+    esac
+    cur="$parent"
+  done
+  echo "lane: nothing within $limit commit(s) below ${tip:0:8} answered green — merges-per-verdict $MERGES_PER_VERDICT is used up; waiting for a real answer"
+  return 3
+}
+
 lane_base_is_vouched() {
   local sha="$1" committed_at="$2" age now
   # Set when the refusal below is a RED answer (the tip, or an ancestor inside
   # the staleness window) rather than a silent one. Only a silent tip may be
   # passed by a merge the full tier already tested (`lane_tested_tip`).
   LANE_VOUCH_RED=''
+  LANE_VERDICT_SHARE=''
   # Not armed: nothing answers for this base at all, so there is nothing to wait
   # for and #450's batch is the point. Most of the fleet, and it is unchanged.
   [ -n "$LANE_BASE_ARMED" ] || return 0
@@ -2882,12 +2970,25 @@ lane_base_is_vouched() {
     echo "lane: ${sha:0:8} has not answered ('$LANE_BASE_VERDICT'), but this run's merged-result check vouched for it (chain ${LANE_TIP_DEPTH[$sha]}/$MERGED_RESULT_VOUCH_MAX) — treated as green for this run"
     return 0
   fi
+  # ONE GREEN ANSWER MAY CARRY UP TO N MERGES (`merges-per-verdict`). Off, and
+  # nothing read, at 1. Counted from the base's history, so it holds across
+  # runs. Used up (3), it also closes the staleness window below: an older green
+  # answer must not carry more than N merges just because a new run started.
+  local share_rc=2
+  if [ "${MERGES_PER_VERDICT:-1}" -gt 1 ]; then
+    local share_tip_verdict="$LANE_BASE_VERDICT"
+    share_rc=0
+    lane_verdict_share "$sha" || share_rc=$?
+    LANE_BASE_VERDICT="$share_tip_verdict"
+    if [ "$share_rc" -eq 0 ]; then return 0; fi
+    if [ "$share_rc" -eq 1 ]; then LANE_VOUCH_RED=1; return 1; fi
+  fi
   # A RECENT ANCESTOR MAY ANSWER FOR A TIP THAT HAS NOT. Off unless the caller
   # opted in, and closed for the rest of a run in which the lane has merged —
   # both conditions are argued where the knob is declared. `lane_base_verdict`
   # is left describing the TIP either way, because that is what every message
   # below and around this function names.
-  if [ "$BASE_HEALTH_MAX_STALENESS" -gt 0 ] && [ -z "$LANE_MERGED_THIS_RUN" ]; then
+  if [ "$BASE_HEALTH_MAX_STALENESS" -gt 0 ] && [ -z "$LANE_MERGED_THIS_RUN" ] && [ "$share_rc" -ne 3 ]; then
     local tip_verdict="$LANE_BASE_VERDICT" window_rc=0
     lane_base_window_answers "$sha" || window_rc=$?
     LANE_BASE_VERDICT="$tip_verdict"
@@ -3061,6 +3162,7 @@ one_pass() {
   # past a tip whose health nobody has reported yet.
   LANE_BASE_JUST_READ="$base_sha"
   LANE_TIP_UNVOUCHED=''
+  LANE_VERDICT_SHARE=''
   # A red tip has answered — red — and is handled by the admission above, so
   # it is not waited on as if it were silent.
   if [ -z "$LANE_BASE_RED" ] && ! lane_base_is_vouched "$base_sha" "$base_at"; then
@@ -4583,6 +4685,12 @@ lane_take_action() {
       if merge_err="$(gh api -X PUT "repos/$R/pulls/$action_num/merge" \
         -f merge_method=squash -f sha="$action_sha" --silent 2>&1)"; then
         echo "::notice::merged #$action_num ($action_verdict)"
+        # Landed on a shared green answer (`merges-per-verdict`): one fixed
+        # phrase, so the merges made under the allowance can be counted.
+        if [ -n "${LANE_VERDICT_SHARE:-}" ]; then
+          echo "lane: merge:verdict-share $LANE_VERDICT_SHARE — #$action_num"
+          LANE_VERDICT_SHARE=''
+        fi
         # What it claimed is on the base now, and the listing this pass read
         # predates it: the next candidate in the batch must see it taken.
         if [ -n "$LANE_NUMBERED_PENDING" ]; then

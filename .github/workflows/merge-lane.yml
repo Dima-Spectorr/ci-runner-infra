@@ -185,6 +185,24 @@ on:
         required: false
         default: 50
         type: number
+      merges-per-verdict:
+        description: >-
+          How many merges one GREEN base-health answer may carry. 1 by default,
+          1 to 10. At 1 every merge waits for the tip it lands on to answer
+          green, exactly as before.
+
+
+          Above 1, an unanswered tip is still merged onto while the newest green
+          answer below it is fewer than this many commits back on the base's
+          first-parent history. The count is read from the base every time, so
+          separate lane runs share one allowance. A red answer on the tip or on
+          any commit down to that green one still halts the lane. The cost: N
+          pull requests green alone can land before an answer that says they
+          are red together, so a red answer has up to N suspects. See
+          docs/merge-lane.md, "One green answer carries up to N merges".
+        required: false
+        default: 1
+        type: number
       newer-incomplete-max-staleness-seconds:
         description: >-
           How long a later, unfinished check_suite of the SAME app may keep a
@@ -915,6 +933,7 @@ jobs:
           BASE_HEALTH_GRACE: ${{ inputs.base-health-grace-seconds }}
           BASE_HEALTH_MAX_STALENESS: ${{ inputs.base-health-max-staleness-seconds }}
           BASE_HEALTH_MAX_HOPS: ${{ inputs.base-health-max-hops }}
+          MERGES_PER_VERDICT: ${{ inputs.merges-per-verdict }}
           NEWER_INCOMPLETE_MAX_STALENESS: ${{ inputs.newer-incomplete-max-staleness-seconds }}
           STATUS_ISSUE: ${{ inputs.status-issue }}
           DRY_RUN: ${{ inputs.dry-run }}

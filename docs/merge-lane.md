@@ -2366,6 +2366,54 @@ on a slot can reach `TURBO_API`. That address is the slot's gateway, and the
 container's network is the runner's default. If the cache cannot be reached,
 turbo builds without it, which is slower but still correct.
 
+### One green answer carries up to N merges
+
+**The ceiling it lifts.** On an armed base every merge waits for the tip it
+lands on to answer green. Measured on IntegrateIT on 2026-12-15, `main-health`
+took about 2.3 minutes of job time and 2 to 7 minutes wall clock, so the lane
+merged at most about 15 pull requests an hour while about 12 an hour turned
+green, and the median green pull request waited 5.5 minutes for its merge. The
+staleness window does not help there, because it closes for the rest of a run
+the moment the lane merges. The merged-result vouch does not help either,
+because the check it needs is too slow on that repository.
+
+**What it does.** With `merges-per-verdict: N` (N above 1, at most 10), a tip
+that has not answered is still merged onto while the newest green answer below
+it is fewer than N commits back. The lane walks the base's first-parent history
+down from the tip and stops at the first commit that answered:
+
+- **green**, h commits below the tip: h merges already sit on that answer, the
+  tip included. One more is allowed while h < N. With N = 3: the green tip G
+  takes merge 1, the unanswered tip G+1 takes merge 2, G+2 takes merge 3, and
+  G+3 waits for a real answer.
+- **red**: the lane halts, exactly as a red tip does. A red answer is never
+  walked past.
+- nothing within N-1 commits: the allowance is used up. The lane waits for a
+  real answer, and the staleness window is not consulted, so a new run cannot
+  use an older green answer to stack more than N merges on it.
+
+The count comes from the base's history on every read, never from memory in
+the run. Two lane runs therefore share one allowance; they cannot each merge N.
+A commit pushed to the base by anything other than the lane counts as a merge
+too. If the history cannot be read, the gate decides as it did before this
+input existed. Each read costs one history call and up to two check reads for
+each commit walked, at most N-1 commits.
+
+`1`, the default, is today's gate, and nothing is read.
+
+Every merge made under the allowance prints one line in a fixed shape:
+
+```
+lane: merge:verdict-share k/N on <green sha> — #<pull request>
+```
+
+**What it trades.** Pull requests that are each green alone can be red
+together. One merge per answer means a red answer names exactly one suspect.
+With N, up to N pull requests can land before the answer that says they broke
+the base together, so a red answer has up to N suspects. The lane still halts
+on that answer, and base health still runs on every tip. Keep N small: IntegrateIT
+runs 3.
+
 ### The full tier at merge time
 
 Opt-in, with two inputs: `full-check` (the check-run name, e.g. `ci-full`) and
