@@ -1085,6 +1085,16 @@ trusts none of the shipped bytes: it builds the repository itself and lets
 mount `/opt/ci-git-seed` read-only at the same path. Details:
 [docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-git-object-seed-optional-linux-pools).
 
+**The action archive cache** (#1859). A snapshot built with
+`CACHE_ACTION_ARCHIVES_REPO` also carries the tarball of every action the
+repository pins to a full SHA (following pinned composite actions and reusable
+workflows a bounded depth), in the runner's own layout. A Linux host moves them to
+a root-owned, read-only `/opt/ci-action-archives` — never into a slot's writable
+cache — and sets `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, so the runner copies a
+pinned action instead of downloading it. It fails open and reports
+`ci_cache_action_archives{verdict}` (Windows: `unsupported`). Details:
+[docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-action-archive-cache-optional-linux-pools).
+
 The full list is `metric_names` on the pool module; `scripts/ci/metric-contract.selftest.sh`
 fails if the code and that output ever disagree, in either direction — reading
 both startup scripts, because the pool publishes from two.

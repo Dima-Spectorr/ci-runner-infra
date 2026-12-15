@@ -446,6 +446,9 @@ output "metric_names" {
       # The git object seed (#1859), labelled by verdict: `installed`, `absent`,
       # or the reason a host refused it. Windows reports `unsupported`.
       "ci_cache_git_seed",
+      # The action archive cache (#1859), labelled by verdict the same way.
+      # Windows reports `unsupported`.
+      "ci_cache_action_archives",
     ] : m => "${var.metric_prefix}/${m}"
   }
 }
