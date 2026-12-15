@@ -2904,7 +2904,7 @@ refresh_dynamic_ceiling() {
   fi
 
   # Hosts of ANOTHER CPU quota family (the old ones after a machine-type
-  # change, n2 -> n2d) hold none of this family's vCPUs: pool_quota_ceiling adds
+  # change, n2 -> n2d) hold none of this family's vCPUs: the quota arithmetic adds
   # them on top instead of counting them against it, so the pool has room to
   # surge replacements while the stale-template recycle retires them.
   #
