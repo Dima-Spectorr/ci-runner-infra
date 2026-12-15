@@ -9,6 +9,12 @@
 #
 # Contract with action.yml — every one of these is set by the caller:
 #   PG ADDR IMAGE DB_USER DB_PASSWORD DB_NAME HEALTH_TIMEOUT GITHUB_OUTPUT
+# and two more that default when unset, so a direct caller (the selftest's
+# Windows case) need not name them:
+#   MODE         `auto` (default) or `per-shard`
+#   SERVER_ARGS  flags for the FALLBACK's `postgres` server (default: none, i.e.
+#                the image's stock server; action.yml's input default is what
+#                carries the compose-matching flags)
 #
 # Four knobs exist only so the selftest does not sleep for real time or depend
 # on the RNG. They default to the production values and are never set by
@@ -36,6 +42,21 @@ retry_sleep="${PG_RETRY_SLEEP:-3}"
 poll_sleep="${PG_POLL_SLEEP:-1}"
 candidates="${PG_PORT_CANDIDATES:-}"
 shared_probe_timeout="${PG_SHARED_PROBE_TIMEOUT:-10}"
+mode="${MODE:-auto}"
+
+# `per-shard` exists so a consumer can A/B the shared stack against a Postgres
+# per job WITHOUT hand-editing `pg`: GitHub's expression language has no clean
+# way to yield an empty string from a condition (`cond && '' || x` returns x,
+# because '' is falsy), so "pass pg: '' on one arm" is not a shape a workflow
+# can write. Anything else is a typo, and a typo silently meaning `auto` would
+# make the A/B measure nothing.
+case "$mode" in
+  auto | per-shard) : ;;
+  *)
+    echo "::error::mode must be 'auto' or 'per-shard'; got '${mode}'"
+    exit 1
+    ;;
+esac
 
 # `?sslmode=disable`, on BOTH branches, appended here rather than at either call
 # site so the two cannot drift apart.
@@ -101,7 +122,9 @@ probe_shared_stack() { # <host> <port>
   fi
 }
 
-if [ -n "$PG" ]; then
+if [ "$mode" = per-shard ]; then
+  echo "::notice::mode=per-shard — ignoring the run's shared stack${PG:+ at ${ADDR:-127.0.0.1}:${PG}} and starting a Postgres for this job alone"
+elif [ -n "$PG" ]; then
   # The shared stack, at the host's VPC address — the same address rule 3 has
   # the Windows leg use, and the right one for a job in any OTHER slot: a
   # sibling has its own network namespace, so `127.0.0.1` there is the slot and
@@ -151,18 +174,31 @@ if [ -n "$PG" ]; then
   # of rule 3 is untouched: it is a string concatenation and nothing else, and a
   # Windows job is never the owning slot anyway, the anchor's compose being
   # Linux.
+  #
+  # THE BAND IS ONLY OURS ON THE ANCHOR'S HOST. Bands are assigned per slot
+  # NUMBER and are identical on every host, so slot 1 of host X and slot 1 of
+  # host Y both own 35100-35199. A pinned run keeps every job on one host, but
+  # an unpinned or spilled shard does not: measured in IntegrateIT run
+  # 49489444837 attempt 1, a shard on slot 1 of another host saw the anchor's
+  # 35100 inside its own band, dialed 127.0.0.1, waited out the 10 s probe
+  # (07:39:11 -> 07:39:21) and fell back to a throwaway — losing the shared
+  # stack AND ten seconds. So the band is "ours" only when the anchor's `addr`
+  # is this host's own `CI_SHARED_INFRA_ADDR`. An absent or different
+  # host address keeps `addr`, which is the address that works from anywhere
+  # but the un-rolled owning slot.
   own_band=0
   case "${PG}:${CI_SHARED_INFRA_PORT_MIN:-}:${CI_SHARED_INFRA_PORT_MAX:-}" in
     *[!0-9:]* | *::* | :* | *:) : ;;
     *)
-      if [ "$PG" -ge "$CI_SHARED_INFRA_PORT_MIN" ] && [ "$PG" -le "$CI_SHARED_INFRA_PORT_MAX" ]; then
+      if [ "$PG" -ge "$CI_SHARED_INFRA_PORT_MIN" ] && [ "$PG" -le "$CI_SHARED_INFRA_PORT_MAX" ] \
+         && [ "$ADDR" = "${CI_SHARED_INFRA_ADDR:-}" ]; then
         own_band=1
       fi
       ;;
   esac
   if [ "$host" != "127.0.0.1" ] && [ "$own_band" = 1 ]; then
     host="127.0.0.1"
-    echo "::notice::the shared stack is published in THIS slot (${PG} is in this slot's band ${CI_SHARED_INFRA_PORT_MIN}-${CI_SHARED_INFRA_PORT_MAX}) — using loopback, because ${ADDR}:${PG} hairpins back to this namespace and only works from a sibling"
+    echo "::notice::the shared stack is published in THIS slot (${PG} is in this slot's band ${CI_SHARED_INFRA_PORT_MIN}-${CI_SHARED_INFRA_PORT_MAX} on this host, ${ADDR}) — using loopback, because ${ADDR}:${PG} hairpins back to this namespace and only works from a sibling"
   fi
 
   probe_deadline=$(( SECONDS + shared_probe_timeout ))
@@ -190,7 +226,7 @@ if [ -n "$PG" ]; then
   shared_stack_degraded=1
 fi
 
-if [ "${shared_stack_degraded:-0}" = 0 ]; then
+if [ "$mode" = auto ] && [ "${shared_stack_degraded:-0}" = 0 ]; then
   # No shared stack. Everything below is the degraded leg.
   echo "::notice::the anchor published no shared stack — starting a throwaway Postgres for this job alone"
 fi
@@ -292,6 +328,21 @@ if [ -z "$DB_PASSWORD" ]; then
   auth_env=(--env POSTGRES_HOST_AUTH_METHOD=trust)
 fi
 
+# THE FALLBACK RUNS THE SAME SERVER AS THE SHARED STACK, not the image's stock
+# one. Before this it started with no flags: fsync on and 100 connections, so a
+# shard that fell back measured a different database than its siblings and an
+# A/B of shared vs per-shard compared two configurations, not two topologies.
+# Measured in IntegrateIT (2026-12-15): fallen-back shards held 3.9-4.5 s per
+# realpg file even WITH fsync on, so the durability flags matter less here than
+# on the anchor's shared disk — but they are a throwaway's correct settings for
+# the same reason the compose file gives: nothing in it outlives the job.
+#
+# Split on whitespace into an array (`read -a` does no globbing), and passed
+# AFTER the image: the postgres image's entrypoint prepends `postgres` when its
+# first argument starts with `-`. Empty means the stock server.
+server_args=()
+[ -z "${SERVER_ARGS:-}" ] || read -r -a server_args <<< "$SERVER_ARGS"
+
 started=""
 port=""
 for attempt in 1 2 3 4 5; do
@@ -331,7 +382,7 @@ for attempt in 1 2 3 4 5; do
        --env "POSTGRES_USER=${DB_USER}" \
        "${auth_env[@]}" \
        --env "POSTGRES_DB=${DB_NAME}" \
-       -- "$IMAGE" >/dev/null; then
+       -- "$IMAGE" ${server_args[@]+"${server_args[@]}"} >/dev/null; then
     started=1
     break
   fi
