@@ -309,6 +309,21 @@ cannot tell the difference. It also publishes `shared`, which is worth logging:
 a run where *every* job reports `0` is a run whose anchor never pinned
 anything — a fleet problem currently wearing a green tick.
 
+**The throwaway runs the same server as the shared stack.** Its `server-args`
+input defaults to `-c max_connections=300 -c fsync=off -c synchronous_commit=off
+-c full_page_writes=off` — the reference compose file's flags — so a shard that
+fell back is not measuring a stock, fsync-on, 100-connection server beside
+siblings on a tuned one. Pass `server-args: ''` for the image's stock server; a
+compose file with different flags should pass its own list here.
+
+**`mode: per-shard` gives every job its own database** even when the anchor
+published a stack, for an A/B of the two topologies from one input (a workflow
+cannot blank `pg` conditionally — `''` is falsy in `&&`/`||`). Measured on
+IntegrateIT (2026-12-15): realpg files took 2.9-3.5 s on the shared stack and
+6-11 s while another run's build shared its host; fallen-back per-slot shards
+held 3.9-4.5 s in every run, even with fsync on. Any value other than `auto`
+(default) or `per-shard` fails the step.
+
 ### Size a fan-out from `slots`, never from a constant
 
 The same "normal Tuesday" degrade decides how wide a matrix should be, and this
@@ -752,8 +767,12 @@ network namespace, so `127.0.0.1` is the wrong address there.
 > which knex and friends report thirty seconds later as a pool timeout. Roughly
 > one consumer job in four lands there, so the symptom is intermittent. Use the
 > action: it resolves to loopback when `pg` falls inside the consuming slot's
-> own band. The block below is kept because it shows what the action produces,
-> not as a pattern to copy.
+> own band **and** `addr` is this host's own `CI_SHARED_INFRA_ADDR`. The address
+> half matters because bands are per slot *number* and identical on every
+> host: without it, a shard on slot 1 of another host took the anchor's port
+> for its own, dialed loopback, waited out the 10 s probe and fell back
+> (IntegrateIT run 49489444837). The block below is kept because it shows what
+> the action produces, not as a pattern to copy.
 >
 > The action cannot do this for a `container:` job — its steps run in the
 > container and do not inherit the runner service's environment, so the band is

@@ -97,7 +97,10 @@ inputs:
       the band DNAT rewrites the destination to the address the packet came
       from, so the reply never returns through the host's conntrack and the dial
       hangs. `resolve.sh` swaps back to loopback when `pg` is inside this slot's
-      own band, which is how it recognises that case without a probe. The
+      own band AND `addr` is this host's own `CI_SHARED_INFRA_ADDR`, which is
+      how it recognises that case without a probe. The address check matters:
+      bands are per slot number and identical on every host, so the same slot
+      number on ANOTHER host also sees `pg` in its band. The
       anchor publishes `addr` and `pg` together, so an empty `addr` beside a
       non-empty `pg` should not happen; the loopback branch below is a guard,
       not a mode.
@@ -144,6 +147,31 @@ inputs:
       stack, which the anchor already brought up with `--wait`.
     required: false
     default: '60'
+  server-args:
+    description: >-
+      Flags for the FALLBACK's `postgres` server, whitespace-separated and
+      passed after the image. The default matches the fleet's reference
+      shared-stack compose file (IntegrateIT `ci/compose.yaml`): 300
+      connections, and durability OFF, because every database here is a
+      fixture that dies with the job. Without them the throwaway ran stock
+      (fsync on, 100 connections), so a shard that fell back measured a
+      different server than its siblings. Empty means the image's stock
+      server. Never copy the durability flags to a server whose data outlives
+      the run. Unused on the shared branch, whose server is the compose
+      file's.
+    required: false
+    default: '-c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off'
+  mode:
+    description: >-
+      `auto` (default) uses the run's shared stack when the anchor published
+      one and starts a throwaway when it did not. `per-shard` always starts a
+      throwaway for this job, ignoring `pg`, so a consumer can A/B the shared
+      stack against a database per shard from one input. A workflow cannot
+      blank `pg` conditionally (an empty string is falsy in an `&&`/`||`
+      expression), which is why this is an input rather than "pass an empty
+      pg". Any other value fails the step.
+    required: false
+    default: auto
 
 outputs:
   url:
@@ -183,6 +211,8 @@ runs:
         DB_PASSWORD: ${{ inputs.password }}
         DB_NAME: ${{ inputs.database }}
         HEALTH_TIMEOUT: ${{ inputs.health-timeout }}
+        SERVER_ARGS: ${{ inputs.server-args }}
+        MODE: ${{ inputs.mode }}
       # The body lives in resolve.sh so it can be run against a stubbed `docker`
       # and `ss` by scripts/ci/shared-infra-db.selftest.sh (#366). Inline YAML is
       # only reachable by running a whole workflow on a real fleet host — the

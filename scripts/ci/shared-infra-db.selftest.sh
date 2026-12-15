@@ -65,6 +65,11 @@ STUB
 cat > "$BIN/pg_isready" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${PG_ISREADY_CALLS:-/dev/null}"
+# `PG_ISREADY_ONLY_HOST`: answer only a dial to that `-h`, refuse every other —
+# a stack that exists at one address and nowhere else.
+if [ -n "${PG_ISREADY_ONLY_HOST:-}" ]; then
+  case " $* " in *" -h ${PG_ISREADY_ONLY_HOST} "*) exit 0 ;; *) exit 2 ;; esac
+fi
 exit "${PG_ISREADY_RC:-0}"
 STUB
 
@@ -134,11 +139,13 @@ run_resolve() {
   PG_RETRY_SLEEP=0 PG_POLL_SLEEP=0 \
   PG_SHARED_PROBE_TIMEOUT="${PG_SHARED_PROBE_TIMEOUT:-0}" \
   PG_PORT_CANDIDATES="${PG_PORT_CANDIDATES:-}" \
+  CI_SHARED_INFRA_ADDR="${CI_SHARED_INFRA_ADDR:-}" \
+  SERVER_ARGS="${SERVER_ARGS:-}" MODE="${MODE:-}" \
   CI_SHARED_INFRA_PORT_MIN="${CI_SHARED_INFRA_PORT_MIN:-}" \
   CI_SHARED_INFRA_PORT_MAX="${CI_SHARED_INFRA_PORT_MAX:-}" \
   SS_BUSY="${SS_BUSY:-}" DOCKER_REFUSE="${DOCKER_REFUSE:-}" \
   DOCKER_ISREADY_RC="${DOCKER_ISREADY_RC:-0}" \
-  PG_ISREADY_RC="${PG_ISREADY_RC:-0}" \
+  PG_ISREADY_RC="${PG_ISREADY_RC:-0}" PG_ISREADY_ONLY_HOST="${PG_ISREADY_ONLY_HOST:-}" \
   bash "$RESOLVE" >"$TMP/stdout.$1" 2>&1
   RC=$?
 }
@@ -198,7 +205,8 @@ got() { sed -n "s/^$2=//p" "$1"; }
 # source and destination are equal and the reply never returns through the
 # host's conntrack. The slot's own band identifies it — the anchor draws the
 # stack's port from the band of the slot it ran on, and bands are disjoint.
-( PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_PORT_MIN=35100 CI_SHARED_INFRA_PORT_MAX=35199 \
+( PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_ADDR=10.0.0.7 \
+    CI_SHARED_INFRA_PORT_MIN=35100 CI_SHARED_INFRA_PORT_MAX=35199 \
     run_resolve sharedown
   ok "shared on the anchor's own slot: uses loopback, not addr" \
      "$([ "$(got "$OUT" url)" = 'postgres://ci@127.0.0.1:35100/app?sslmode=disable' ] && echo 1 || echo 0)"
@@ -224,6 +232,32 @@ got() { sed -n "s/^$2=//p" "$1"; }
   ok "shared with no band in the environment: keeps addr" \
      "$([ "$(got "$OUT" url)" = 'postgres://ci@10.0.0.7:35100/app?sslmode=disable' ] && echo 1 || echo 0)"
   printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.sharednoband" ) || true
+
+# The SAME slot number on ANOTHER host. Bands are per slot number and identical
+# on every host, so `pg` is inside this slot's band here too — but the stack is
+# on 10.0.0.7 and this host is 10.0.0.9. Loopback would dial nothing, wait out
+# the probe and fall back (IntegrateIT run 49489444837: 10 s lost per shard).
+# The probe is made to answer ONLY at the anchor's address, so a regression
+# shows as both the wrong url and a fallback rather than a silent pass.
+( PG_ISREADY_ONLY_HOST=10.0.0.7 PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_ADDR=10.0.0.9 \
+    CI_SHARED_INFRA_PORT_MIN=35100 CI_SHARED_INFRA_PORT_MAX=35199 \
+    PG_PORT_CANDIDATES="24003" run_resolve sharedotherhost
+  ok "same slot number on another host: dials the anchor's addr, not loopback" \
+     "$([ "$(got "$OUT" url)" = 'postgres://ci@10.0.0.7:35100/app?sslmode=disable' ] && echo 1 || echo 0)"
+  ok "same slot number on another host: uses the shared stack (shared=1)" \
+     "$([ "$(got "$OUT" shared)" = 1 ] && echo 1 || echo 0)"
+  ok "same slot number on another host: never probes loopback" \
+     "$(grep -q -- '-h 127.0.0.1 ' "$TMP/isready.sharedotherhost" && echo 0 || echo 1)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.sharedotherhost" ) || true
+
+# A band in the environment but no host address (a host image older than the
+# address export, or a stripped environment) cannot prove the anchor is local:
+# keep `addr`, which works from everywhere but the un-rolled owning slot.
+( PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_PORT_MIN=35100 CI_SHARED_INFRA_PORT_MAX=35199 \
+    run_resolve sharednohostaddr
+  ok "own band but no host address: keeps addr" \
+     "$([ "$(got "$OUT" url)" = 'postgres://ci@10.0.0.7:35100/app?sslmode=disable' ] && echo 1 || echo 0)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.sharednohostaddr" ) || true
 
 # A malformed band must not crash the action or silently mean "ours".
 ( PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_PORT_MIN=abc CI_SHARED_INFRA_PORT_MAX=35199 \
@@ -258,7 +292,8 @@ got() { sed -n "s/^$2=//p" "$1"; }
 
 # The same failure on the owning slot's OWN band (loopback rewrite already
 # applied) must probe the post-rewrite host, not the pre-rewrite one.
-( PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_PORT_MIN=35100 CI_SHARED_INFRA_PORT_MAX=35199 \
+( PG=35100 ADDR=10.0.0.7 CI_SHARED_INFRA_ADDR=10.0.0.7 \
+    CI_SHARED_INFRA_PORT_MIN=35100 CI_SHARED_INFRA_PORT_MAX=35199 \
     PG_ISREADY_RC=2 PG_PORT_CANDIDATES="24002" run_resolve sharedownunreachable
   ok "unreachable shared stack on own band: probes loopback, not addr" \
      "$(grep -q -- '-h 127.0.0.1 -p 35100' "$TMP/isready.sharedownunreachable" && echo 1 || echo 0)"
@@ -329,6 +364,65 @@ got() { sed -n "s/^$2=//p" "$1"; }
   ok "no password: trust, and no credential in the url" \
      "$(grep -q 'POSTGRES_HOST_AUTH_METHOD=trust' "$CALLS" && grep -q '^url=postgres://ci@' "$OUT" && echo 1 || echo 0)"
   printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.trust" ) || true
+
+# ---------------------------------------------------------------------------
+# The fallback runs the shared stack's server, not the image's stock one.
+#
+# The flags are read from action.yml's OWN `server-args` default rather than
+# restated here, so this proves the default a consumer actually gets — a test
+# with its own copy of the list would pass while the action shipped none.
+# ---------------------------------------------------------------------------
+ACTION_YML="$(dirname "$RESOLVE")/action.yml"
+DEFAULT_SERVER_ARGS="$(awk '
+  /^  server-args:/ { inb = 1; next }
+  inb && /^  [a-z]/ { inb = 0 }
+  inb && /^    default:/ { sub(/^    default: */, ""); gsub(/^'\''|'\''$/, ""); print; exit }
+' "$ACTION_YML")"
+for flag in max_connections=300 fsync=off synchronous_commit=off full_page_writes=off; do
+  ok "action.yml server-args default carries -c $flag" \
+     "$(case " $DEFAULT_SERVER_ARGS " in *" -c $flag "*) echo 1 ;; *) echo 0 ;; esac)"
+done
+printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.serverargsdefault"
+PASS=0; FAIL=0
+
+( SERVER_ARGS="$DEFAULT_SERVER_ARGS" PG='' PG_PORT_CANDIDATES="24001" run_resolve serverargs
+  ok "server-args: the fallback starts postgres with the flags after the image" \
+     "$(grep -q -- '^run .* -- postgres@sha256:stub -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off$' "$CALLS" && echo 1 || echo 0)"
+  ok "server-args: still exits 0" "$([ "$RC" -eq 0 ] && echo 1 || echo 0)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.serverargs" ) || true
+
+# Empty is the documented escape hatch to the image's stock server: nothing
+# after the image, not an empty-string argument the entrypoint would exec.
+( SERVER_ARGS='' PG='' PG_PORT_CANDIDATES="24001" run_resolve serverargsempty
+  ok "server-args empty: nothing follows the image" \
+     "$(grep -q -- '^run .* -- postgres@sha256:stub$' "$CALLS" && echo 1 || echo 0)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.serverargsempty" ) || true
+
+# ---------------------------------------------------------------------------
+# mode=per-shard: a database per job even when the run has a shared stack.
+# ---------------------------------------------------------------------------
+( MODE=per-shard PG=35100 ADDR=10.0.0.7 PG_PORT_CANDIDATES="24001" run_resolve pershard
+  ok "per-shard: ignores the shared stack (shared=0)" \
+     "$([ "$(got "$OUT" shared)" = 0 ] && echo 1 || echo 0)"
+  ok "per-shard: the url is its own throwaway" \
+     "$([ "$(got "$OUT" url)" = 'postgres://ci@127.0.0.1:24001/app?sslmode=disable' ] && echo 1 || echo 0)"
+  ok "per-shard: never dials the shared stack" \
+     "$([ ! -s "$TMP/isready.pershard" ] && echo 1 || echo 0)"
+  ok "per-shard: starts a container" "$(grep -q '^run ' "$CALLS" && echo 1 || echo 0)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.pershard" ) || true
+
+# `auto` is the default and an explicit `auto` is the same thing.
+( MODE=auto PG=35100 ADDR=10.0.0.7 run_resolve modeauto
+  ok "mode=auto: uses the shared stack" \
+     "$([ "$(got "$OUT" shared)" = 1 ] && echo 1 || echo 0)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.modeauto" ) || true
+
+# A typo must not silently mean `auto`: the A/B would then measure nothing.
+( MODE=pershard PG=35100 ADDR=10.0.0.7 run_resolve modetypo
+  ok "mode typo: fails naming the allowed values" \
+     "$([ "$RC" -ne 0 ] && grep -q "mode must be 'auto' or 'per-shard'" "$TMP/stdout.modetypo" && echo 1 || echo 0)"
+  ok "mode typo: publishes nothing" "$([ ! -s "$OUT" ] && echo 1 || echo 0)"
+  printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/r.modetypo" ) || true
 
 # ---------------------------------------------------------------------------
 # The URL says the server has no TLS, because nothing else can.
