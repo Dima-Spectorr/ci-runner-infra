@@ -972,6 +972,7 @@ ensure_descriptor ci_cache_hydrate_seconds   "Seconds the shared-cache hydrate s
 ensure_descriptor ci_cache_snapshot_age_hours "Age of the snapshot the host read about, recorded before the bounds that may reject it."
 ensure_descriptor ci_cache_snapshot_bytes    "Compressed size of that snapshot. A size that stops changing is a publish that stopped."
 ensure_descriptor ci_cache_dirs_hydrated     "Tool caches moved in. Zero alongside a hydrated verdict is a snapshot packed from an empty tree."
+ensure_descriptor ci_cache_git_seed          "1 per hydrated host boot, labelled by verdict. Anything but installed or absent is a seed the host refused; slots then fetch without it." verdict
 
 # Same fail-closed rule as the channel listing: a LIST that errored reads as an
 # empty inventory, and an empty inventory makes every policy below look absent —

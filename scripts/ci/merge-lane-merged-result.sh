@@ -342,6 +342,17 @@ mrc_prepare() {
   # The path as git itself spells it, so the line resolves for git.
   objects="$(mrc_git -C "$repo" rev-parse --path-format=absolute --git-path objects)" || return 201
   printf '%s\n' "$objects" >"$run/tree/.git/objects/info/alternates"
+  # A pool host's git seed (#1859): the lane's own fetch borrowed objects from
+  # every GIT_ALTERNATE_OBJECT_DIRECTORIES path, and the container gets none of
+  # that environment — so each path is written here too, and mounted read-only
+  # at the same path by mrc_exec. Absolute directories only.
+  MRC_ALTS=()
+  local alt
+  while IFS= read -r alt; do
+    case "$alt" in /*) [ -d "$alt" ] || continue ;; *) continue ;; esac
+    printf '%s\n' "$alt" >>"$run/tree/.git/objects/info/alternates"
+    MRC_ALTS+=("$alt")
+  done < <(printf '%s\n' "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" | tr ':' '\n')
   mrc_git -C "$run/tree" update-ref refs/heads/merged "$merged" || return 201
   mrc_git -C "$run/tree" checkout -q merged 2>"$work/co.err" || return 201
   return 0
@@ -391,6 +402,11 @@ mrc_exec() {
   for p in ${MERGED_RESULT_ENV_PASS[@]+"${MERGED_RESULT_ENV_PASS[@]}"}; do
     [ -n "$p" ] && pass+=(-e "$p")
   done
+  # The git seed's object stores mrc_prepare listed as alternates, read-only.
+  local alt_mounts=()
+  for p in ${MRC_ALTS[@]+"${MRC_ALTS[@]}"}; do
+    alt_mounts+=(-v "$p:$p:ro")
+  done
   rc=0
   env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN \
     timeout --kill-after="$MERGED_RESULT_KILL_GRACE" "$timeout" docker run --rm --name "$name" \
@@ -398,6 +414,7 @@ mrc_exec() {
     --security-opt no-new-privileges --cap-drop ALL --pids-limit 4096 \
     -v "$run:$run" \
     -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" \
+    ${alt_mounts[@]+"${alt_mounts[@]}"} \
     -w "$run/tree" \
     ${pass[@]+"${pass[@]}"} \
     -e CI=true \
