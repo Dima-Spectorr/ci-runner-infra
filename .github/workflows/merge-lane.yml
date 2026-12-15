@@ -565,6 +565,9 @@ on:
           over. Fork heads are never dispatched (`skip:full-fork`). A dispatch
           spends none of `max-actions`. Add the full workflow's `name:` to the
           caller's `workflow_run.workflows` so its completion wakes the lane.
+          On an armed base-health gate it also lets a TESTED merge land before
+          the tip answers: a head that contains the tip with its own green
+          full run, or a green batch's next member. A red answer still stops.
           Empty (the default) changes nothing. See docs/merge-lane.md, "The
           full tier at merge time".
         required: false

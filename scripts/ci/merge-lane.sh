@@ -605,6 +605,13 @@ LANE_BASE_ARMED=''
 # batch would be undone by the iteration around it.
 LANE_MERGED_THIS_RUN=''
 
+# The tested-tip exception (`lane_tested_tip`). LANE_TIP_UNVOUCHED is the
+# verdict of the tip a pass started on when it is armed, silent and the pass
+# still reads the queue; empty otherwise. LANE_VOUCH_RED is set by
+# `lane_base_is_vouched` when its refusal was a RED answer, never passable.
+LANE_TIP_UNVOUCHED=''
+LANE_VOUCH_RED=''
+
 # THE VOUCH CHAIN, for this run only — never persisted; the next run re-reads
 # everything. Tip sha -> depth: 0 a tip whose base-health checks answered GREEN
 # in this run, k>0 a tip created by the k-th consecutive vouched merge on top of
@@ -2599,6 +2606,19 @@ lane_full_batch_step() {
             continue 2
           fi
         done
+        # A RED ANSWER ALWAYS STOPS: a batch tested on a tip that has since
+        # answered red is not merged onto it; the base fix comes first.
+        if [ -n "$LANE_BASE_RED" ]; then
+          echo "lane: $branch is green, but $LANE_BASE is red at ${tipnow:0:8} — not merged onto a red base"
+          continue
+        fi
+        # NO BASE-HEALTH WAIT, AT THE FIRST MEMBER OR BETWEEN THEM. The chain
+        # above proved the tip is the batch's base or its own last merge, so
+        # each merge reproduces the sequence the full run tested; the pass let
+        # the queue be read on a silent tip for exactly this.
+        if [ -n "$LANE_TIP_UNVOUCHED" ]; then
+          echo "::notice::lane: $branch merges onto ${tipnow:0:8} before its base-health check answers ('$LANE_TIP_UNVOUCHED') — that tip is the batch's base or its own last merge, so the merges reproduce the sequence $FULL_WORKFLOW tested"
+        fi
         if [ "$DRY_RUN" = "true" ]; then
           echo "lane: dry-run — would vouch and merge ${members//,/ } from $branch"
           continue
@@ -2823,6 +2843,10 @@ lane_base_window_answers() { # <tip-sha>
 
 lane_base_is_vouched() {
   local sha="$1" committed_at="$2" age now
+  # Set when the refusal below is a RED answer (the tip, or an ancestor inside
+  # the staleness window) rather than a silent one. Only a silent tip may be
+  # passed by a merge the full tier already tested (`lane_tested_tip`).
+  LANE_VOUCH_RED=''
   # Not armed: nothing answers for this base at all, so there is nothing to wait
   # for and #450's batch is the point. Most of the fleet, and it is unchanged.
   [ -n "$LANE_BASE_ARMED" ] || return 0
@@ -2845,7 +2869,10 @@ lane_base_is_vouched() {
   # that case and says so in its own words; reaching it here means a merge in
   # THIS batch turned the base red, which is the whole point of stopping.
   # Before the vouch below, deliberately: a vouched tip that answers red halts.
-  if [ "$LANE_BASE_VERDICT" = 'broken' ]; then return 1; fi
+  if [ "$LANE_BASE_VERDICT" = 'broken' ]; then
+    LANE_VOUCH_RED=1
+    return 1
+  fi
   # A TIP THIS RUN'S OWN MERGED-RESULT CHECK VOUCHED FOR (`merged-result-vouch-max`).
   # Green for this run only; it has not answered, and base health keeps running
   # behind it. Off, and the array never written, while the input is 0.
@@ -2866,7 +2893,7 @@ lane_base_is_vouched() {
     # answered — only the last falls through to the grace clock below.
     case "$window_rc" in
       0) return 0 ;;
-      1) return 1 ;;
+      1) LANE_VOUCH_RED=1; return 1 ;;
     esac
   fi
   now="$(date -u +%s)"
@@ -2883,6 +2910,31 @@ lane_base_is_vouched() {
   # When it never reports, this grace clears with no event, so the run loop
   # is told when (#1402).
   LANE_CLOCK_CLEARS_AT="$(lane_clock_earliest "$LANE_CLOCK_CLEARS_AT" "$((now + BASE_HEALTH_GRACE - age))")"
+  return 1
+}
+
+# lane_tested_tip <tip> <num> <head> <tip-verdict> — 0 when merging <head> onto
+# <tip>, whose base-health check has not answered, makes exactly the tree the
+# full tier already tested; 1 otherwise, with one line saying why. The decision
+# is the pure `lane_tested_tip_verdict`; this gathers its two facts, live:
+# whether the head contains the tip, and who posted `full-check` on the head.
+# No call is made without a full tier, or on a tip that answered red.
+lane_tested_tip() {
+  local tip="$1" num="$2" head="$3" tipv="$4" behind='' fc='' enc v
+  if [ -n "$FULL_CHECK" ] && [ "$tipv" != broken ]; then
+    behind="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/compare/$tip...$head?per_page=1" --jq '.behind_by' 2>/dev/null </dev/null)" || behind=''
+    if [ "$behind" = 0 ]; then
+      enc="$(jq -rn --arg s "$FULL_CHECK" '$s|@uri')"
+      fc="$(LANE_SNAP='' LANE_REPLAY='' gh api "repos/$R/commits/$head/check-runs?check_name=$enc&filter=latest&per_page=1" \
+        --jq '(.check_runs[0].conclusion // "-") + " " + (.check_runs[0].app.slug // "-")' 2>/dev/null </dev/null)" || fc=''
+    fi
+  fi
+  v="$(lane_tested_tip_verdict "$FULL_CHECK" "$tipv" "$behind" "${fc%% *}" "${fc#* }")"
+  if [ "$v" = tested ]; then
+    echo "::notice::lane: #$num merges onto ${tip:0:8} before its base-health check answers ('$tipv') — its head ${head:0:8} contains that tip and '$FULL_CHECK' passed on it, so the merge is exactly the tree the full tier tested"
+    return 0
+  fi
+  echo "lane: #$num waits for ${tip:0:8} to answer ('$tipv') — ${v#untested:}"
   return 1
 }
 
@@ -3006,12 +3058,24 @@ one_pass() {
   # triggered seconds after another one's merge would otherwise walk straight
   # past a tip whose health nobody has reported yet.
   LANE_BASE_JUST_READ="$base_sha"
+  LANE_TIP_UNVOUCHED=''
   # A red tip has answered — red — and is handled by the admission above, so
   # it is not waited on as if it were silent.
   if [ -z "$LANE_BASE_RED" ] && ! lane_base_is_vouched "$base_sha" "$base_at"; then
     LANE_HALT_REASON="the base-health check on the tip of $LANE_BASE ($base_sha) is '$LANE_BASE_VERDICT' — waiting for it to answer"
-    echo "::notice::lane: $LANE_HALT_REASON. Something answers for this base and has not yet answered for this commit; merging now would stack onto a tip nothing has vouched for. The lane resumes on its own, and proceeds regardless after ${BASE_HEALTH_GRACE}s."
-    return 1
+    # A MERGE THE FULL TIER ALREADY TESTED NEED NOT WAIT (`lane_tested_tip`).
+    # With a full tier, the queue is still read on a silent tip: a candidate
+    # whose head contains this tip and whose `full-check` run passed on it,
+    # or a green batch built on it (`lane_full_batch_step`), merges as exactly
+    # the tree that was tested. Nothing else is acted on until the tip
+    # answers. A RED answer — this tip or an ancestor inside the window —
+    # still stops the pass here, and so does a lane with no full tier.
+    if [ -z "$FULL_CHECK" ] || [ -n "$LANE_VOUCH_RED" ]; then
+      echo "::notice::lane: $LANE_HALT_REASON. Something answers for this base and has not yet answered for this commit; merging now would stack onto a tip nothing has vouched for. The lane resumes on its own, and proceeds regardless after ${BASE_HEALTH_GRACE}s."
+      return 1
+    fi
+    LANE_TIP_UNVOUCHED="$LANE_BASE_VERDICT"
+    echo "::notice::lane: $LANE_HALT_REASON. The queue is read anyway: only a merge '$FULL_CHECK' already tested on ${base_sha:0:8} — a head that contains it, or a green batch built on it — lands before it answers."
   fi
 
   # Paginated: past a hundred open pull requests on one base, an unpaginated
@@ -3774,10 +3838,25 @@ lane_walk() {
         fi
         read -r tip_now tip_at <<<"$tip_read"
         if ! lane_base_is_vouched "$tip_now" "$tip_at"; then
-          echo "::notice::lane: merged $PASS_ACTED, stopping the batch — the base-health check on ${tip_now:0:8} is '$LANE_BASE_VERDICT'. Merging the rest now would pile them onto a tip nothing has vouched for since the last merge. The lane resumes as soon as it answers."
-          stop_reason="the base-health check on ${tip_now:0:8} is '$LANE_BASE_VERDICT', and nothing merges onto an unvouched tip"
-          break
+          # UNLESS THE FULL TIER ALREADY TESTED THIS EXACT MERGE: the next
+          # head contains the tip the last merge made, and its own
+          # `full-check` run passed (`lane_tested_tip`). Never past a red answer.
+          if [ -n "$LANE_VOUCH_RED" ] || ! lane_tested_tip "$tip_now" "$action_num" "$action_sha" "$LANE_BASE_VERDICT"; then
+            echo "::notice::lane: merged $PASS_ACTED, stopping the batch — the base-health check on ${tip_now:0:8} is '$LANE_BASE_VERDICT'. Merging the rest now would pile them onto a tip nothing has vouched for since the last merge. The lane resumes as soon as it answers."
+            stop_reason="the base-health check on ${tip_now:0:8} is '$LANE_BASE_VERDICT', and nothing merges onto an unvouched tip"
+            break
+          fi
         fi
+      fi
+    fi
+    # THE FIRST ACTION ON A SILENT TIP. The top of the pass let the queue be
+    # read on an unanswered tip only for this: a merge whose head contains the
+    # tip and whose own `full-check` passed. Anything else — an update, a drop,
+    # a head behind the tip — is not acted on, and the next candidate is asked.
+    if [ "$PASS_ACTED" -eq 0 ] && [ -n "$LANE_TIP_UNVOUCHED" ]; then
+      if [ "${action_verdict%%:*}" != merge ] || ! lane_tested_tip "$base_sha" "$action_num" "$action_sha" "$LANE_TIP_UNVOUCHED"; then
+        stop_reason="the base-health check on ${base_sha:0:8} is '$LANE_TIP_UNVOUCHED', and only a merge the full tier already tested on it lands before it answers"
+        continue
       fi
     fi
     # A refusal ends the batch, with ONE exception. Exit 2 means the refusal was

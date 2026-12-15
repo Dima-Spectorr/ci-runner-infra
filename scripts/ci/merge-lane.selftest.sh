@@ -1965,7 +1965,7 @@ a_red_ancestor_inside_the_window_halts_the_lane() {
   matches "$code" '^      broken\)$' || return 1
   # rc 1 out of the walk, and the caller must refuse on it rather than fall
   # through to the grace clock that would merge unvouched anyway.
-  matches "$code" '^      1\) return 1 ;;$'
+  matches "$code" '^      1\) LANE_VOUCH_RED=1; return 1 ;;$'
 }
 
 # BOUNDED BY AGE AND BY HOPS, and both are load-bearing. Without the age test
@@ -2817,7 +2817,7 @@ mutate "the workflow keeps five hops while the driver walks fifty" "$CALLEE" \
 mutate "the window stays open after the lane has merged" "$DRIVER" \
   's@^        LANE_MERGED_THIS_RUN=1$@        :@' the_staleness_window_closes_after_the_lane_merges
 mutate "a red ancestor stops halting the walk" "$DRIVER" \
-  's@^      1) return 1 ;;$@      1) : ;;@' a_red_ancestor_inside_the_window_halts_the_lane
+  's@^      1) LANE_VOUCH_RED=1; return 1 ;;$@      1) : ;;@' a_red_ancestor_inside_the_window_halts_the_lane
 mutate "the ancestor walk loses its age bound" "$DRIVER" \
   's@^    \[ "\$age" -lt "\$BASE_HEALTH_MAX_STALENESS" \] || break$@    :@' the_window_walk_is_bounded
 mutate "the workflow stops handing the staleness window to the driver" "$CALLEE" \
@@ -5607,6 +5607,174 @@ while IFS= read -r _pm_line; do
     *) bad "behavioural pre-merge re-read: unparseable result line '$_pm_line'" ;;
   esac
 done <<<"$_pm_out"
+
+# ---------------------------------------------------------------------------
+# THE TESTED TIP. A merge the full tier already tested may land on a tip whose
+# base-health check has not answered: the head contains the tip, and its own
+# `full-check` run passed, so the squash IS the tested tree. Everything else
+# still waits, and a red answer always stops.
+# ---------------------------------------------------------------------------
+behavioural_tested_tip_cases() {
+  local driver="$1" decision="$2" fix f
+  fix="$(mktemp -d)"
+  local R="owner/repo" FULL_CHECK=ci-full
+  eval "$(sed -n '/^lane_tested_tip() {/,/^}/p' "$driver")"
+  eval "$(sed -n '/^lane_tested_tip_verdict() {/,/^}/p' "$decision")"
+  for f in lane_tested_tip lane_tested_tip_verdict; do
+    if ! declare -F "$f" >/dev/null 2>&1; then
+      echo "FAIL tt-lifted — $f could not be lifted, so no tested-tip case ran"
+      rm -rf "$fix"
+      return
+    fi
+  done
+  # The check name's URI encoding is not under test here.
+  jq() { printf 'ci-full\n'; }
+  gh() {
+    printf '%s\n' "$*" >>"$fix/calls"
+    case "$*" in
+      *'/compare/tipsha...headsha'*)
+        cat "$fix/behind"
+        return "$(cat "$fix/behind-rc")"
+        ;;
+      *'/commits/headsha/check-runs?check_name=ci-full&filter=latest'*) cat "$fix/full" ;;
+      *) echo "tested-tip stub: unexpected gh call '$*'" >&2; return 1 ;;
+    esac
+  }
+  # _tt <id> <want-rc> <tip-verdict> <behind_by> <compare-rc> <"conclusion app"> [full-check]
+  _tt() {
+    local id="$1" want="$2" rc=0
+    printf '%s\n' "$4" >"$fix/behind"
+    printf '%s' "$5" >"$fix/behind-rc"
+    printf '%s\n' "$6" >"$fix/full"
+    : >"$fix/calls"
+    FULL_CHECK="${7-ci-full}"
+    lane_tested_tip tipsha 7 headsha "$3" >"$fix/out" 2>&1 || rc=$?
+    if [ "$rc" = "$want" ]; then echo "PASS $id"; else
+      echo "FAIL $id — rc $rc, want $want; calls: $(tr '\n' ' ' <"$fix/calls") output: $(tr '\n' ' ' <"$fix/out")"
+    fi
+  }
+  _tt tt-tested 0 unanswered 0 0 "success github-actions"
+  if grep -c 'is exactly the tree the full tier tested' "$fix/out" >/dev/null; then echo "PASS tt-says-why"; else echo "FAIL tt-says-why — $(tr '\n' ' ' <"$fix/out")"; fi
+  _tt tt-inert 0 inert 0 0 "success github-actions"
+  _tt tt-behind 1 unanswered 2 0 "success github-actions"
+  # Refused for being BEHIND, not merely because the full check was then
+  # never read: the decision must name the reason on its own.
+  if grep -c 'commit(s) behind the tip' "$fix/out" >/dev/null; then echo "PASS tt-behind-says-why"; else echo "FAIL tt-behind-says-why — $(tr '\n' ' ' <"$fix/out")"; fi
+  _tt tt-unread 1 unanswered "" 1 "success github-actions"
+  _tt tt-batch-vouch 1 unanswered 0 0 "success the-merge-app"
+  _tt tt-full-red 1 unanswered 0 0 "failure github-actions"
+  _tt tt-full-absent 1 unanswered 0 0 "- -"
+  _tt tt-no-full-tier 1 unanswered 0 0 "success github-actions" ""
+  if [ ! -s "$fix/calls" ]; then echo "PASS tt-no-full-tier-no-read"; else echo "FAIL tt-no-full-tier-no-read — $(tr '\n' ' ' <"$fix/calls")"; fi
+  _tt tt-red-tip 1 broken 0 0 "success github-actions"
+  if [ ! -s "$fix/calls" ]; then echo "PASS tt-red-tip-no-read"; else echo "FAIL tt-red-tip-no-read — $(tr '\n' ' ' <"$fix/calls")"; fi
+  rm -rf "$fix"
+}
+
+# <description> <file> <sed-program> <id> — the mutated file must FAIL case <id>.
+tested_tip_mutant() {
+  local desc="$1" file="$2" prog="$3" id="$4" tmp out
+  tmp=$(mktemp)
+  if ! sed "$prog" "$file" >"$tmp" 2>/dev/null; then
+    bad "the mutation program is not valid sed, so it asserts nothing: $desc"
+  elif cmp -s "$tmp" "$file"; then
+    bad "mutation changed nothing, so it asserts nothing: $desc"
+  else
+    if [ "$file" = "$DRIVER" ]; then
+      out="$(behavioural_tested_tip_cases "$tmp" "$DECISION")"
+    else
+      out="$(behavioural_tested_tip_cases "$DRIVER" "$tmp")"
+    fi
+    if printf '%s\n' "$out" | grep -c "^FAIL $id\( \|$\)" >/dev/null; then ok; else bad "mutation not detected by '$id': $desc"; fi
+  fi
+  rm -f "$tmp"
+}
+
+_tt_out="$(behavioural_tested_tip_cases "$DRIVER" "$DECISION")"
+while IFS= read -r _tt_line; do
+  case "$_tt_line" in
+    PASS\ *) ok ;;
+    FAIL\ *) bad "behavioural tested tip: ${_tt_line#FAIL }" ;;
+    '') : ;;
+    *) bad "behavioural tested tip: unparseable result line '$_tt_line'" ;;
+  esac
+done <<<"$_tt_out"
+tested_tip_mutant "a head behind the tip counts as tested" "$DECISION" \
+  's@^  if \[ "\$behind" != 0 \]; then$@  if false; then@' tt-behind-says-why
+tested_tip_mutant "a batch's vouch counts as this head's own run" "$DECISION" \
+  's@^  if \[ "\$app" != github-actions \]; then$@  if false; then@' tt-batch-vouch
+tested_tip_mutant "a red full run counts as tested" "$DECISION" \
+  's@^  if \[ "\$concl" != success \]; then$@  if false; then@' tt-full-red
+tested_tip_mutant "the compare asks the wrong way round" "$DRIVER" \
+  's@compare/\$tip\.\.\.\$head@compare/$head...$tip@' tt-tested
+tested_tip_mutant "a red tip is still read and asked" "$DRIVER" \
+  's@^  if \[ -n "\$FULL_CHECK" \] && \[ "\$tipv" != broken \]; then$@  if [ -n "$FULL_CHECK" ]; then@' tt-red-tip-no-read
+tested_tip_mutant "the tested merge is not explained" "$DRIVER" \
+  's@so the merge is exactly the tree the full tier tested@merging@' tt-says-why
+
+# The wiring, where the rule is used. Each is scoped to the function it lives
+# in, so a sibling arm elsewhere cannot satisfy it.
+_tt_body() { code_of "$1" | sed -n "/^$2() {\$/,/^}\$/p"; }
+# The top of the pass reads the queue on a silent tip only with a full tier,
+# and never past a red answer (the tip, or an ancestor in the window).
+reads_the_queue_on_a_silent_tip_only_for_a_tested_merge() {
+  local body
+  body="$(_tt_body "$1" one_pass)"
+  matches "$body" "^  LANE_TIP_UNVOUCHED=''\$" || return 1
+  matches "$body" '^    if \[ -z "\$FULL_CHECK" \] \|\| \[ -n "\$LANE_VOUCH_RED" \]; then$' || return 1
+  matches "$body" '^    LANE_TIP_UNVOUCHED="\$LANE_BASE_VERDICT"$'
+}
+check reads_the_queue_on_a_silent_tip_only_for_a_tested_merge "$DRIVER" "a silent tip either halts every tested merge too, or lets the queue be read past a red answer or without a full tier"
+mutate "a red ancestor no longer stops the pass on a silent tip" "$DRIVER" \
+  's@^    if \[ -z "\$FULL_CHECK" \] || \[ -n "\$LANE_VOUCH_RED" \]; then$@    if [ -z "$FULL_CHECK" ]; then@' reads_the_queue_on_a_silent_tip_only_for_a_tested_merge
+mutate "a lane with no full tier reads the queue on a silent tip" "$DRIVER" \
+  's@^    if \[ -z "\$FULL_CHECK" \] || \[ -n "\$LANE_VOUCH_RED" \]; then$@    if [ -n "$LANE_VOUCH_RED" ]; then@' reads_the_queue_on_a_silent_tip_only_for_a_tested_merge
+mutate "the silent-tip marker survives into the next pass" "$DRIVER" \
+  "/^  LANE_TIP_UNVOUCHED=''\$/d" reads_the_queue_on_a_silent_tip_only_for_a_tested_merge
+# On that pass, the first action must be a merge `lane_tested_tip` accepts;
+# anything else is skipped, not acted on.
+acts_on_a_silent_tip_only_for_a_tested_merge() {
+  local gate
+  gate="$(code_of "$1" | sed -n '/^    if \[ "\$PASS_ACTED" -eq 0 \] && \[ -n "\$LANE_TIP_UNVOUCHED" \]; then$/,/^    fi$/p')"
+  matches "$gate" '^      if \[ "\$\{action_verdict%%:\*\}" != merge \] \|\| ! lane_tested_tip "\$base_sha" "\$action_num" "\$action_sha" "\$LANE_TIP_UNVOUCHED"; then$' || return 1
+  matches "$gate" '^        continue$'
+}
+check acts_on_a_silent_tip_only_for_a_tested_merge "$DRIVER" "the first action on a silent tip is not held to a merge the full tier tested"
+mutate "the first action on a silent tip is never asked" "$DRIVER" \
+  's@^    if \[ "\$PASS_ACTED" -eq 0 \] && \[ -n "\$LANE_TIP_UNVOUCHED" \]; then$@    if false; then@' acts_on_a_silent_tip_only_for_a_tested_merge
+mutate "an update acts on a silent tip" "$DRIVER" \
+  's@^      if \[ "\${action_verdict%%:\*}" != merge \] || ! lane_tested_tip @      if ! lane_tested_tip @' acts_on_a_silent_tip_only_for_a_tested_merge
+mutate "an untested head on a silent tip is acted on anyway" "$DRIVER" \
+  '/^    if \[ "\$PASS_ACTED" -eq 0 \] && \[ -n "\$LANE_TIP_UNVOUCHED" \]; then$/,/^    fi$/s@^        continue$@        :@' acts_on_a_silent_tip_only_for_a_tested_merge
+# Between merges, the same exception, and never past a red answer.
+passes_a_silent_tip_between_merges_only_for_a_tested_merge() {
+  matches "$(code_of "$1")" '^          if \[ -n "\$LANE_VOUCH_RED" \] \|\| ! lane_tested_tip "\$tip_now" "\$action_num" "\$action_sha" "\$LANE_BASE_VERDICT"; then$'
+}
+check passes_a_silent_tip_between_merges_only_for_a_tested_merge "$DRIVER" "between merges, a tested next head still waits for the tip, or a red answer is passed"
+mutate "a red tip between merges is passed by a tested head" "$DRIVER" \
+  's@^          if \[ -n "\$LANE_VOUCH_RED" \] || ! lane_tested_tip @          if ! lane_tested_tip @' passes_a_silent_tip_between_merges_only_for_a_tested_merge
+# The vouch check says which refusals were RED, and forgets the last answer.
+the_vouch_check_marks_a_red_refusal() {
+  local body
+  body="$(_tt_body "$1" lane_base_is_vouched)"
+  matches "$body" "^  LANE_VOUCH_RED=''\$" || return 1
+  matches "$body" '^    LANE_VOUCH_RED=1$' || return 1
+  matches "$body" '^      1\) LANE_VOUCH_RED=1; return 1 ;;$'
+}
+check the_vouch_check_marks_a_red_refusal "$DRIVER" "a red base-health answer is not told apart from a silent one, so a tested merge could pass it"
+mutate "a red tip is not marked red" "$DRIVER" \
+  '/^    LANE_VOUCH_RED=1$/d' the_vouch_check_marks_a_red_refusal
+mutate "a red mark outlives the answer it described" "$DRIVER" \
+  "/^  LANE_VOUCH_RED=''\$/d" the_vouch_check_marks_a_red_refusal
+# A green batch is never merged onto a base that answered red.
+a_green_batch_never_merges_onto_a_red_base() {
+  local arm
+  arm="$(_tt_body "$1" lane_full_batch_step | sed -n '/^        if \[ -n "\$LANE_BASE_RED" \]; then$/,/^        fi$/p')"
+  matches "$arm" '^          continue$'
+}
+check a_green_batch_never_merges_onto_a_red_base "$DRIVER" "a green batch merges onto a base that has since answered red"
+mutate "a green batch merges onto a red base" "$DRIVER" \
+  's@^        if \[ -n "\$LANE_BASE_RED" \]; then$@        if false; then@' a_green_batch_never_merges_onto_a_red_base
 
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane: $FAIL failed, $PASS passed"

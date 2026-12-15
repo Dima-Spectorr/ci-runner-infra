@@ -63,6 +63,36 @@ heads merged in order, and dispatches **one** `ci-full` on it.
 - The batch is tested on the **combined** result. That closes the
   "green alone, broken together" gap that turns `main` red today.
 
+### A tested merge does not wait for base health
+
+Measured on IntegrateIT, 2026-12-14 22:00Z → 12-15 04:20Z, `FULL_AT_MERGE` on,
+43 merges: the delay from the last green (`ci-full`) to the merge was p50 68 s,
+p90 321 s, max 484 s; only 21 of 43 under 60 s. The cause is the base-health
+gate (`base-health-checks`, `main-health` there, 2–11 min): after one merge the
+lane stops the batch — "nothing merges onto an unvouched tip" — and every later
+pass halts before reading the queue until `main-health` answers, so PRs that
+went green together drain one per health run (lane run 49461098850: #42079
+merged, #42040 and #42081 held on `c0c43dc9` 'inert').
+
+The gate exists for pull requests that never saw each other. Two merges did see
+each other, because the full tier tested their exact result, and they no longer
+wait (docs/merge-lane.md, "Except a merge the full tier already tested"):
+
+1. **Tested tip** — the head contains the current tip and its own `ci-full` run
+   (posted by `github-actions`, not a batch vouch) passed. What a per-PR run
+   tests is the head itself: `pr-full.yml` is dispatched on the head branch and
+   its full tier checks out `github.sha` (no `ref:`), so the base it saw is the
+   head's own history, recorded in the head; containing the tip is what makes
+   the squash equal to the tested tree. No new record is needed.
+2. **Batch members** — between members the lane already merged without a health
+   wait, guarded by the chain (tip == batch base, then each own merge). What
+   held a batch was the next pass's halt; that pass now reads on.
+
+A red answer still stops everything, and with no `full-check` the lane is
+unchanged. A head *behind* the tip is a combination nothing tested, so it still
+waits — on a non-strict base that is most concurrent heads, and batching
+(`full-batch-max`) is what lets several green pull requests land together.
+
 ### Rollback
 
 One repository variable, `FULL_AT_MERGE` (default off). Off: `pr-check.yml`
