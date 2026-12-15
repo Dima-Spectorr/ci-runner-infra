@@ -122,6 +122,16 @@ TS = {
     "apps/web/src/feature/model.test.ts": "import { model } from './model';\ntest('m', () => model);\n",
     "apps/web/src/other.ts": "export const other = 2;\n",
     "apps/web/src/other.test.ts": "import { other } from './other';\ntest('o', () => other);\n",
+    # type-only edges: erased by every emitter, dropped under --closure only.
+    "apps/web/src/shape.ts": "export interface Shape { n: number }\nexport const SHAPE = 1;\n",
+    "apps/web/src/typed.ts": "import type { Shape } from './shape';\nexport const typed = (s: Shape) => s;\n",
+    "apps/web/src/typed.test.ts": "import { typed } from './typed';\ntest('t', () => typed);\n",
+    "apps/web/src/reexp.ts": "export type { Shape } from './shape';\nexport const r = 1;\n",
+    "apps/web/src/reexp.test.ts": "import { r } from './reexp';\ntest('r', () => r);\n",
+    "apps/web/src/inline.ts": "import { type Shape } from './shape';\nexport const i = (s: Shape) => s;\n",
+    "apps/web/src/inline.test.ts": "import { i } from './inline';\ntest('i', () => i);\n",
+    "apps/web/src/mixed.ts": "import type { Shape } from './shape';\nimport { SHAPE } from './shape';\nexport const m = (s: Shape) => SHAPE;\n",
+    "apps/web/src/mixed.test.ts": "import { m } from './mixed';\ntest('m', () => m);\n",
     "apps/gw/package.json": '{"name": "@fx/gw", "scripts": {"test": "npm run generate && node --test \\"src/**/*.test.ts\\""}}\n',
     "apps/gw/src/h.ts": "export const h = 1;\n",
     "apps/gw/src/h.test.ts": "import { test } from 'node:test';\nimport { h } from './h.ts';\ntest('h', () => h);\n",
@@ -173,9 +183,9 @@ def ts_cases(root):
     W = "apps/web/src/"
     rec = select(root, ["packages/lib/src/a.ts"], closure=True)
     expect("closure: unbounded - a library change reaches a test many hops away",
-           rec, "targets", must=[A + "routes/users.test.ts", A + "app.test.ts",
-                                 "packages/lib/src/b.test.ts"],
-           must_not=[A + "lazy.test.ts", W + "other.test.ts"])
+           rec, "targets", must=[A + "routes/users.test.ts", A + "app.test.ts"],
+           # b.ts reaches a.ts only through `import type`: erased, not followed.
+           must_not=[A + "lazy.test.ts", W + "other.test.ts", "packages/lib/src/b.test.ts"])
     check("closure: the record says closure and carries no depth",
           rec["closure"] is True and rec["depth"] is None and "closure" in rec["reason"], rec)
     rec = select(root, [W + "feature/model.ts"], closure=True)
@@ -184,6 +194,19 @@ def ts_cases(root):
     rec = select(root, ["apps/web/test/warm.ts"], closure=True)
     expect("closure: a changed setup file still reaches every test of its package",
            rec, "targets", must=[W + "feature/model.test.ts", W + "other.test.ts"])
+    rec = select(root, [W + "feature/schema.ts"], closure=True)
+    check("closure: code only a setup imports still runs one test of its package (the setup)",
+          rec["verdict"] == "targets" and any(t["package"] == "apps/web" and t["files"] for t in rec["targets"]), rec)
+    rec = select(root, [W + "shape.ts"], closure=True)
+    expect("closure: a module reached only through `import type` / `export type ... from` is not followed",
+           rec, "targets", must=[W + "inline.test.ts", W + "mixed.test.ts"],
+           must_not=[W + "typed.test.ts", W + "reexp.test.ts"])
+    rec = select(root, [W + "shape.ts"], depth=2)
+    expect("bounded: type-only imports are still followed without --closure",
+           rec, "targets", must=[W + "typed.test.ts", W + "reexp.test.ts", W + "inline.test.ts"])
+    p = subprocess.run([sys.executable, SELECTOR, "--no-such-flag"], capture_output=True, text=True, check=False)
+    check("fail-safe: an unknown argument is a `full` record, not a crash",
+          p.returncode == 0 and json.loads(p.stdout)["verdict"] == "full", None)
     rec = select(root, [W + "feature/model.ts"], depth=4)
     expect("bounded: the config fan-out is unchanged without --closure",
            rec, "targets", must=[W + "other.test.ts"])

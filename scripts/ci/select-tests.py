@@ -58,8 +58,19 @@
 #   executes them. So under --closure the fan-out applies only when the config
 #   itself, or a file it names directly, is in the change (distance <= 1);
 #   deeper, the config is an ordinary node and its tests are reached only
-#   through their own imports. Everything else - lane rule, hubs, alwaysRun,
-#   fail-safe `full` - is identical to the bounded walk.
+#   through their own imports.
+#
+#   A second edge kind is dropped under --closure: a TYPE-ONLY import
+#   (`import type ... from`, `export type ... from`). Every TypeScript emitter
+#   erases those statements whatever the compiler options, so a test cannot
+#   behave differently because a module it reaches only through them changed;
+#   the type-check of the package is what judges them, and it runs whole.
+#   Only the statement forms count: `import { type A } from` survives as a
+#   side-effect import under verbatimModuleSyntax, so it stays an edge.
+#   Measured on IntegrateIT 2026-12-15: type-only edges alone carried a
+#   code-estate change from 1,250 to 1,464 of 3,545 admin-api tests.
+#   Everything else - lane rule, hubs, alwaysRun, fail-safe `full` - is
+#   identical to the bounded walk; the bounded walk keeps both edge kinds.
 #
 # THE INVARIANT THAT MATTERS
 #
@@ -84,7 +95,7 @@ import subprocess
 import sys
 from collections import deque
 
-SELECTOR_VERSION = "1.1.0"
+SELECTOR_VERSION = "1.2.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags"}
@@ -375,13 +386,16 @@ class Graph:
     def __init__(self):
         self.importers = {}   # node -> set((importer, weight))
         self.fanout = {}      # runner config -> every test of its package
+        self.type_only = set()  # (dep, importer) reached only by `import type`
 
-    def without_fanout(self):
-        # A copy whose config -> test edges are gone (see --closure above).
+    def closure_walk(self):
+        # A copy without the config -> test fan-out and without type-only
+        # edges (see --closure above).
         g = Graph()
         for dep, imps in self.importers.items():
             drop = self.fanout.get(dep, ())
-            g.importers[dep] = {(i, w) for i, w in imps if i not in drop}
+            g.importers[dep] = {(i, w) for i, w in imps
+                                if i not in drop and (dep, i) not in self.type_only}
         g.fanout = self.fanout
         return g
 
@@ -420,6 +434,12 @@ TS_IMPORT_RE = re.compile(
     r"\b(?:from|import|require|requireActual|importActual|importMock|requireMock|"
     r"mock|doMock|unmock|createMockFromModule|resolve)\s*\(?\s*"
     r"""(['"`])([^'"`\n\\$]{1,400})\1""")
+# `import type X from 'y'`, `import type { X } from 'y'`, `import type * as N
+# from 'y'`, `export type { X } from 'y'`, `export type * from 'y'` - the
+# statement forms every emitter erases (see --closure above).
+TS_TYPE_ONLY_RE = re.compile(
+    r"\b(?:import|export)\s+type\s+(?:\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?|[\w$]+)\s*"
+    r"""from\s*(['"`])[^'"`\n]{1,400}\1""")
 _TS_REL_LITERAL = re.compile(r"""(['"`])(\.{1,2}/[^'"`\n$]+)\1""")
 
 
@@ -607,6 +627,7 @@ def build_ts(root, files, graph, is_test, missing_index):
             tests_by_pkg.setdefault(res.package_of(f), []).append(f)
     for f in src:
         text = read_text(root, f)
+        runtime = ts_specifiers(TS_TYPE_ONLY_RE.sub("", text))
         for spec in ts_specifiers(text):
             r = res.resolve(spec, f)
             if r is None:
@@ -615,6 +636,8 @@ def build_ts(root, files, graph, is_test, missing_index):
                 missing_index.setdefault(r[1], set()).add(f)
             else:
                 graph.edge(r, f)
+                if spec not in runtime:
+                    graph.type_only.add((r, f))
         if RUNNER_CONFIG_RE.search(f):
             # A runner config names its setup files as strings, not imports,
             # and its own change reaches every test in its package.
@@ -909,12 +932,16 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         # Unbounded, with a runner config's fan-out only on a direct change
         # (header, "--closure"). A config at distance 0 or 1 is the config
         # itself or a file it names; any test of its package is then reached.
-        walk = graph.without_fanout()
+        walk = graph.closure_walk()
         reached = walk.reach(starts, len(walk.importers) + len(starts) + 1)
         for cfg_file, cfg_tests in graph.fanout.items():
             if reached.get(cfg_file, 2) <= 1:
                 for t in cfg_tests:
                     reached.setdefault(t, 2)
+            elif cfg_file in reached and cfg_tests and not any(t in reached for t in cfg_tests):
+                # The change reaches only what this config's setup runs, and no
+                # test of the package: one test of it still runs the setup.
+                reached.setdefault(sorted(cfg_tests)[0], 2)
     else:
         reached = graph.reach(starts, depth)
     tests = {n for n in reached if n in fileset and is_test(n)}
@@ -1000,7 +1027,16 @@ def main(argv):
     ap.add_argument("--lane-decision", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "lane-decision.sh"))
     ap.add_argument("--output", default=None)
-    args = ap.parse_args(argv)
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code in (0, None):   # --help
+            raise
+        # An argument error is a selector error too: the full run, as a record.
+        rec = base_record([], DEFAULT_DEPTH)
+        rec.update(verdict="full", reason="selector error (fail-safe): bad arguments %r" % (argv,))
+        print(json.dumps(rec, indent=2, sort_keys=True))
+        return 0
 
     root = os.path.abspath(args.root)
     cfg_path = args.config or os.path.join(root, ".github", "ci-select.yml")
