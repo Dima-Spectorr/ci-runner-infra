@@ -5617,6 +5617,7 @@ done <<<"$_pm_out"
 behavioural_tested_tip_cases() {
   local driver="$1" decision="$2" fix f
   fix="$(mktemp -d)"
+  # shellcheck disable=SC2034  # Read by the evalled lane_tested_tip, not here.
   local R="owner/repo" FULL_CHECK=ci-full
   eval "$(sed -n '/^lane_tested_tip() {/,/^}/p' "$driver")"
   eval "$(sed -n '/^lane_tested_tip_verdict() {/,/^}/p' "$decision")"
@@ -5628,7 +5629,9 @@ behavioural_tested_tip_cases() {
     fi
   done
   # The check name's URI encoding is not under test here.
+  # shellcheck disable=SC2317,SC2329  # reached through the evalled function.
   jq() { printf 'ci-full\n'; }
+  # shellcheck disable=SC2317,SC2329  # reached through the evalled function.
   gh() {
     printf '%s\n' "$*" >>"$fix/calls"
     case "$*" in
@@ -5647,6 +5650,7 @@ behavioural_tested_tip_cases() {
     printf '%s' "$5" >"$fix/behind-rc"
     printf '%s\n' "$6" >"$fix/full"
     : >"$fix/calls"
+    # shellcheck disable=SC2034  # Read by the evalled lane_tested_tip, not here.
     FULL_CHECK="${7-ci-full}"
     lane_tested_tip tipsha 7 headsha "$3" >"$fix/out" 2>&1 || rc=$?
     if [ "$rc" = "$want" ]; then echo "PASS $id"; else
@@ -5769,12 +5773,12 @@ mutate "a red mark outlives the answer it described" "$DRIVER" \
 # A green batch is never merged onto a base that answered red.
 a_green_batch_never_merges_onto_a_red_base() {
   local arm
-  arm="$(_tt_body "$1" lane_full_batch_step | sed -n '/^        if \[ -n "\$LANE_BASE_RED" \]; then$/,/^        fi$/p')"
+  arm="$(_tt_body "$1" lane_full_batch_step | sed -n '/^        if \[ -n "\${LANE_BASE_RED:-}" \]; then$/,/^        fi$/p')"
   matches "$arm" '^          continue$'
 }
 check a_green_batch_never_merges_onto_a_red_base "$DRIVER" "a green batch merges onto a base that has since answered red"
 mutate "a green batch merges onto a red base" "$DRIVER" \
-  's@^        if \[ -n "\$LANE_BASE_RED" \]; then$@        if false; then@' a_green_batch_never_merges_onto_a_red_base
+  's@^        if \[ -n "\${LANE_BASE_RED:-}" \]; then$@        if false; then@' a_green_batch_never_merges_onto_a_red_base
 
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane: $FAIL failed, $PASS passed"

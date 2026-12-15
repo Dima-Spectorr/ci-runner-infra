@@ -2608,7 +2608,9 @@ lane_full_batch_step() {
         done
         # A RED ANSWER ALWAYS STOPS: a batch tested on a tip that has since
         # answered red is not merged onto it; the base fix comes first.
-        if [ -n "$LANE_BASE_RED" ]; then
+        # `:-` on both: this function is also lifted into harnesses that set
+        # neither, and an unset name under `set -u` would abort the step.
+        if [ -n "${LANE_BASE_RED:-}" ]; then
           echo "lane: $branch is green, but $LANE_BASE is red at ${tipnow:0:8} — not merged onto a red base"
           continue
         fi
@@ -2616,7 +2618,7 @@ lane_full_batch_step() {
         # above proved the tip is the batch's base or its own last merge, so
         # each merge reproduces the sequence the full run tested; the pass let
         # the queue be read on a silent tip for exactly this.
-        if [ -n "$LANE_TIP_UNVOUCHED" ]; then
+        if [ -n "${LANE_TIP_UNVOUCHED:-}" ]; then
           echo "::notice::lane: $branch merges onto ${tipnow:0:8} before its base-health check answers ('$LANE_TIP_UNVOUCHED') — that tip is the batch's base or its own last merge, so the merges reproduce the sequence $FULL_WORKFLOW tested"
         fi
         if [ "$DRY_RUN" = "true" ]; then
