@@ -554,6 +554,13 @@ eqc "refresh_dynamic_ceiling passes the other-family host count" 1 \
   "$(_n "$_refresh" '"$have" "$other")')"
 eqc "refresh_dynamic_ceiling classifies hosts by quota_cpu_metric" 2 \
   "$(_n "$_refresh" 'quota_cpu_metric ')"
+# The old template is deleted by the apply that replaces it while its hosts
+# still run (measured 2026-12-15), so a host's family is read from the instance.
+eqc "refresh_dynamic_ceiling reads old hosts' machine type from the instances" 1 \
+  "$(_n "$_refresh" 'gcloud compute instances list')"
+# shellcheck disable=SC2016  # source text matched literally
+eqc "refresh_dynamic_ceiling does not read it from the (possibly deleted) template" 0 \
+  "$(_n "$_refresh" 'instance-templates describe "$otpl"')"
 eqc "refresh_dynamic_ceiling sets the autoscaler max" 1 \
   "$(_n "$_refresh" 'update-autoscaling')"
 # shellcheck disable=SC2016  # source text matched literally

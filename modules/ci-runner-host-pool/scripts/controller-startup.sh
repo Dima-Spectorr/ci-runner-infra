@@ -2864,7 +2864,7 @@ template_state() {
 refresh_dynamic_ceiling() {
   local sf="$STATE_DIR/ceiling-$POOL" shape="" region_json tpl zone
   local mt="" cpus="" disks="" extip="false" have out ceiling limit_hosts source held asmax
-  local other=0 my_metric otpl omt ocount
+  local other=0 my_metric omt ocount
   region_json=$(timeout 60 gcloud compute regions describe "$REGION" \
     --project="$PROJECT" --format=json 2>/dev/null) || region_json=""
   if [ -n "$MIG_TEMPLATE" ]; then
@@ -2903,29 +2903,32 @@ refresh_dynamic_ceiling() {
     have="${MIG_TARGET:-0}"
   fi
 
-  # Hosts still on a template of ANOTHER CPU quota family (the old ones after a
-  # machine-type change) hold none of this family's vCPUs: pool_quota_ceiling
-  # adds them on top instead of counting them against it, so the pool has room
-  # to surge replacements while the stale-template recycle retires them. A
-  # template's machine type comes from the same per-template
-  # shape cache, read once per template; one that cannot be read counts as the
-  # same family (the old, conservative arithmetic), never as another.
-  if [ "${HOSTS_LISTED:-0}" = 1 ] && [ -n "${mt:-}" ] && [ -n "$region_json" ]; then
+  # Hosts of ANOTHER CPU quota family (the old ones after a machine-type
+  # change, n2 -> n2d) hold none of this family's vCPUs: the quota arithmetic adds
+  # them on top instead of counting them against it, so the pool has room to
+  # surge replacements while the stale-template recycle retires them.
+  #
+  # The machine type is read from the INSTANCES, not from their template: the
+  # apply that changes the machine type replaces the template
+  # (create_before_destroy) and deletes the old one while every host built from
+  # it is still running - measured 2026-12-15, 32 hosts on a template that
+  # `instance-templates describe` (global and regional) no longer finds, so a
+  # per-template read counted all of them as the new family. One list per tick,
+  # and only while some host is on a template other than the MIG's. A list that
+  # fails counts nothing as other - the old, conservative arithmetic.
+  if [ "${HOSTS_LISTED:-0}" = 1 ] && [ -n "${mt:-}" ] && [ -n "$region_json" ] &&
+    [ -n "${MIG_BASE:-}" ] &&
+    printf '%s\n' "${HOSTS:-}" | awk -F, -v t="$MIG_TEMPLATE" \
+      'NF >= 3 && $3 != "" && $3 != t { f = 1 } END { exit !f }'; then
     my_metric=$(quota_cpu_metric "$mt")
-    while read -r ocount otpl; do
-      if [ -z "$otpl" ] || [ "$otpl" = "$MIG_TEMPLATE" ]; then continue; fi
-      omt=$(awk -v t="$otpl" '$1 == t { print $2; exit }' "$sf.shape" "$sf.mt" 2>/dev/null) || omt=""
-      if [ -z "$omt" ]; then
-        omt=$(timeout 60 gcloud compute instance-templates describe "$otpl" \
-          --project="$PROJECT" --format="value(properties.machineType.basename())" 2>/dev/null) || omt=""
-        # Its own cache file: a shape line needs vCPUs and disks, which this never reads.
-        [ -z "$omt" ] || printf '%s %s\n' "$otpl" "$omt" >>"$sf.mt" 2>/dev/null || true
-      fi
+    while read -r ocount omt; do
       [ -n "$omt" ] || continue
       if [ "$(quota_cpu_metric "$omt")" != "$my_metric" ]; then
         other=$((other + ocount))
       fi
-    done < <(printf '%s\n' "${HOSTS:-}" | awk -F, 'NF >= 3 && $3 != "" { print $3 }' | sort | uniq -c)
+    done < <(timeout 60 gcloud compute instances list --project="$PROJECT" \
+      --filter="name ~ ^${MIG_BASE}-" --format="value(machineType.basename())" 2>/dev/null |
+      sort | uniq -c)
   fi
 
   if out=$(pool_quota_ceiling "$region_json" "${mt:-}" "${cpus:-}" "${disks:-}" "${extip:-false}" "$have" "$other"); then
