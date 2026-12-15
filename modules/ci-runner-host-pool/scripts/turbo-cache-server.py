@@ -718,11 +718,23 @@ class Handler(BaseHTTPRequestHandler):
     # --- plumbing -------------------------------------------------------------
 
     def _json(self, code, payload):
+        """One JSON answer; for a HEAD, its headers and NOTHING else.
+
+        A HEAD response carries no content (RFC 9110, 9.3.2): the client reads
+        the headers and stops. Bytes written after them stay on the keep-alive
+        connection and become the start of the NEXT response. Turbo checks
+        every task with a HEAD and most of them miss, so a miss body desynced
+        the connection until the client timed out, in ~30 s steps, on the
+        critical path of every dry run (#1855). Content-Length still states
+        what the GET would carry, as RFC 9110 8.6 allows for a HEAD.
+        """
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if self.command == "HEAD":
+            return
         self.wfile.write(body)
 
     def _send_file(self, fh, head_only=False):
