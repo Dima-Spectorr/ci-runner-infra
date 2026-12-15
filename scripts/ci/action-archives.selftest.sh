@@ -267,6 +267,31 @@ rm -rf "$CACHE_MASTER"; mkdir -p "$CACHE_MASTER"; cp -R "$DEST" "$SRC"
 ( install_action_archives; printf '%s' "$ACTION_ARCHIVES_VERDICT" >"$TMP/verdict" ) >/dev/null
 eq installed "$(cat "$TMP/verdict")" "the host accepts what the publisher staged"
 
+# A real-sized archive under the publisher's own `set -euo pipefail`. Its listing
+# outgrows a pipe buffer, so a reader that stops early would make tar die of a
+# write error and end the publish silently (exit 2) — what the first real run did.
+CO_BIG="$TMP/checkout-big"
+mkdir -p "$CO_BIG/.github/workflows" "$CO_BIG/.github/actions" "$FORGE/acme/big/$SHA1/big-$SHA1/files"
+printf 'runs: { using: node20, main: x.js }\n' >"$FORGE/acme/big/$SHA1/big-$SHA1/action.yml"
+for i in $(seq 1 2000); do : >"$FORGE/acme/big/$SHA1/big-$SHA1/files/file-with-a-long-enough-name-$i.js"; done
+printf 'jobs:\n  a:\n    steps:\n      - uses: acme/big@%s\n' "$SHA1" >"$CO_BIG/.github/workflows/ci.yml"
+# Backgrounded and waited on, not `( … ) && ok`: bash ignores errexit inside any
+# command of an && / || list, which would hide exactly this failure.
+( set -euo pipefail; stage_action_archives "$CO_BIG" "$TMP/stage-big" ) >"$TMP/stage-big.out" 2>&1 &
+wait $!
+eq 0 "$?" "a real-sized archive stages under set -euo pipefail ($(cat "$TMP/stage-big.out"))"
+[ -f "$TMP/stage-big/acme_big/$SHA1.tar.gz" ] && ok || bad "a real-sized archive is shipped"
+# A repository with no .github/actions at all: `find` on the missing path must
+# not end the publish under pipefail. (CO_BIG has the directory, so each case
+# proves one thing.)
+CO_NOACT="$TMP/checkout-noact"
+mkdir -p "$CO_NOACT/.github/workflows"
+printf 'jobs:\n  a:\n    steps:\n      - uses: actions/checkout@%s\n' "$SHA1" >"$CO_NOACT/.github/workflows/ci.yml"
+( set -euo pipefail; stage_action_archives "$CO_NOACT" "$TMP/stage-noact" ) >"$TMP/stage-noact.out" 2>&1 &
+wait $!
+eq 0 "$?" "a repository with no .github/actions stages under set -euo pipefail ($(cat "$TMP/stage-noact.out"))"
+[ -f "$TMP/stage-noact/actions_checkout/$SHA1.tar.gz" ] && ok || bad "a repository with no .github/actions still ships its pins"
+
 : >"$FETCHED"; : >"$LOG"
 ( ACTION_ARCHIVES_MAX_COUNT=2; stage_action_archives "$CO" "$TMP/stage2" ) >"$TMP/stage2.out" 2>&1 && ok \
   || bad "a run that hits the count bound still succeeds ($(cat "$TMP/stage2.out"))"
