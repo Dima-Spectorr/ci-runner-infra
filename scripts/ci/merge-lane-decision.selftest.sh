@@ -1081,6 +1081,19 @@ is "refuse:its run was triggered by 'some-human', not the lane's 'github-actions
 is "refuse:the full workflow at its tip (blob2) is not the one at its base (blob1)" "provenance: the workflow changed" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" blob2 blob1
 is "refuse:the full workflow at its tip (unread) is not the one at its base (blob1)" "provenance: the workflow unread" lane_batch_provenance "$APP" "$APP" completed "$ACT" "$ACT" "" blob1
 
+# --- lane_tested_tip_verdict: a merge the full tier already tested -----------
+# args: full-check tip-verdict behind-by full-conclusion full-app
+is tested "tested tip: head contains the unanswered tip, full run green" lane_tested_tip_verdict ci-full unanswered 0 success github-actions
+is tested "tested tip: a tip that reads inert seconds after a merge" lane_tested_tip_verdict ci-full inert 0 success github-actions
+is "untested:no full tier is configured" "tested tip: no full tier, nothing tested the merged tree" lane_tested_tip_verdict "" unanswered 0 success github-actions
+is "untested:the tip answered red" "tested tip: a red answer always stops" lane_tested_tip_verdict ci-full broken 0 success github-actions
+is "untested:the head is 1 commit(s) behind the tip, so the merge makes a tree the full tier never ran on" "tested tip: one commit behind is an untested combination" lane_tested_tip_verdict ci-full unanswered 1 success github-actions
+is "untested:whether the head contains the tip could not be read" "tested tip: an unread compare is not 0" lane_tested_tip_verdict ci-full unanswered "" success github-actions
+is "untested:whether the head contains the tip could not be read" "tested tip: an error body is not 0" lane_tested_tip_verdict ci-full unanswered '{"mess' success github-actions
+is "untested:'ci-full' on the head is 'failure', not success" "tested tip: a red full run tested nothing green" lane_tested_tip_verdict ci-full unanswered 0 failure github-actions
+is "untested:'ci-full' on the head is 'unread', not success" "tested tip: an unread full check" lane_tested_tip_verdict ci-full unanswered 0 "" github-actions
+is "untested:'ci-full' on the head was posted by 'the-merge-app', not by a run of the full workflow (a batch's vouch tested another tree)" "tested tip: a batch vouch is not this head's tree" lane_tested_tip_verdict ci-full unanswered 0 success the-merge-app
+
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane-decision: $FAIL failed, $PASS passed"
   exit 1

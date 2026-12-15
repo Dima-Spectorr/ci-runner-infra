@@ -1019,6 +1019,63 @@ lane_batch_size() {
 }
 
 # ---------------------------------------------------------------------------
+# lane_tested_tip_verdict — may this merge land on a tip whose base-health
+# check has not answered yet, because the full tier already tested its result?
+#
+#   lane_tested_tip_verdict <full-check> <tip-verdict> <behind-by> \
+#                           <full-conclusion> <full-app>
+#
+# Prints `tested`, or `untested:<why>`.
+#
+# WHY THE HEALTH ANSWER ADDS NOTHING HERE. The base-health wait exists so that
+# pull requests that never saw each other are not piled onto a tip nothing has
+# vouched for. A per-PR `full-check` run (`full-workflow`, dispatched on the
+# head branch) checks out the HEAD itself — read on IntegrateIT's pr-full:
+# `workflow_dispatch` on the branch, `actions/checkout` with no `ref:`, so the
+# tested tree is the head's own. When that head already CONTAINS the current
+# tip (`compare/<tip>...<head>` behind_by 0), the squash merge onto the tip is
+# exactly the head's tree: the full tier ran on the very tree the merge makes.
+#
+# <full-check> is the caller's `full-check` (empty: no full tier, never tested).
+# <tip-verdict> is the tip's base-health verdict: `broken` — a RED answer —
+# always stops, whatever was tested. <behind-by> is the compare's answer (empty
+# or non-numeric: unread). <full-conclusion>/<full-app> are the latest
+# `full-check` check-run on the head: it must be `success` and posted by
+# `github-actions` — a run of the workflow. A check the merge App posted is a
+# BATCH's vouch (`lane_full_batch_check`): it tested the combined result of
+# several heads on another base, not this head's tree, so it proves nothing
+# here. Fails closed on every empty field.
+# ---------------------------------------------------------------------------
+lane_tested_tip_verdict() {
+  local full="${1:-}" tipv="${2:-}" behind="${3:-}" concl="${4:-}" app="${5:-}"
+  if [ -z "$full" ]; then
+    echo "untested:no full tier is configured"
+    return 0
+  fi
+  if [ "$tipv" = broken ]; then
+    echo "untested:the tip answered red"
+    return 0
+  fi
+  if ! [[ "$behind" =~ ^[0-9]+$ ]]; then
+    echo "untested:whether the head contains the tip could not be read"
+    return 0
+  fi
+  if [ "$behind" != 0 ]; then
+    echo "untested:the head is $behind commit(s) behind the tip, so the merge makes a tree the full tier never ran on"
+    return 0
+  fi
+  if [ "$concl" != success ]; then
+    echo "untested:'$full' on the head is '${concl:-unread}', not success"
+    return 0
+  fi
+  if [ "$app" != github-actions ]; then
+    echo "untested:'$full' on the head was posted by '${app:-unread}', not by a run of the full workflow (a batch's vouch tested another tree)"
+    return 0
+  fi
+  echo tested
+}
+
+# ---------------------------------------------------------------------------
 # lane_premerge_verdict — may the merge call go out, on a read made just now?
 #
 #   lane_premerge_verdict <require_label> <waived_sha> <verified_sha> \

@@ -563,7 +563,7 @@ vmutate "the vouch is not recorded" driver 's@      LANE_TIP_DEPTH\[\$new\]="\${
 vmutate "the gate ignores the vouch" driver 's@\[ "\${LANE_TIP_DEPTH\[\$sha\]:-0}" -gt 0 \]@false@' vouch_chain_merges_n_then_waits
 vmutate "a green answer does not start a chain" driver 's@then LANE_TIP_DEPTH\[\$sha\]=0; fi@then :; fi@' vouch_chain_merges_n_then_waits
 vmutate "chain state is written with the input off" driver 's@if \[ "\${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 \]; then LANE_TIP_DEPTH@if true; then LANE_TIP_DEPTH@' vouch_off_changes_nothing
-vmutate "a vouched tip that answers red does not halt" driver "s@^  if \[ \"\$LANE_BASE_VERDICT\" = 'broken' \]; then return 1; fi\$@  :@" vouched_tip_red_halts
+vmutate "a vouched tip that answers red does not halt" driver "s@^  if \[ \"\$LANE_BASE_VERDICT\" = 'broken' \]; then\$@  if false; then@" vouched_tip_red_halts
 vmutate "a token under another name passes" mod 's@\[ "\$val" = "\${!held}" \]@false@' passthrough_refuses_the_lanes_tokens
 vmutate "ACTIONS_ names pass" mod 's@GITHUB_\* | ACTIONS_\* | @GITHUB_* | @' passthrough_refuses_the_lanes_tokens
 vmutate "the listed names are not forwarded" mod 's|^    \${pass\[@\]+"\${pass\[@\]}"} \\$|    \\|' passthrough_forwards_only_listed

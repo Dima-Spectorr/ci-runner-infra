@@ -1833,6 +1833,32 @@ of every pass, and nothing is merged onto it until its base-health checks report
 green. An unarmed base is untouched by this: nothing answers for it, so there is
 nothing to wait for and it drains as before.
 
+**Except a merge the full tier already tested — it does not wait.** With
+`full-check` set, a tip whose health check has not answered yet is not a stop for
+the whole pass: the queue is still read (so `full-workflow` keeps being
+dispatched during the wait), and exactly two kinds of merge land before the tip
+answers:
+
+- **The tested tip.** A candidate whose head *contains* the current tip
+  (`compare/<tip>...<head>` behind by 0) and whose latest `full-check` check-run
+  is `success` and was posted by `github-actions` — a run of the full workflow.
+  A per-PR full run checks out the head itself (`workflow_dispatch` on the head
+  branch, `actions/checkout` with no `ref:`), so the squash onto that tip is
+  byte-for-byte the tree the full tier ran on. A `full-check` the merge App
+  posted is a batch's vouch for a *combined* tree, so it does not count. Asked
+  of the first action of a pass on a silent tip, and between merges.
+- **A green batch, member by member.** `lane_full_batch_step` already merges
+  only while the tip is the batch's base or its own last merge (`lane_batch_chain`),
+  with no health wait between members — each merge reproduces the sequence the
+  batch run tested. A batch partly merged in one pass now continues in the next
+  without waiting for the tip its own merge made.
+
+Everything else still waits: an `update`, a head behind the tip, a lane with no
+full tier. **A red answer always stops** — the tip, or an ancestor inside the
+staleness window — and a green batch is not merged onto a base that has since
+answered red. Each tested merge says so in one line: `merges onto <tip> before
+its base-health check answers`.
+
 Two consequences worth stating plainly:
 
 - **An armed repository merges at the pace its health job answers.** That is the
