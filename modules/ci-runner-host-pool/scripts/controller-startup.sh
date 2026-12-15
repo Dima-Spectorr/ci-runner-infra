@@ -2864,6 +2864,7 @@ template_state() {
 refresh_dynamic_ceiling() {
   local sf="$STATE_DIR/ceiling-$POOL" shape="" region_json tpl zone
   local mt="" cpus="" disks="" extip="false" have out ceiling limit_hosts source held asmax
+  local other=0 my_metric otpl omt ocount
   region_json=$(timeout 60 gcloud compute regions describe "$REGION" \
     --project="$PROJECT" --format=json 2>/dev/null) || region_json=""
   if [ -n "$MIG_TEMPLATE" ]; then
@@ -2902,7 +2903,32 @@ refresh_dynamic_ceiling() {
     have="${MIG_TARGET:-0}"
   fi
 
-  if out=$(pool_quota_ceiling "$region_json" "${mt:-}" "${cpus:-}" "${disks:-}" "${extip:-false}" "$have"); then
+  # Hosts still on a template of ANOTHER CPU quota family (the old ones after a
+  # machine-type change) hold none of this family's vCPUs: pool_quota_ceiling
+  # adds them on top instead of counting them against it, so the pool has room
+  # to surge replacements while the stale-template recycle retires them. A
+  # template's machine type comes from the same per-template
+  # shape cache, read once per template; one that cannot be read counts as the
+  # same family (the old, conservative arithmetic), never as another.
+  if [ "${HOSTS_LISTED:-0}" = 1 ] && [ -n "${mt:-}" ] && [ -n "$region_json" ]; then
+    my_metric=$(quota_cpu_metric "$mt")
+    while read -r ocount otpl; do
+      if [ -z "$otpl" ] || [ "$otpl" = "$MIG_TEMPLATE" ]; then continue; fi
+      omt=$(awk -v t="$otpl" '$1 == t { print $2; exit }' "$sf.shape" "$sf.mt" 2>/dev/null) || omt=""
+      if [ -z "$omt" ]; then
+        omt=$(timeout 60 gcloud compute instance-templates describe "$otpl" \
+          --project="$PROJECT" --format="value(properties.machineType.basename())" 2>/dev/null) || omt=""
+        # Its own cache file: a shape line needs vCPUs and disks, which this never reads.
+        [ -z "$omt" ] || printf '%s %s\n' "$otpl" "$omt" >>"$sf.mt" 2>/dev/null || true
+      fi
+      [ -n "$omt" ] || continue
+      if [ "$(quota_cpu_metric "$omt")" != "$my_metric" ]; then
+        other=$((other + ocount))
+      fi
+    done < <(printf '%s\n' "${HOSTS:-}" | awk -F, 'NF >= 3 && $3 != "" { print $3 }' | sort | uniq -c)
+  fi
+
+  if out=$(pool_quota_ceiling "$region_json" "${mt:-}" "${cpus:-}" "${disks:-}" "${extip:-false}" "$have" "$other"); then
     read -r ceiling limit_hosts source <<<"$out"
     # The warm floor is configured, and the autoscaler holds it regardless; a
     # ceiling under it would only make the published demand disagree with it.
@@ -2937,8 +2963,8 @@ refresh_dynamic_ceiling() {
   # what set it changes (and on the heartbeat), so "why did the pool stop
   # growing" is answered by a query, not a shell.
   throttled_event "$sf.event" "$MAX_HOSTS-$CEILING_SOURCE" INFO pool-ceiling "" \
-    "pool $POOL: ceiling $MAX_HOSTS hosts ($CEILING_SOURCE, has $have)" \
-    ceiling_hosts="$MAX_HOSTS" source="$CEILING_SOURCE"
+    "pool $POOL: ceiling $MAX_HOSTS hosts ($CEILING_SOURCE, has $have, other-family $other)" \
+    ceiling_hosts="$MAX_HOSTS" source="$CEILING_SOURCE" other_family="$other"
 }
 
 # --- orphan registrations ----------------------------------------------------
