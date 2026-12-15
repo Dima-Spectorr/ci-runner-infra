@@ -184,6 +184,12 @@ def ts_cases(root):
     rec = select(root, ["apps/web/test/warm.ts"], closure=True)
     expect("closure: a changed setup file still reaches every test of its package",
            rec, "targets", must=[W + "feature/model.test.ts", W + "other.test.ts"])
+    rec = select(root, [W + "feature/schema.ts"], closure=True)
+    check("closure: code only a setup imports still runs one test of its package (the setup)",
+          rec["verdict"] == "targets" and any(t["package"] == "apps/web" and t["files"] for t in rec["targets"]), rec)
+    p = subprocess.run([sys.executable, SELECTOR, "--no-such-flag"], capture_output=True, text=True, check=False)
+    check("fail-safe: an unknown argument is a `full` record, not a crash",
+          p.returncode == 0 and json.loads(p.stdout)["verdict"] == "full", None)
     rec = select(root, [W + "feature/model.ts"], depth=4)
     expect("bounded: the config fan-out is unchanged without --closure",
            rec, "targets", must=[W + "other.test.ts"])

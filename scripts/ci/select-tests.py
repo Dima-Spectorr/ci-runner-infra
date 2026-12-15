@@ -915,6 +915,10 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
             if reached.get(cfg_file, 2) <= 1:
                 for t in cfg_tests:
                     reached.setdefault(t, 2)
+            elif cfg_file in reached and cfg_tests and not any(t in reached for t in cfg_tests):
+                # The change reaches only what this config's setup runs, and no
+                # test of the package: one test of it still runs the setup.
+                reached.setdefault(sorted(cfg_tests)[0], 2)
     else:
         reached = graph.reach(starts, depth)
     tests = {n for n in reached if n in fileset and is_test(n)}
@@ -1000,7 +1004,16 @@ def main(argv):
     ap.add_argument("--lane-decision", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "lane-decision.sh"))
     ap.add_argument("--output", default=None)
-    args = ap.parse_args(argv)
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code in (0, None):   # --help
+            raise
+        # An argument error is a selector error too: the full run, as a record.
+        rec = base_record([], DEFAULT_DEPTH)
+        rec.update(verdict="full", reason="selector error (fail-safe): bad arguments %r" % (argv,))
+        print(json.dumps(rec, indent=2, sort_keys=True))
+        return 0
 
     root = os.path.abspath(args.root)
     cfg_path = args.config or os.path.join(root, ".github", "ci-select.yml")
