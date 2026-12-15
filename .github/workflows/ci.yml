@@ -724,6 +724,13 @@ jobs:
       - name: dependency cache self-test
         run: bash scripts/ci/shared-cache.selftest.sh
 
+      # The git object seed (#1859) ships in the same snapshot and fails the same
+      # silent way — a refused or missing seed only makes checkouts slower — but
+      # its failure that matters is the opposite one: a seed accepted without the
+      # host recomputing every object id, which git never does for an alternate.
+      - name: git object seed self-test
+        run: bash scripts/ci/git-seed.selftest.sh
+
   shell-contracts:
     name: Shell — snapshots, brokers and identity contracts
     runs-on: ubuntu-latest

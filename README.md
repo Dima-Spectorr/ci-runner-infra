@@ -1071,6 +1071,20 @@ and is alerted on), and everything else
 taken. Age and size are recorded **before** the bounds that may reject the
 snapshot, so a `too-old` verdict arrives with the number that produced it.
 
+**The git object seed** (#1859). A snapshot built with `CACHE_GIT_SEED_REPO` also
+carries the default branch's HEAD commit and its tree as one pack. A Linux host
+turns it into a read-only bare repository at `/opt/ci-git-seed` and points every
+slot at it with `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so a checkout fetches only
+what changed since the seed (measured: 129.8 MiB down to 13.5 MiB on a 25k-file
+monorepo). Git does not re-hash objects it reads from an alternate, so the host
+trusts none of the shipped bytes: it builds the repository itself and lets
+`git index-pack` recompute every object id before anything uses it. It fails open
+— any defect boots the host without the seed, never fails a job — and reports
+`ci_cache_git_seed{verdict}` (`installed`, `absent`, or the refusal; Windows says
+`unsupported`). A job running git inside its own container on the workspace must
+mount `/opt/ci-git-seed` read-only at the same path. Details:
+[docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-git-object-seed-optional-linux-pools).
+
 The full list is `metric_names` on the pool module; `scripts/ci/metric-contract.selftest.sh`
 fails if the code and that output ever disagree, in either direction — reading
 both startup scripts, because the pool publishes from two.

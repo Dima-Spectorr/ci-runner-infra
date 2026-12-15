@@ -234,6 +234,25 @@ eq "$(git -C "$TMP/work/repo" rev-parse --path-format=absolute --git-path object
 grep -q 'filter' "$TMP/work/repo/.git/config" && bad "a filter the command planted reached the lane's repository" || ok
 eq 0 "$(leftover_runs)" "the container's directory is discarded after the check, even one it chmod-ed shut"
 
+# A pool host's git seed (#1859): objects the lane borrowed through
+# GIT_ALTERNATE_OBJECT_DIRECTORIES must be reachable inside the container too,
+# which gets none of that environment. Each absolute directory becomes an
+# alternates line and a read-only mount at the same path; anything else is dropped.
+git init -q --bare "$TMP/seed.git"
+SEEDOBJ="$TMP/seed.git/objects"
+: >"$FAKE_DOCKER_LOG"
+GIT_ALTERNATE_OBJECT_DIRECTORIES="$SEEDOBJ:relative/objects:$TMP/missing/objects" \
+  run 2 "$PR_B" 'cat .git/objects/info/alternates' >/dev/null
+eq "$(git -C "$TMP/work/repo" rev-parse --path-format=absolute --git-path objects)
+$SEEDOBJ" "$(cat "$TMP/work/out")" "the seed's object store is an alternate inside the container; relative and missing paths are not"
+grep '^run ' "$FAKE_DOCKER_LOG" | grep -cF -- "-v $SEEDOBJ:$SEEDOBJ:ro" >/dev/null && ok \
+  || bad "the seed's object store is mounted read-only at its own path"
+grep '^run ' "$FAKE_DOCKER_LOG" | grep -cF -- 'relative/objects' >/dev/null \
+  && bad "a relative alternate path must not be mounted" || ok
+: >"$FAKE_DOCKER_LOG"
+run 2 "$PR_B" 'cat .git/objects/info/alternates' >/dev/null
+eq 1 "$(grep -c . "$TMP/work/out")" "without a seed the container borrows only the lane's object store"
+
 # As whom: a rootless daemon runs as its root (the slot's own uid); a rootful
 # one gets the lane's uid, so nothing is left behind the lane cannot remove.
 : >"$FAKE_DOCKER_LOG"
@@ -286,6 +305,8 @@ mounts="$(printf '%s\n' "$run_args" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
 eq '-v "$run:$run" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
   "mounted: the container's own directory, and the lane's object store READ-ONLY; never the lane's repository"
 grep -qF -- '>"$work/out"' <<<"$run_args" && ok || bad "the output is written by the host, outside every mount"
+grep -qF -- '${alt_mounts[@]+"${alt_mounts[@]}"}' <<<"$run_args" && ok || bad "the git seed's alternates reach the container"
+grep -qF -- 'alt_mounts+=(-v "$p:$p:ro")' <<<"$MOD_CODE" && ok || bad "the git seed's alternates are mounted read-only, never read-write"
 grep -q 'run="$(mktemp -d "$work/run.XXXXXX")"' <<<"$MOD_CODE" && ok || bad "a fresh directory for every check"
 code "$MOD" | grep -vF 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"' | grep -E '(^|[^_[:alnum:]])git ' \
   && bad "every host-side git call goes through mrc_git (no hooks, no token)" || ok

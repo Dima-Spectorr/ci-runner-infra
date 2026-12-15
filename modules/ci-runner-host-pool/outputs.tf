@@ -443,6 +443,9 @@ output "metric_names" {
       # snapshot built from an empty tree — a publish that succeeded at packing
       # nothing.
       "ci_cache_dirs_hydrated",
+      # The git object seed (#1859), labelled by verdict: `installed`, `absent`,
+      # or the reason a host refused it. Windows reports `unsupported`.
+      "ci_cache_git_seed",
     ] : m => "${var.metric_prefix}/${m}"
   }
 }
