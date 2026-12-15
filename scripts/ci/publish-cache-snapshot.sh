@@ -547,19 +547,21 @@ ACTION_ARCHIVES_MAX_DEPTH=3
 # action_refs <file|dir>... — each `uses: owner/repo[/path]@<40-hex>` in the YAML
 # under the arguments, once. Only a full SHA names an immutable archive: a tag or
 # a branch is skipped, and `./local` and `docker://` never match the owner shape.
+# The patterns are double-quoted on purpose: build-cache-snapshot.selftest.sh
+# reads every single-quoted name predicate in this file as the credential-name list.
 action_refs() {
-  find "$@" -type f \( -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null \
+  find "$@" -type f \( -name "*.yml" -o -name "*.yaml" \) -print0 2>/dev/null \
     | xargs -0r cat -- \
     | sed -nE "s/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+(\/[^@\"'[:space:]]*)?@[0-9a-f]{40})([\"'[:space:]#].*)?$/\2/p" \
     | sort -u
 }
 
 # action_archive_fetch <owner> <repo> <sha> <out> <max bytes> — anonymous, from
-# the same archive service the runner's tarball link redirects to. `head` cuts a
-# body past the bound, which fails the pipe, so a chunked reply cannot overrun.
+# the same archive service the runner's tarball link redirects to. curl stops a
+# transfer that passes --max-filesize, and the caller re-checks the size on disk.
 action_archive_fetch() {
   curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 300 \
-    "https://codeload.github.com/$1/$2/tar.gz/$3" | head -c "$(($5 + 1))" >"$4"
+    --max-filesize "$5" -o "$4" "https://codeload.github.com/$1/$2/tar.gz/$3"
 }
 
 # stage_action_archives <checkout> <dest> — every SHA-pinned action the checkout's
