@@ -42,11 +42,13 @@ def git_init(root):
         subprocess.run(cmd, cwd=root, check=True, capture_output=True)
 
 
-def select(root, changed, depth=None, config=None, lane=LANE, env=None):
+def select(root, changed, depth=None, config=None, lane=LANE, env=None, closure=False):
     args = [sys.executable, SELECTOR, "--root", root, "--changed-files", "-",
             "--lane-decision", lane]
     if depth is not None:
         args += ["--depth", str(depth)]
+    if closure:
+        args += ["--closure"]
     if config is not None:
         args += ["--config", config]
     p = subprocess.run(args, input="\n".join(changed) + "\n", capture_output=True,
@@ -110,6 +112,16 @@ TS = {
     "apps/api/src/fixtures/users-data.csv": "id,name\n1,x\n",
     "apps/api/src/fixtures/orphan.yaml": "k: v\n",
     "apps/api/src/__snapshots__/app.test.ts.snap": "// snapshot\n",
+    # A package whose GLOBAL SETUP imports production code (a schema warm-up):
+    # the --closure cases below.
+    "apps/web/package.json": '{"name": "@fx/web", "devDependencies": {"vitest": "1"}}\n',
+    "apps/web/vitest.config.ts": "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { globalSetup: ['./test/warm.ts'] } });\n",
+    "apps/web/test/warm.ts": "import { schema } from '../src/feature/schema';\nexport default () => schema;\n",
+    "apps/web/src/feature/schema.ts": "import { model } from './model';\nexport const schema = model;\n",
+    "apps/web/src/feature/model.ts": "export const model = 1;\n",
+    "apps/web/src/feature/model.test.ts": "import { model } from './model';\ntest('m', () => model);\n",
+    "apps/web/src/other.ts": "export const other = 2;\n",
+    "apps/web/src/other.test.ts": "import { other } from './other';\ntest('o', () => other);\n",
     "apps/gw/package.json": '{"name": "@fx/gw", "scripts": {"test": "npm run generate && node --test \\"src/**/*.test.ts\\""}}\n',
     "apps/gw/src/h.ts": "export const h = 1;\n",
     "apps/gw/src/h.test.ts": "import { test } from 'node:test';\nimport { h } from './h.ts';\ntest('h', () => h);\n",
@@ -156,6 +168,32 @@ def ts_cases(root):
     expect("TS: a setup file named by the runner config reaches every test in its package",
            rec, "targets", must=[A + "app.test.ts", A + "lazy.test.ts", A + "routes/users.test.ts"],
            must_not=["packages/lib/src/a.test.ts"])
+
+    # --closure: unbounded, and a runner config fans out only on a DIRECT change.
+    W = "apps/web/src/"
+    rec = select(root, ["packages/lib/src/a.ts"], closure=True)
+    expect("closure: unbounded - a library change reaches a test many hops away",
+           rec, "targets", must=[A + "routes/users.test.ts", A + "app.test.ts",
+                                 "packages/lib/src/b.test.ts"],
+           must_not=[A + "lazy.test.ts", W + "other.test.ts"])
+    check("closure: the record says closure and carries no depth",
+          rec["closure"] is True and rec["depth"] is None and "closure" in rec["reason"], rec)
+    rec = select(root, [W + "feature/model.ts"], closure=True)
+    expect("closure: code a global setup imports does NOT fan out to every test of the package",
+           rec, "targets", must=[W + "feature/model.test.ts"], must_not=[W + "other.test.ts"])
+    rec = select(root, ["apps/web/test/warm.ts"], closure=True)
+    expect("closure: a changed setup file still reaches every test of its package",
+           rec, "targets", must=[W + "feature/model.test.ts", W + "other.test.ts"])
+    rec = select(root, [W + "feature/model.ts"], depth=4)
+    expect("bounded: the config fan-out is unchanged without --closure",
+           rec, "targets", must=[W + "other.test.ts"])
+    check("bounded: the record says closure false", rec["closure"] is False and rec["depth"] == 4, rec)
+    p = subprocess.run([sys.executable, SELECTOR, "--root", root, "--changed-files", "-",
+                        "--lane-decision", LANE, "--closure", "--depth", "2"],
+                       input=W + "feature/model.ts\n", capture_output=True, text=True, check=False)
+    rec = json.loads(p.stdout)
+    check("fail-safe: --closure with --depth is `full`",
+          rec["verdict"] == "full" and "exclusive" in rec["reason"], rec)
 
     rec = select(root, [A + "routes/gone.ts"])
     expect("TS: a DELETED file still reaches whoever imported it",
