@@ -410,7 +410,7 @@ recycle_surge_demand() {
 }
 
 # pool_quota_ceiling <region_json> <machine_type> <guest_cpus> <disks> \
-#                    <external_ip> <existing_hosts>
+#                    <external_ip> <existing_hosts> [other_family]
 #
 # THE CEILING OF A POOL THAT HAS NO CONFIGURED ONE (`max_hosts = null`): how
 # many hosts the cloud can actually give this pool right now. Pure, like the
@@ -425,6 +425,20 @@ recycle_surge_demand() {
 #                    `pd-balanced:200`; `local-ssd:<gb>` for a scratch disk.
 #   external_ip    : true when a host takes an external address.
 #   existing_hosts : instances this pool already has - they are inside `usage`.
+#   other_family   : (optional, default 0) how many of existing_hosts run a
+#                    machine type whose CPU quota metric is NOT this template's -
+#                    the hosts still on the old template after a machine-type
+#                    change (n2 -> n2d). They hold no vCPU of the new family, so
+#                    they are ADDED on top of what that family's quota allows
+#                    (to both numbers) instead of being counted against it.
+#                    Without this every old host is read as a new-family host:
+#                    measured 2026-12-15, 45 n2 hosts after the move to n2d
+#                    read a ceiling of 46 from N2D_CPUS while 718 N2D vCPUs
+#                    (44 hosts) sat free, so the stale-template recycle could
+#                    not surge replacements and each cordoned host was a lost
+#                    slot until it drained.
+#                    INSTANCES and disk quota are family-blind: every host
+#                    counts there as before.
 #
 # One host consumes `per` of each quota metric it touches: its vCPUs of the CPU
 # metric, one INSTANCES, its disk GB of the disk metric, one IN_USE_ADDRESSES
@@ -450,16 +464,34 @@ recycle_surge_demand() {
 # limit or the machine shape does, so it is not rewritten every tick.
 # Unreadable input echoes `unknown <reason>` and returns 1: the caller holds its
 # last known ceiling, never guesses a number.
+# quota_cpu_metric <machine_type> -> the regional CPU quota metric it consumes,
+# by the same rule pool_quota_ceiling applies (E2/N1/F1/G1 -> CPUS, else
+# <FAMILY>_CPUS). Used to tell which of a pool's hosts are of ANOTHER family
+# than its template: two machine types that share a metric are the same here.
+# A family without its own row still reads <FAMILY>_CPUS - a mismatch only ever
+# over-counts `other_family`, and other_family is capped at existing_hosts.
+quota_cpu_metric() {
+  local fam
+  fam=$(printf '%s' "${1%%-*}" | tr '[:lower:]' '[:upper:]')
+  case "$fam" in
+    '') echo "" ;;
+    E2 | N1 | F1 | G1) echo "CPUS" ;;
+    *) echo "${fam}_CPUS" ;;
+  esac
+}
+
 pool_quota_ceiling() {
   local region_json="${1:-}" mt="${2:-}" cpus="${3:-}" disks="${4:-}"
-  local extip="${5:-false}" have="${6:-0}" out
+  local extip="${5:-false}" have="${6:-0}" other="${7:-0}" out
   case "$cpus" in '' | *[!0-9]*) echo "unknown no-guest-cpus"; return 1 ;; esac
   [ "$cpus" -ge 1 ] || { echo "unknown no-guest-cpus"; return 1; }
   [ -n "$mt" ] || { echo "unknown no-machine-type"; return 1; }
   case "$have" in '' | *[!0-9]*) have=0 ;; esac
+  case "$other" in '' | *[!0-9]*) other=0 ;; esac
+  [ "$other" -le "$have" ] || other=$have
   out=$(printf '%s' "$region_json" | jq -r \
     --arg mt "$mt" --argjson cpus "$cpus" --arg disks "$disks" \
-    --arg extip "$extip" --argjson have "$have" '
+    --arg extip "$extip" --argjson have "$have" --argjson other "$other" '
     ((.quotas // []) | map({key: .metric, value: .}) | from_entries) as $by
     | ($mt | split("-")[0] | ascii_upcase) as $fam
     | (if ($fam == "E2" or $fam == "N1" or $fam == "F1" or $fam == "G1") then "CPUS"
@@ -481,7 +513,10 @@ pool_quota_ceiling() {
         | {m: $d.m,
            lim: (($r.limit / $d.per) | floor),
            free: ((([($r.limit - $r.usage), 0] | max) / $d.per) | floor)}
-        | .now = ([.lim, ($have + .free)] | min))
+        | if .m == $cpum
+          then .now = ([.lim, ($have - $other + .free)] | min) + $other
+               | .lim = .lim + $other
+          else .now = ([.lim, ($have + .free)] | min) end)
     | if (map(select(.m == $cpum)) | length) == 0 then "unknown no-\($cpum)-quota"
       else (min_by([.now, .m])) as $b
         | "\($b.now) \(map(.lim) | min) \($b.m)"

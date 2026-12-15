@@ -458,6 +458,43 @@ ceil "625 625 N2_CPUS" 0 "and a host without one does not" \
   "$(region N2_CPUS:10000:0 INSTANCES:1000:0 IN_USE_ADDRESSES:3:1)" \
   n2-standard-16 16 "" false 1
 
+# A machine-type change (n2 -> n2d): hosts still on the OLD family hold none
+# of the new family's vCPUs. The live case, 2026-12-15: 45 n2 hosts, the
+# template now n2d-standard-16, N2D_CPUS 750 with 32 used by another pool.
+# 45 old + min(46, 0 + 44) = 89, limit 46 + 45 = 91; read the old way it was 46.
+MIX=$(region N2_CPUS:750:720 N2D_CPUS:750:32 INSTANCES:240:49 SSD_TOTAL_GB:81920:10000)
+ceil "89 91 N2D_CPUS" 0 "old-family hosts are added on top of the new family's quota" \
+  "$MIX" n2d-standard-16 16 pd-balanced:200 false 45 45
+ceil "46 46 N2D_CPUS" 0 "without other_family the same hosts are counted against it (the old arithmetic)" \
+  "$MIX" n2d-standard-16 16 pd-balanced:200 false 45
+# Half migrated: 20 n2 + 25 n2d (N2D usage 32 + 400). 20 + min(46, 25 + 19) = 64.
+ceil "64 66 N2D_CPUS" 0 "a half-migrated pool counts only its new-family hosts against the new quota" \
+  "$(region N2D_CPUS:750:432 INSTANCES:240:49 SSD_TOTAL_GB:81920:10000)" \
+  n2d-standard-16 16 pd-balanced:200 false 45 20
+# Family-blind metrics still count every host: INSTANCES binding at 50 with 45
+# hosts leaves 45 + 5 = 50, whatever their family.
+ceil "50 50 INSTANCES" 0 "INSTANCES counts old-family hosts too" \
+  "$(region N2D_CPUS:10000:0 INSTANCES:50:45)" n2d-standard-16 16 "" false 45 45
+# other_family can never exceed the hosts the pool has, and junk reads as 0.
+ceil "89 91 N2D_CPUS" 0 "other_family above existing_hosts is capped at it" \
+  "$MIX" n2d-standard-16 16 pd-balanced:200 false 45 99
+ceil "46 46 N2D_CPUS" 0 "a non-numeric other_family reads as 0" \
+  "$MIX" n2d-standard-16 16 pd-balanced:200 false 45 x
+
+# quota_cpu_metric: the CPU metric a machine type draws on, by the same rule.
+qcm() {
+  local got
+  got=$(quota_cpu_metric "$1")
+  if [ "$got" = "$2" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); printf 'FAIL: quota_cpu_metric %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$got"; fi
+}
+qcm n2-standard-16 N2_CPUS
+qcm n2d-standard-16 N2D_CPUS
+qcm e2-standard-4 CPUS
+qcm n1-standard-8 CPUS
+qcm c3-highcpu-22 C3_CPUS
+qcm "" ""
+
 # Unreadable input is `unknown`, rc 1 - the caller holds its last ceiling.
 ceil "unknown no-guest-cpus" 1 "no vCPU count is unknown, not zero" \
   "$LIVE" n2-standard-16 "" pd-balanced:200 false 20
@@ -512,6 +549,11 @@ eqc "refresh_dynamic_ceiling was found" yes \
   "$([ "$(printf '%s\n' "$_refresh" | grep -c .)" -ge 10 ] && echo yes || echo no)"
 eqc "refresh_dynamic_ceiling derives from pool_quota_ceiling" 1 \
   "$(_n "$_refresh" 'pool_quota_ceiling ')"
+# shellcheck disable=SC2016  # source text matched literally
+eqc "refresh_dynamic_ceiling passes the other-family host count" 1 \
+  "$(_n "$_refresh" '"$have" "$other")')"
+eqc "refresh_dynamic_ceiling classifies hosts by quota_cpu_metric" 2 \
+  "$(_n "$_refresh" 'quota_cpu_metric ')"
 eqc "refresh_dynamic_ceiling sets the autoscaler max" 1 \
   "$(_n "$_refresh" 'update-autoscaling')"
 # shellcheck disable=SC2016  # source text matched literally
