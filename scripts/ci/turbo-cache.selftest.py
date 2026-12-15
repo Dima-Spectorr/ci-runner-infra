@@ -192,6 +192,25 @@ class FakeHandler(turbo.Handler):
     def log_message(self, *a):
         pass
 
+    # The stdlib's parse_request sets `command` before it dispatches; a handler
+    # driven without a socket has to say which verb it is serving, or the
+    # server cannot tell a HEAD from a GET.
+    def do_GET(self):  # noqa: N802
+        self.command = "GET"
+        super().do_GET()
+
+    def do_HEAD(self):  # noqa: N802
+        self.command = "HEAD"
+        super().do_HEAD()
+
+    def do_PUT(self):  # noqa: N802
+        self.command = "PUT"
+        super().do_PUT()
+
+    def do_POST(self):  # noqa: N802
+        self.command = "POST"
+        super().do_POST()
+
     @property
     def body(self):
         return self.wfile.getvalue()
@@ -795,6 +814,128 @@ check(
     and "turbo-run/acme/widgets/444-1/kb02" not in STORE,
     sorted(k for k in STORE if "/kb0" in k),
 )
+
+# 30. A HEAD answer is headers ONLY, whatever it says (#1855). Turbo checks every
+#     task with a HEAD and most of them miss; a miss that carried its JSON body
+#     left those bytes on the keep-alive connection, where the client read them
+#     as the start of the NEXT response and stalled until its timeout — 5-66 s
+#     dry runs, in ~30 s steps, for one unchanged graph.
+#
+#     Driven through a REAL server on a real socket: a stub that only records
+#     wfile would pass while the wire is mis-framed. The client is a keep-alive
+#     client the way turbo's is — ONE receive buffer for the whole connection —
+#     because http.client opens a fresh buffered reader per response and may
+#     swallow stray bytes with the HEAD's, which makes the defect pass or fail
+#     on packet timing. Here every byte after the HEAD's blank line must be the
+#     GET's status line, so a body sent on a HEAD fails every time.
+#
+#     Each case is a HEAD then a GET on ONE connection, and the GET must parse
+#     as the artifact, at once. The four non-file answers (status, miss, bad
+#     hash, refused token) are every `_json` path a HEAD reaches; the hit is the
+#     `_send_file` path, kept as the control.
+import http.client
+import socket
+import threading
+import time
+
+STORE["turbo/acme/widgets/headka01"] = b"HEAD-KEEPALIVE-ARTIFACT"
+srv = turbo.ThreadingHTTPServer(("127.0.0.1", 0), turbo.Handler)
+srv.daemon_threads = True
+_quiet = turbo.Handler.log_message
+turbo.Handler.log_message = lambda self, *a: None
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+PORT = srv.server_address[1]
+HOST_AUTH = {"Authorization": "Bearer host-token"}
+
+
+def _request(method, path, headers):
+    lines = ["%s %s HTTP/1.1" % (method, path), "Host: 127.0.0.1"]
+    lines += ["%s: %s" % kv for kv in headers.items()]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+
+class _Wire:
+    """One connection, one receive buffer: the framing a keep-alive client sees."""
+
+    def __init__(self):
+        self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=3)
+        self.buf = b""
+
+    def _fill(self, need):
+        while not need(self.buf):
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed with %r unread" % self.buf[:80])
+            self.buf += chunk
+
+    def head_block(self):
+        """Status line + headers of the next response, consumed; (status, headers)."""
+        self._fill(lambda b: b"\r\n\r\n" in b)
+        block, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        first, *rest = block.decode("latin-1").split("\r\n")
+        if not first.startswith("HTTP/1.1 "):
+            raise ValueError("response does not start with a status line: %r" % first[:80])
+        hdrs = {k.strip().lower(): v.strip() for k, v in (h.split(":", 1) for h in rest)}
+        return int(first.split()[1]), hdrs
+
+    def body(self, length):
+        self._fill(lambda b: len(b) >= length)
+        out, self.buf = self.buf[:length], self.buf[length:]
+        return out
+
+
+for label, head_path, head_headers, head_status in [
+    ("status", "/v8/artifacts/status", {}, 200),
+    ("miss", "/v8/artifacts/nosuchhash01", HOST_AUTH, 404),
+    ("bad hash", "/v8/artifacts/bad.hash", HOST_AUTH, 400),
+    ("refused token", "/v8/artifacts/headka01", {"Authorization": "Bearer someone-else"}, 401),
+    ("hit", "/v8/artifacts/headka01", HOST_AUTH, 200),
+]:
+    wire = _Wire()
+    try:
+        wire.sock.sendall(_request("HEAD", head_path, head_headers))
+        s1, _ = wire.head_block()  # a HEAD answer ends here: no body is read
+        started = time.monotonic()
+        wire.sock.sendall(_request("GET", "/v8/artifacts/headka01", HOST_AUTH))
+        s2, h2 = wire.head_block()
+        got = wire.body(int(h2.get("content-length", "0")))
+        elapsed = time.monotonic() - started
+        outcome = (s1, s2, got, wire.buf, round(elapsed, 2))
+    except Exception as exc:  # noqa: BLE001 - a desynced wire fails here
+        outcome = ("raised", exc.__class__.__name__, str(exc)[:120], None, None)
+    finally:
+        wire.sock.close()
+    check(
+        "keep-alive: HEAD %s (%d) sends no body; the next GET on the SAME connection is the artifact, at once"
+        % (label, head_status),
+        outcome[:4] == (head_status, 200, b"HEAD-KEEPALIVE-ARTIFACT", b"") and outcome[4] < 1.0,
+        outcome,
+    )
+
+# HEAD still states the length the GET would carry (RFC 9110 8.6), on the wire.
+conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
+try:
+    conn.request("GET", "/v8/artifacts/nosuchhash02", headers=HOST_AUTH)
+    g = conn.getresponse()
+    get_len, get_body = g.getheader("Content-Length"), g.read()
+    conn.request("HEAD", "/v8/artifacts/nosuchhash02", headers=HOST_AUTH)
+    hd = conn.getresponse()
+    head_len = hd.getheader("Content-Length")
+    hd.read()
+    lens = (get_len, head_len, len(get_body))
+except Exception as exc:  # noqa: BLE001
+    lens = ("raised", exc.__class__.__name__)
+finally:
+    conn.close()
+check(
+    "HEAD on a miss declares the GET's Content-Length",
+    lens[0] not in (None, "raised") and lens[0] == lens[1] and str(lens[2]) == lens[0],
+    lens,
+)
+
+srv.shutdown()
+srv.server_close()
+turbo.Handler.log_message = _quiet
 
 shutil.rmtree(DISK, ignore_errors=True)
 sys.exit(1 if failures else 0)
