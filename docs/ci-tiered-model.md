@@ -203,6 +203,16 @@ feature's schema code made every file of that feature reach all 3,476 tests of
 its package, against 486–1,588 through the tests' own imports. A global setup
 runs in every run of its package, so any test selected there executes it.
 
+A second edge is dropped under `--closure`: a **type-only import**
+(`import type … from`, `export type … from`). Every TypeScript emitter erases
+those statements, so a test cannot behave differently because a module it
+reaches only through them changed; the package type-check judges them and runs
+whole. `import { type A } from` is kept, since under `verbatimModuleSyntax` it
+survives as a side-effect import. Measured on IntegrateIT (2026-12-15): a
+code-estate change drops from 1,444 to 1,231 tests (−15%), an ask-pipeline
+change from 684 to 500 (−27%). A package reached only through code its global
+setup imports still runs one of its tests, so the setup itself runs.
+
 Everything else is the bounded walk's: the lane rule, `hubs` and every
 fail-safe still answer `full` (= run the package whole), and a file nothing
 names still widens to its whole package. A consumer that narrows with it must
