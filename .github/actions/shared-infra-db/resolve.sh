@@ -398,7 +398,9 @@ done
 # Read the mapping back from Docker rather than trusting `$port`: if the two
 # ever disagree, every later step talks to the wrong database and the failure
 # looks like a schema bug rather than a wiring bug.
-hostport="$(docker port "$name" 5432/tcp | head -n 1 | sed 's/.*://')"
+# `sed -n '1s/…/p'`, not `head -n 1 | sed`: sed reads to end of input, so
+# docker is never cut off mid-write and pipefail never sees a 141 (#1867).
+hostport="$(docker port "$name" 5432/tcp | sed -n '1s/.*://p')"
 [ -n "$hostport" ] || { echo "::error::the fallback Postgres published no host port"; exit 1; }
 
 # Ready means "accepts connections", which is later than "container is

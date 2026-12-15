@@ -517,6 +517,13 @@ Three things let the shape survive review:
   keyword apart. (Masking a failure is its own defect, but not this one.)
 - It is a buffering race, so it passes while the writer's output is small and
   starts failing when the tool gets chattier or the machine gets busier.
+- The early reader does not have to be the LAST stage. In
+  `top=$(tar -tzf "$f" | head -n 1 | cut -d/ -f1)` the final `cut` succeeds, but
+  `head` still cuts tar off, tar exits 2, and pipefail reports it. That line
+  passed the gate while it inspected only the last stage and ended a real
+  publish (#1863, #1866); the gate now flags a reader at any stage after the
+  first (#1867). A reader that OPENS the pipeline on a file
+  (`head -n1 file | cut …`) has no writer to kill and stays clean.
 
 `scripts/ci/check-pipefail-readers.sh` (rules PFR1/PFR2) is the gate for this,
 wired into `ci.yml` beside the other shell sweeps. No linter has the rule —
