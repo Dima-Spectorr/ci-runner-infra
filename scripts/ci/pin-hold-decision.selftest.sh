@@ -261,7 +261,7 @@ else
 fi
 _veto_arm=$(printf '%s\n' "$ctl" | sed -n "${_x:-1},${_r:-1}p")
 wired_in() { # <description> <ere> <text>
-  if printf '%s\n' "$3" | grep -qE -- "$2"; then PASS=$((PASS + 1)); else
+  if grep -qE -- "$2" <<<"$3"; then PASS=$((PASS + 1)); else
     FAIL=$((FAIL + 1)); printf 'FAIL: %s\n  no line matches: %s\n' "$1" "$2"
   fi
 }
