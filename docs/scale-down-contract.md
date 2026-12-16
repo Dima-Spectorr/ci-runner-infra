@@ -70,6 +70,18 @@ whose read keeps failing therefore stays held on every tick, on BOTH removal
 paths** — the drain and the stale-template recycle go through the same gate, so
 the host can neither leave nor be replaced by one that would read cleanly.
 
+**A held host does not hold a recycle budget slot.** `recycle_max_unavailable`
+is counted from the reserve and cordon markers, and a host whose cordon or
+retire is vetoed cannot progress for as long as the hold lasts — which, for a
+host pinned by run after run, or a read that keeps failing, is open-ended. So a
+vetoed host that is not yet cordoned releases its reservation (and takes no new
+one), and its slot passes to the next stale host in the same tick
+(`recycle_pin_veto` in `recycle-decision.sh`). Measured 2026-12-16 before that
+rule: four pinned busy hosts kept all four slots of a pool's budget for a day
+after an apply, and every other stale host, idle ones included, read
+`skip:at-capacity`. A host already cordoned keeps its marker — its deregistered
+slots do not come back.
+
 Two failures are not failures, and the controller classifies them from gcloud's
 own error text (text no job can write):
 
