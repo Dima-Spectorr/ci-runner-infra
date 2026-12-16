@@ -1071,19 +1071,13 @@ and is alerted on), and everything else
 taken. Age and size are recorded **before** the bounds that may reject the
 snapshot, so a `too-old` verdict arrives with the number that produced it.
 
-**The git object seed** (#1859). A snapshot built with `CACHE_GIT_SEED_REPO` also
-carries the default branch's HEAD commit and its tree as one pack. A Linux host
-turns it into a read-only bare repository at `/opt/ci-git-seed` and points every
-slot at it with `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so a checkout fetches only
-what changed since the seed (measured: 129.8 MiB down to 13.5 MiB on a 25k-file
-monorepo). Git does not re-hash objects it reads from an alternate, so the host
-trusts none of the shipped bytes: it builds the repository itself and lets
-`git index-pack` recompute every object id before anything uses it. It fails open
-— any defect boots the host without the seed, never fails a job — and reports
-`ci_cache_git_seed{verdict}` (`installed`, `absent`, or the refusal; Windows says
-`unsupported`). A job running git inside its own container on the workspace must
-mount `/opt/ci-git-seed` read-only at the same path. Details:
-[docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-git-object-seed-optional-linux-pools).
+**The git object seed is retired** (#1876). Snapshots used to carry a one-commit
+pack that every slot borrowed through `GIT_ALTERNATE_OBJECT_DIRECTORIES`; a
+borrowing repository never reads an alternate's `shallow` file, so every
+depth-limited checkout failed with "Failed to traverse parents of commit <seed>"
+once main moved two commits past it. A host now drops any `git-seed/` a snapshot
+still carries. Why, and what any replacement must prove first:
+[docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-git-object-seed--retired-1876).
 
 **The action archive cache** (#1859). A snapshot built with
 `CACHE_ACTION_ARCHIVES_REPO` also carries the tarball of every action the

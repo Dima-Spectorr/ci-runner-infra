@@ -109,15 +109,6 @@
 #                     YAML scalar is a list nobody can review. Both may be set;
 #                     the entries are unioned. Set it in BOTH jobs, for the same
 #                     reason as the variable.
-#   CACHE_GIT_SEED_REPO
-#                     optional, BUILD job only. A checkout of the default branch
-#                     (usually `.`). Ships `git-seed/` — `seed.ref`, the HEAD
-#                     commit id, and `seed.pack`, that commit with its whole tree —
-#                     so a host can serve its slots' fetches from local objects
-#                     (#1859). Staged BEFORE the prepare command runs, so install
-#                     code never touches `.git` first. A host trusts none of it:
-#                     it re-derives every object id and refuses on any mismatch.
-#                     See docs/publishing-a-cache-snapshot.md.
 #   CACHE_ACTION_ARCHIVES_REPO
 #                     optional, BUILD job only. A checkout of the default branch
 #                     (usually `.`). Ships `action-archives/<owner>_<repo>/<sha>.tar.gz`
@@ -145,7 +136,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)" || exit 1
 # entry that is not on ITS list, so a name added here without being added there
 # is shipped, downloaded and discarded — bytes against the size bound for
 # nothing. Kept in the same order as the host's for diffing by eye.
-CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer action-archives git-seed terraform-plugins)
+CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer action-archives terraform-plugins)
 
 die() { printf 'publish-cache-snapshot: %s\n' "$*" >&2; exit 1; }
 log() { printf 'publish-cache-snapshot: %s\n' "$*"; }
@@ -261,11 +252,9 @@ PUBLISHING=1
 if [ "$BUILDING" = 1 ]; then
   : "${CACHE_PREPARE:?CACHE_PREPARE is required (the command that installs dependencies)}"
 fi
-# The seed is built from a checkout, and only the build job has one: set in the
-# publish job it would be silently ignored, and a seed someone configured and
-# never got is the shape of failure this layer cannot see from a host.
-[ -z "${CACHE_GIT_SEED_REPO:-}" ] || [ "$BUILDING" = 1 ] \
-  || die "CACHE_GIT_SEED_REPO belongs in the build job; the publish job only receives an archive"
+# The archives are read from a checkout, and only the build job has one: set in
+# the publish job they would be silently ignored, and a cache someone configured
+# and never got is the shape of failure this layer cannot see from a host.
 [ -z "${CACHE_ACTION_ARCHIVES_REPO:-}" ] || [ "$BUILDING" = 1 ] \
   || die "CACHE_ACTION_ARCHIVES_REPO belongs in the build job; the publish job only receives an archive"
 
@@ -498,44 +487,6 @@ archive_is_flat() { # <archive>
   [ -z "$bad" ] || die "the archive holds a member that is not a plain file or directory, or is setuid ($(safe_path "$bad")) — a host would refuse it"
 }
 
-# stage_git_seed <checkout> <dest> — the git object seed (#1859).
-#
-# Exactly two files and nothing else: `seed.ref`, the HEAD commit id, and
-# `seed.pack`, that commit with its whole tree. No config, no hooks, no refs
-# directory — a host builds its own repository around the pack and would refuse
-# a third entry, so shipping one would only make every host drop the seed.
-#
-# A depth-1 seed is enough and it must carry its commit: the commit is what a
-# host turns into a ref, and alternate refs are the `have` lines a fetch sends.
-# Measured on a 25k-file monorepo, a seed 300 commits old cut a depth-2 fetch
-# from 129.8 MiB to 13.5 MiB.
-#
-# Verified HERE the way a host verifies it — a fresh repository, the index
-# regenerated from the pack's content, a connectivity walk from the commit — so
-# a seed every host would refuse (a partial clone with no blobs, a SHA-256
-# repository) fails this run instead of silently costing every boot.
-stage_git_seed() { # <checkout> <dest>
-  local repo="$1" dest="$2" sha check
-  sha=$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}') \
-    || die "CACHE_GIT_SEED_REPO is not a git checkout with a commit at HEAD: $(safe_path "$repo")"
-  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
-    || die "CACHE_GIT_SEED_REPO's HEAD is not a 40-hex SHA-1 id — a host accepts only that"
-  mkdir -p "$dest"
-  printf '%s\n' "$sha" >"$dest/seed.ref"
-  git -C "$repo" rev-list --objects --no-walk "$sha" \
-    | git -C "$repo" pack-objects -q --stdout >"$dest/seed.pack" \
-    || die "the git seed could not be packed from $(safe_path "$repo")"
-  check=$(mktemp -d "$ARCHIVE_DIR/seedcheck.XXXXXX") || die "the git seed could not be checked"
-  if ! { git init -q --bare --template= "$check/r" \
-         && git -C "$check/r" index-pack --stdin <"$dest/seed.pack" >/dev/null \
-         && printf '%s\n' "$sha" >"$check/r/shallow" \
-         && git -C "$check/r" rev-list --objects "$sha" >/dev/null; } 2>/dev/null; then
-    die "the git seed does not hold its commit's whole tree (a partial or blobless checkout?) — every host would refuse it"
-  fi
-  rm -rf "$check"
-  log "git seed staged: $sha, $(wc -c <"$dest/seed.pack" | tr -d ' ') bytes"
-}
-
 # The action archive cache (#1859), in the runner's own layout:
 # action-archives/<owner>_<repo>/<sha>.tar.gz (actions/runner ActionManager.cs,
 # read through ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE). Fixed bounds, not knobs: a
@@ -680,14 +631,8 @@ if [ "$BUILDING" = 1 ]; then
   # the credential scan. A host warms this cache from its own jobs, which is
   # where the repeat downloads were.
 
-  # BEFORE the prepare command, so install code never runs against `.git` first.
-  # It runs as this uid and could still rewrite the staged pack afterwards; that
-  # is what the host's own re-derivation of every object id is for.
-  if [ -n "${CACHE_GIT_SEED_REPO:-}" ]; then
-    stage_git_seed "$CACHE_GIT_SEED_REPO" "$STAGE/git-seed"
-  fi
-  # Before it too: the `uses:` lines are read from the checkout, which the
-  # install could otherwise rewrite first.
+  # BEFORE the prepare command: the `uses:` lines are read from the checkout,
+  # which the install could otherwise rewrite first.
   if [ -n "${CACHE_ACTION_ARCHIVES_REPO:-}" ]; then
     stage_action_archives "$CACHE_ACTION_ARCHIVES_REPO" "$STAGE/action-archives"
   fi

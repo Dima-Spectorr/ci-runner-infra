@@ -5883,10 +5883,9 @@ function Publish-CacheTelemetry {
     if ($null -ne $script:CacheDirsHydrated) {
         Add-MetricSeries -Name 'ci_cache_dirs_hydrated' -Value $script:CacheDirsHydrated
     }
-    # The git object seed (#1859) is Linux-only; said so rather than left blank,
-    # so an empty chart never reads as "no data yet" on a Windows pool.
-    Add-MetricSeries -Name 'ci_cache_git_seed' -Value 1 -ExtraLabels @{ verdict = 'unsupported' }
-    # So is the action archive cache (#1859): the Windows runner wants .zip archives.
+    # The action archive cache (#1859) is Linux-only; said so rather than left
+    # blank, so an empty chart never reads as "no data yet" on a Windows pool.
+    # The Windows runner wants .zip archives.
     Add-MetricSeries -Name 'ci_cache_action_archives' -Value 1 -ExtraLabels @{ verdict = 'unsupported' }
 
     return (Send-MetricSeries)
