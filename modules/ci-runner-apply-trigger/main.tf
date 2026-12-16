@@ -153,7 +153,7 @@ locals {
   # what an unattended apply may destroy, with nothing merged here. Kept in
   # step with ci-runner-cache-warmer's var.gcloud_image by cloud-sdk-digest.yml
   # (scripts/ci/cloud-sdk-digest.sh).
-  cloud_sdk_image = "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:ee96387b86bf280bb162214ba5a6dbede1c8e612dc3631dabd8ecadeffc1f382"
+  cloud_sdk_image = "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:1477a359b17c345fa107f98f6bcc53ce1973e344ab0fe219defe5b8c41a118fa"
 
   guard_script_gz    = base64gzip(file("${path.module}/../../scripts/ci/tf-apply-guard.sh"))
   guard_allowed_args = join(" ", [for t in var.unattended_destroy_allowed_types : "'${t}'"])
