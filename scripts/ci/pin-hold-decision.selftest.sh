@@ -231,15 +231,67 @@ counted() { # <description> <ere> <n>
 # its verdict, so drain_decision() is never consulted for a host being recycled:
 # a veto on the drain path alone is bypassed entirely by a stale-template
 # cordon, and a cordoned host stops answering its own affinity label while the
-# run pinned to it still has jobs to place. Two call sites, no fewer -- plus the
-# third (#1596): a capacity-lost verdict asks before the reserve arm, because a
-# held slot is unregistered on purpose and is not lost capacity. And a fourth:
-# a surplus-consolidated host skips both rules above and is drained on its own
-# arm, which asks too (the consolidation pass asks with its own variables).
-counted "the veto is applied on both removal paths, the capacity-lost reserve and the consolidated drain" 'pin_hold_gate "\$host" "\$host_uri"' 4
-wired "the capacity-lost verdict is vetoed before it reserves" '^ +\*:capacity-lost\*\)$'
-wired "the recycle path is vetoed before it acts" '^ +cordon:\* \| retire:\*\)$'
+# run pinned to it still has jobs to place. Three call sites, no fewer: the
+# recycle path (ONE gate for every recycle verdict -- cordon, retire, a
+# capacity-lost reserve (#1596) and a new stale-template reserve -- routed by
+# the pure rule recycle_pin_veto()), the ordinary drain, and the drain of a
+# surplus-consolidated host, which skips both rules above (the consolidation
+# pass itself asks with its own variables).
+counted "the veto is applied on the recycle path, the drain and the consolidated drain" 'pin_hold_gate "\$host" "\$host_uri"' 3
 wired "the drain path is vetoed before it acts" 'VETOED by pin hold'
+
+# The recycle path's gate sits BETWEEN the verdict and every arm that acts on
+# it -- reserve, cordon, retire -- and a veto ends the host's tick. Asserted by
+# line order, because "the gate exists somewhere" is not the property.
+_ln() { printf '%s\n' "$ctl" | grep -nE -- "$1" | head -1 | cut -d: -f1; }
+_v=$(_ln 'verdict=\$\(recycle_decision "\$status"')
+_a=$(_ln '^ +hold_act=\$\(recycle_pin_veto "\$verdict" "\$cordoned" "\$reserved_for"\)$')
+_g=$(_ln '^ +hold=\$\(pin_hold_gate "\$host" "\$host_uri"\)$')
+_b=$(_ln '^ +hold_act=\$\(recycle_pin_veto "\$verdict" "\$cordoned" "\$reserved_for" "\$hold"\)$')
+_x=$(_ln '^ +veto\*\)$')
+_r=$(_ln '^      reserve:\*\)$')
+if [ -n "$_v" ] && [ -n "$_a" ] && [ -n "$_g" ] && [ -n "$_b" ] && [ -n "$_x" ] && [ -n "$_r" ] &&
+  [ "$_v" -lt "$_a" ] && [ "$_a" -lt "$_g" ] && [ "$_g" -lt "$_b" ] && [ "$_b" -lt "$_x" ] &&
+  [ "$_x" -lt "$_r" ]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: the recycle path is vetoed before it acts\n  lines: verdict=%s ask=%s gate=%s rule=%s veto=%s reserve-arm=%s\n' \
+    "$_v" "$_a" "$_g" "$_b" "$_x" "$_r"
+fi
+_veto_arm=$(printf '%s\n' "$ctl" | sed -n "${_x:-1},${_r:-1}p")
+wired_in() { # <description> <ere> <text>
+  if printf '%s\n' "$3" | grep -qE -- "$2"; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); printf 'FAIL: %s\n  no line matches: %s\n' "$1" "$2"
+  fi
+}
+wired_in "a recycle veto ends the host's tick" '^ +continue$' "$_veto_arm"
+wired_in "a recycle veto is an event" '^ +pin_veto_event "\$host" "\$verdict" "\$hold"$' "$_veto_arm"
+
+# And the rule routes every acting verdict to the gate, and a hold to a veto.
+# shellcheck source=/dev/null
+source "$MOD/recycle-decision.sh"
+_HOLD="hold:run=1 expiry=9999999999 live"
+for _vd in "cordon:stale-template busy=2" "retire:stale-template reg=present cordoned=0" \
+  "reserve:capacity-lost busy=1" "cordon:capacity-lost busy=1" "retire:capacity-lost reg=partial cordoned=0"; do
+  for _rf in -1 900; do
+    if [ "$(recycle_pin_veto "$_vd" 0 "$_rf")" = ask ] &&
+      [ "$(recycle_pin_veto "$_vd" 0 "$_rf" "$_HOLD")" != go ] &&
+      [ "$(recycle_pin_veto "$_vd" 1 "$_rf" "$_HOLD")" != go ]; then
+      PASS=$((PASS + 1))
+    else
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: %s (reserved_for=%s) must ask the hold and be vetoed by one\n' "$_vd" "$_rf"
+    fi
+  done
+done
+if [ "$(recycle_pin_veto "reserve:stale-template busy=2" 0 -1)" = ask ] &&
+  [ "$(recycle_pin_veto "reserve:stale-template busy=2" 0 -1 "$_HOLD")" != go ]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: a new stale-template reservation must ask the hold and be vetoed by one\n'
+fi
 
 # The veto is a veto: the rules stay pure functions of their arguments, and
 # neither gains a hold argument. If a hold were passed IN, it would have to be
@@ -544,7 +596,10 @@ counted "both gates classify the namespace 404" \
 
 # The veto reaches Cloud Logging. log() stops at this VM's own file, which is
 # why a veto that never lifted was invisible on three pools (#1384).
-counted "every veto is an event" '^ +pin_veto_event "\$host" "\$verdict" "\$hold"$' 3
+# One event per gate on the host walk: the recycle veto, the drain veto and the
+# consolidated-drain veto (which names its hold c_hold).
+counted "every veto is an event" '^ +pin_veto_event "\$host" "\$verdict" "\$(c_)?hold"$' 3
+counted "  as many as the host walk has gates" 'pin_hold_gate "\$host" "\$host_uri"' 3
 counted "no veto is left on log() alone" '^ +log "\$host: \$verdict -- VETOED' 0
 wired "the veto event is throttled per host" 'throttled_event "\$STATE_DIR/pinveto-\$host" "\$cls" "\$sev" pin-hold-veto'
 wired "an unexplained beacon read failure is a throttled event too" \
