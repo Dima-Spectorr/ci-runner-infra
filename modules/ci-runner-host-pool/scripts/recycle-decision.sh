@@ -349,6 +349,96 @@ recycle_decision() {
   return 0
 }
 
+# recycle_pin_veto <recycle_verdict> <already_cordoned> <reserved_for_seconds> \
+#                  [<hold_verdict>]
+#
+# What a live run's PIN HOLD does to a recycle verdict, as a pure function. The
+# hold itself is read by the caller (pin_hold_gate: a guest-attribute round
+# trip against a per-instance rate limit), so this is asked twice: once without
+# a hold, to learn whether the read is needed at all, and once with it.
+#
+#   recycle_verdict     : what recycle_decision() echoed for this host.
+#   already_cordoned    : 1 if THIS host is cordoned.
+#   reserved_for_seconds: as recycle_decision() takes it; -1 = no reservation.
+#   hold_verdict        : what pin_hold_gate() echoed -- "hold:..." vetoes,
+#                         anything else does not. Omitted: the question is
+#                         whether to read it.
+#
+# Echoes, without a hold:  "ask" (read the hold, then ask again) or "go".
+# Echoes, with a hold:     "go", or "veto" followed by zero or more of
+#                            release        drop this host's reservation, and
+#                                           its slot in the recycle budget
+#                            reset-partial  restart its partial clock
+#
+# WHICH VERDICTS ASK. Every cordon and retire: a cordon deregisters the idle
+# agents a pinned run is about to land on, and a retire deletes the host. Every
+# capacity-lost verdict, reserve included (#1596): a held slot reads `partial`
+# for the whole hold, so the reservation is surge bought for capacity nobody
+# lost. And a NEW stale-template reservation -- one reserved_for < 0 -- because
+# of the bug below. A reservation already running is not asked again until it
+# matures into a cordon: that keeps the reads to one per host entering the
+# recycle set, which the budget bounds, plus one per vetoed host per tick, which
+# the veto already cost.
+#
+# A VETOED RESERVATION GIVES ITS BUDGET SLOT BACK, whatever its reason. The
+# recycle budget is counted from the reserve and cordon markers on disk, and a
+# reservation whose cordon is vetoed cannot progress -- it sits at
+# `cordon:stale-template` behind the hold, and a hold is renewed by every new run
+# pinned to the host. Measured on the IntegrateIT pool 2026-12-16: four busy
+# stale hosts, each pinned with 5000-7100 s of hold left and renewing, held all
+# four slots of recycle_max_unavailable=4 for the whole day after an apply, and
+# every other stale host -- idle ones included -- read `skip:at-capacity` on
+# every tick: 43 of 47 skipped, 0 recycled. The capacity-lost arm already let
+# go of its reservation under a hold; the stale-template arm did not.
+#
+# So a held host that is not cordoned is simply not in the recycle set: its
+# reservation is released (and a new one is not taken), its slot passes to the
+# next stale host in the same tick, and it is asked again on a later tick. When
+# the hold lifts it reserves, waits register_grace and cordons like any other
+# host -- make before break is unchanged, it just starts after the hold rather
+# than before it. A CORDONED host keeps its marker: its deregistered slots do
+# not come back, so walking a cordon back into "not recycling" would strand it.
+recycle_pin_veto() {
+  local verdict="${1:-}" cordoned="${2:-0}" reserved_for="${3:--1}"
+  local have_hold=0 hold=""
+  [ "$#" -ge 4 ] && { have_hold=1; hold="$4"; }
+  case "$reserved_for" in -1) ;; '' | *[!0-9]*) reserved_for=-1 ;; esac
+
+  local asks=0
+  case "$verdict" in
+    cordon:* | retire:* | *:capacity-lost*) asks=1 ;;
+    reserve:*) [ "$reserved_for" -lt 0 ] && asks=1 ;;
+  esac
+  if [ "$asks" -eq 0 ]; then
+    echo "go"
+    return 0
+  fi
+  if [ "$have_hold" -eq 0 ]; then
+    echo "ask"
+    return 0
+  fi
+  case "$hold" in
+    hold:*) ;;
+    *)
+      echo "go"
+      return 0
+      ;;
+  esac
+
+  local out="veto"
+  if [ "$cordoned" != "1" ]; then
+    [ "$reserved_for" -ge 0 ] && out="$out release"
+    # Only for capacity-lost: a hold keeps the slot unregistered, so the clock
+    # would otherwise be past the window the moment the hold lifts and race the
+    # slot's ordinary re-registration. Not for a cordoned host -- it reads
+    # partial by construction, and a restarted clock would hold its retire a
+    # full window after the hold lifts.
+    case "$verdict" in *:capacity-lost*) out="$out reset-partial" ;; esac
+  fi
+  echo "$out"
+  return 0
+}
+
 # recycle_surge_demand <demand_jobs> <recycling_hosts> <recycling_busy> \
 #                      <max_hosts> <jobs_per_host> [<min_hosts>]
 #

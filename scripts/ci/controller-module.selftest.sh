@@ -499,7 +499,8 @@ check "the orphan reaper is bounded by it" 1 \
 check "the pinned-run rule is bounded by it" 1 \
   "$(grep -cF 'pinned_job_decision "$status" "$labels" "$RUNNER_MATCH_LABELS" "$MIG_BASE"' "$STARTUP")"
 
-# #1596: a slot a live pin hold keeps unregistered is not lost capacity. The
+# #1596: a slot a live pin hold keeps unregistered is not lost capacity, and
+# (2026-12-16) a vetoed stale-template reservation holds no budget slot. The
 # veto has to sit BETWEEN the recycle verdict and the reserve arm -- below it,
 # the reserve has already been published as surge -- and it has to release the
 # reservation and restart the partial clock, or the hold only delays the churn.
@@ -507,8 +508,12 @@ check "the pinned-run rule is bounded by it" 1 \
 # down) cannot satisfy these.
 # shellcheck disable=SC2016
 _pre_reserve=$(sed -n '/verdict=\$(recycle_decision "\$status"/,/^      reserve:\*)$/p' "$STARTUP")
-check "a capacity-lost verdict asks the pin hold before the reserve arm" 1 \
-  "$(printf '%s\n' "$_pre_reserve" | grep -cF '*:capacity-lost*)')"
+# shellcheck disable=SC2016
+check "every recycle verdict asks recycle_pin_veto before the reserve arm" 1 \
+  "$(printf '%s\n' "$_pre_reserve" | grep -cF 'hold_act=$(recycle_pin_veto "$verdict" "$cordoned" "$reserved_for")')"
+# shellcheck disable=SC2016
+check "and reads the hold only when the rule asks for it" 1 \
+  "$(printf '%s\n' "$_pre_reserve" | grep -cF 'hold_act=$(recycle_pin_veto "$verdict" "$cordoned" "$reserved_for" "$hold")')"
 # shellcheck disable=SC2016
 check "a held capacity-lost host releases its reservation" 1 \
   "$(printf '%s\n' "$_pre_reserve" | grep -cF 'rm -f "$STATE_DIR/reserve-$host"')"
@@ -518,9 +523,13 @@ check "and restarts its partial clock" 1 \
 # shellcheck disable=SC2016
 check "and gives its recycle budget back" 1 \
   "$(printf '%s\n' "$_pre_reserve" | grep -cF 'recycling=$((recycling - 1))')"
-# 2: this veto and the cordon/retire veto, both above the reserve arm.
-check "only when the gate reads a hold" 2 \
-  "$(printf '%s\n' "$_pre_reserve" | grep -cF 'hold:*)')"
+# One veto for every reason, above the reserve arm: the stale-template arm
+# releasing its reservation like capacity-lost does is what keeps four pinned
+# hosts from holding a pool's whole recycle budget (2026-12-16).
+check "one veto arm, acting on the rule's verdict" 1 \
+  "$(printf '%s\n' "$_pre_reserve" | grep -cxF '      veto*)')"
+check "the release is not limited to capacity-lost" 0 \
+  "$(printf '%s\n' "$_pre_reserve" | grep -cF '*:capacity-lost*)')"
 check "the base name is not a descriptor key" 0 \
   "$(printf '%s\n' "$descriptor" | grep -cx 'instance_base_name')"
 check "nor a column of the controller module's pools type" 0 \

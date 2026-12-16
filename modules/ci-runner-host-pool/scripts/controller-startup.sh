@@ -5878,7 +5878,7 @@ tick_pool() {
   # about. slots_known is the denominator that goes with it: without it a blind
   # tick and a fleet-wide outage produce the same pair of numbers.
   local slots_registered=0 slots_known=0
-  local host status host_tpl host_uri host_action busy idle age verdict hold tpl cordoned consolidating recycling partial_for absent_for reserved_for
+  local host status host_tpl host_uri host_action busy idle age verdict hold hold_act tpl cordoned consolidating recycling partial_for absent_for reserved_for
   local skip_reason walked=0
   local -A skip_tally=()
 
@@ -6241,72 +6241,52 @@ tick_pool() {
       "$age" "$REGISTER_GRACE" "$recycling" "$RECYCLE_MAX_UNAVAILABLE" "$cordoned" \
       "$partial_for" "$reserved_for")
 
-    # A SLOT A LIVE RUN HOLDS IS NOT LOST CAPACITY (#1596). A pinned run's hold
-    # stops its slot re-registering for up to the hold's TTL -- "not registering
-    # -- a live run's hold reserves this slot" -- so the host reads `partial` for
-    # the whole hold, and every arm of capacity-lost fires on a slot that is
-    # exactly where its owner left it. The cordon and the retire were already
-    # vetoed below; the reserve was not, and a reserve that cannot progress to a
-    # cordon stays surge demand for the life of the hold. Measured on the
-    # IntegrateIT pool 2026-10-15: ~30 hosts a day replaced, and the MIG held at
-    # max_hosts + recycle_max_unavailable (24 of 20) because the ONLY_UP
+    # THE PIN HOLD VETO, first half -- the rule is recycle_pin_veto() in
+    # recycle-decision.sh; this is its I/O. A cordon is not "less than" a
+    # delete here: it deregisters the host's idle agents, and a cordoned host
+    # stops answering its own affinity label while the run pinned to it still
+    # has jobs to place. A hold wired only into the drain path would be
+    # bypassed entirely by a recycle.
+    #
+    # A SLOT A LIVE RUN HOLDS IS NOT LOST CAPACITY (#1596): a held slot reads
+    # `partial` for the whole hold, so every capacity-lost verdict asks too.
+    # Measured on the IntegrateIT pool 2026-10-15: ~30 hosts a day replaced, and
+    # the MIG held at max_hosts + recycle_max_unavailable because the ONLY_UP
     # autoscaler kept every replacement it was asked for.
     #
-    # So every capacity-lost verdict asks the hold first. A held host releases
-    # its reservation the way the skip arm does, and its partial clock restarts
-    # -- otherwise the hold's whole TTL is already past the window the moment
-    # it lifts, and the slot's ordinary re-registration races a cordon. The
-    # stale-template arm is untouched: a held host on an old template still
-    # reserves its replacement, as designed.
-    case "$verdict" in
-      *:capacity-lost*)
-        hold=$(pin_hold_gate "$host" "$host_uri")
-        case "$hold" in
-          hold:*)
-            pin_veto_event "$host" "$verdict" "$hold"
-            PIN_HELD=$((PIN_HELD + 1))
-            # Not for a cordoned host: it reads partial by construction, and a
-            # restarted clock would hold its retire a full window after the
-            # hold lifts.
-            if [ "$cordoned" -eq 0 ]; then
-              rm -f "$STATE_DIR/partial-$host"
+    # A VETOED RESERVATION GIVES ITS BUDGET SLOT BACK, whatever its reason.
+    # Until it did, a stale-template reservation whose cordon was vetoed kept
+    # its marker, and the budget is counted from the markers: measured
+    # 2026-12-16, four pinned busy hosts held recycle_max_unavailable=4 for a
+    # day and every other stale host read skip:at-capacity. Released here, the
+    # slot passes to the next host in this same walk.
+    hold=""
+    hold_act=$(recycle_pin_veto "$verdict" "$cordoned" "$reserved_for")
+    if [ "$hold_act" = "ask" ]; then
+      hold=$(pin_hold_gate "$host" "$host_uri")
+      hold_act=$(recycle_pin_veto "$verdict" "$cordoned" "$reserved_for" "$hold")
+    fi
+    case "$hold_act" in
+      veto*)
+        # An event, not a bare log(): log() reaches this VM's file and
+        # journald only, so a veto that never lifts was invisible (#1384).
+        pin_veto_event "$host" "$verdict" "$hold"
+        PIN_HELD=$((PIN_HELD + 1))
+        case " $hold_act " in
+          *" reset-partial "*) rm -f "$STATE_DIR/partial-$host" ;;
+        esac
+        case " $hold_act " in
+          *" release "*)
+            rm -f "$STATE_DIR/reserve-$host"
+            recycling=$((recycling - 1))
+            if [ "$in_set" -eq 1 ]; then
+              recycle_hosts=$((recycle_hosts - 1))
+              recycle_busy=$((recycle_busy - busy))
             fi
-            if [ "$reserved_for" -ge 0 ] && [ "$cordoned" -eq 0 ]; then
-              rm -f "$STATE_DIR/reserve-$host"
-              recycling=$((recycling - 1))
-              if [ "$in_set" -eq 1 ]; then
-                recycle_hosts=$((recycle_hosts - 1))
-                recycle_busy=$((recycle_busy - busy))
-              fi
-            fi
-            continue
+            event INFO drain-decision "$host" "$host: reservation released: $verdict vetoed by pin hold" verdict="$verdict"
             ;;
         esac
-        ;;
-    esac
-
-    # THE PIN HOLD VETO, first half. A cordon is not "less than" a delete here:
-    # it deregisters the host's idle agents, and a cordoned host stops answering
-    # its own affinity label while the run pinned to it still has jobs to place.
-    # A hold wired only into the drain path would be bypassed entirely by a
-    # stale-template recycle.
-    #
-    # A `reserve:` verdict is deliberately NOT vetoed: reserving deregisters
-    # nothing and deletes nothing, so the pinned run keeps its host either way,
-    # and letting the reservation proceed means the replacement is already
-    # bought by the time the hold lifts and the cordon is allowed through.
-    case "$verdict" in
-      cordon:* | retire:*)
-        hold=$(pin_hold_gate "$host" "$host_uri")
-        case "$hold" in
-          hold:*)
-            # An event, not a bare log(): log() reaches this VM's file and
-            # journald only, so a veto that never lifts was invisible (#1384).
-            pin_veto_event "$host" "$verdict" "$hold"
-            PIN_HELD=$((PIN_HELD + 1))
-            continue
-            ;;
-        esac
+        continue
         ;;
     esac
 

@@ -288,6 +288,200 @@ else
     "$_floor" "$_sweep_timeout" "$_sweep_interval"
 fi
 
+# --- a pin hold vetoes the recycle, and gives its budget slot back --------------
+# recycle_pin_veto() is what a live run's pin hold does to a verdict. The hold
+# is a guest-attribute read against a per-instance rate limit, so the first
+# question is whether to read it at all.
+pv() { # <want> <desc> <args...>
+  local want="$1" desc="$2" got
+  shift 2
+  got=$(recycle_pin_veto "$@")
+  if [ "$got" = "$want" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  args: %s\n  want: %s\n  got:  %s\n' "$desc" "$*" "$want" "$got"
+  fi
+}
+HELD="hold:run=42 expiry=1999999999 live label remaining=6000s"
+FREE="free:no-hold"
+# args: verdict cordoned reserved_for [hold]
+pv go "a skip never reads the hold" "skip:at-capacity in-flight=4>=max=4" 0 -1
+pv go "a reservation already running is not re-read every tick" \
+  "reserve:stale-template busy=2 reserved_for=100s<600s" 0 100
+pv ask "a NEW stale-template reservation reads the hold first" \
+  "reserve:stale-template busy=2 reserved_for=-1s<600s" 0 -1
+pv ask "a cordon reads the hold" "cordon:stale-template busy=2" 0 900
+pv ask "a retire reads the hold" "retire:stale-template reg=present cordoned=0" 0 -1
+pv ask "a running capacity-lost reservation still reads it every tick (#1596)" \
+  "reserve:capacity-lost busy=1 reserved_for=100s<600s" 0 100
+pv go "a free host proceeds" "cordon:stale-template busy=2" 0 900 "$FREE"
+pv go "an empty hold verdict is not a hold" "cordon:stale-template busy=2" 0 900 ""
+# THE BUG (2026-12-16): the cordon of a reserved stale host was vetoed and the
+# reservation kept, so four pinned hosts held the whole budget for a day.
+pv "veto release" "a vetoed stale-template cordon releases its reservation" \
+  "cordon:stale-template busy=2" 0 9999 "$HELD"
+pv "veto release" "a vetoed retire of a reserved host releases it too" \
+  "retire:stale-template reg=present cordoned=0" 0 9999 "$HELD"
+pv "veto" "a held host is not newly reserved, and has nothing to release" \
+  "reserve:stale-template busy=2 reserved_for=-1s<600s" 0 -1 "$HELD"
+pv "veto" "an unreadable hold is a hold, and still takes no new reservation" \
+  "reserve:stale-template busy=2 reserved_for=-1s<600s" 0 -1 "hold:run= expiry=0 no-zone"
+pv "veto" "a CORDONED held host keeps its marker: its slots do not come back" \
+  "cordon:stale-template busy=2" 1 -1 "$HELD"
+pv "veto release reset-partial" "a held capacity-lost reservation: release + clock restart (#1596)" \
+  "reserve:capacity-lost busy=1 reserved_for=100s<600s" 0 100 "$HELD"
+pv "veto reset-partial" "a held capacity-lost host with no reservation restarts its clock" \
+  "reserve:capacity-lost busy=1 reserved_for=-1s<600s" 0 -1 "$HELD"
+pv "veto" "a cordoned capacity-lost host keeps its partial clock" \
+  "cordon:capacity-lost busy=1" 1 -1 "$HELD"
+pv "veto release" "a reservation exactly register_grace old is still a reservation" \
+  "cordon:stale-template busy=2" 0 600 "$HELD"
+pv "veto" "a garbage reserved_for is no reservation" \
+  "cordon:stale-template busy=2" 0 abc "$HELD"
+
+# THE TICK, end to end. The two pure rules walked the way the controller walks
+# them: the budget counted from the markers at the start of the tick, a new
+# reservation / cordon / retire adding one, a released reservation giving one
+# back. Every host is RUNNING, stale, registered and old enough; what varies is
+# busy, the hold, and the marker each host starts the tick with.
+#
+#   host spec: <name>:<busy>:<held 0|1>:<reserved_for|-1>:<cordoned 0|1>
+SIM_MAX=4
+SIM_GRACE=600
+declare -A SIM_BUSY=() SIM_HELD=() SIM_RES=() SIM_CORD=() SIM_GONE=()
+SIM_ORDER=()
+sim_load() {
+  SIM_BUSY=() SIM_HELD=() SIM_RES=() SIM_CORD=() SIM_GONE=() SIM_ORDER=()
+  local spec n b h r c
+  for spec in "$@"; do
+    IFS=: read -r n b h r c <<<"$spec"
+    SIM_ORDER+=("$n")
+    SIM_BUSY[$n]=$b SIM_HELD[$n]=$h SIM_RES[$n]=$r SIM_CORD[$n]=$c
+  done
+}
+# sim_tick: one walk over SIM_ORDER; every surviving reservation then ages one
+# register_grace, so a reservation taken this tick is mature on the next.
+sim_tick() {
+  local n v act hold in_flight=0
+  for n in "${SIM_ORDER[@]}"; do
+    [ -z "${SIM_GONE[$n]:-}" ] || continue
+    if [ "${SIM_CORD[$n]}" = 1 ] || [ "${SIM_RES[$n]}" -ge 0 ]; then
+      in_flight=$((in_flight + 1))
+    fi
+  done
+  for n in "${SIM_ORDER[@]}"; do
+    [ -z "${SIM_GONE[$n]:-}" ] || continue
+    v=$(recycle_decision RUNNING stale "${SIM_BUSY[$n]}" present 99999 "$SIM_GRACE" \
+      "$in_flight" "$SIM_MAX" "${SIM_CORD[$n]}" 0 "${SIM_RES[$n]}")
+    act=$(recycle_pin_veto "$v" "${SIM_CORD[$n]}" "${SIM_RES[$n]}")
+    if [ "$act" = ask ]; then
+      hold="$FREE"
+      [ "${SIM_HELD[$n]}" = 1 ] && hold="$HELD"
+      act=$(recycle_pin_veto "$v" "${SIM_CORD[$n]}" "${SIM_RES[$n]}" "$hold")
+    fi
+    case "$act" in
+      veto*)
+        case " $act " in
+          *" release "*) SIM_RES[$n]=-1; in_flight=$((in_flight - 1)) ;;
+        esac
+        continue
+        ;;
+    esac
+    case "$v" in
+      reserve:*)
+        if [ "${SIM_RES[$n]}" -lt 0 ]; then SIM_RES[$n]=0; in_flight=$((in_flight + 1)); fi ;;
+      cordon:*)
+        if [ "${SIM_CORD[$n]}" != 1 ] && [ "${SIM_RES[$n]}" -lt 0 ]; then in_flight=$((in_flight + 1)); fi
+        SIM_CORD[$n]=1 SIM_RES[$n]=-1 ;;
+      retire:*)
+        if [ "${SIM_CORD[$n]}" != 1 ] && [ "${SIM_RES[$n]}" -lt 0 ]; then in_flight=$((in_flight + 1)); fi
+        SIM_GONE[$n]=1 ;;
+    esac
+  done
+  for n in "${SIM_ORDER[@]}"; do
+    [ "${SIM_RES[$n]}" -ge 0 ] && SIM_RES[$n]=$((SIM_RES[$n] + SIM_GRACE))
+  done
+  return 0
+}
+sim_retired() {
+  local n c=0
+  for n in "${SIM_ORDER[@]}"; do [ -n "${SIM_GONE[$n]:-}" ] && c=$((c + 1)); done
+  echo "$c"
+}
+sim_markers() { # hosts still holding a budget slot (reserved or cordoned)
+  local n c=0
+  for n in "${SIM_ORDER[@]}"; do
+    [ -z "${SIM_GONE[$n]:-}" ] || continue
+    if [ "${SIM_CORD[$n]}" = 1 ] || [ "${SIM_RES[$n]}" -ge 0 ]; then c=$((c + 1)); fi
+  done
+  echo "$c"
+}
+sim_eq() { # <desc> <want> <got>
+  if [ "$2" = "$3" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3"
+  fi
+}
+PINNED=(p1:2:1:9999:0 p2:3:1:9999:0 p3:1:1:9999:0 p4:2:1:9999:0)
+IDLE=(i1:0:0:-1:0 i2:0:0:-1:0 i3:0:0:-1:0 i4:0:0:-1:0 i5:0:0:-1:0 i6:0:0:-1:0)
+
+# The live case, pinned hosts first in the walk: each releases as it is vetoed,
+# so the idle hosts behind them are recycled in the SAME tick, up to the budget.
+sim_load "${PINNED[@]}" "${IDLE[@]}"
+sim_tick
+sim_eq "4 pin-vetoed + 6 idle stale, pinned first: idle retired up to the budget in one tick" \
+  4 "$(sim_retired)"
+sim_eq "  and no vetoed host is left holding a slot" 0 "$(sim_markers)"
+sim_eq "  the pinned hosts are still there, un-cordoned" "0 0 0 0" \
+  "${SIM_CORD[p1]} ${SIM_CORD[p2]} ${SIM_CORD[p3]} ${SIM_CORD[p4]}"
+sim_tick
+sim_eq "  the next tick retires the remaining idle hosts" 6 "$(sim_retired)"
+sim_eq "  and still reserves nothing for a held host" 0 "$(sim_markers)"
+
+# Pinned hosts LAST: the idle ones read at-capacity on the tick the pinned
+# reservations are released -- and are recycled on the next, from a budget the
+# vetoed hosts no longer occupy.
+sim_load "${IDLE[@]}" "${PINNED[@]}"
+sim_tick
+sim_eq "pinned last: the release tick frees every slot a vetoed reservation held" \
+  0 "$(sim_markers)"
+sim_tick
+sim_eq "  and the next tick retires idle hosts up to the budget" 4 "$(sim_retired)"
+
+# A vetoed reservation does not hold a budget slot: one pinned host and one busy
+# unpinned host, budget 1. Before the fix the pinned host's reservation kept the
+# only slot for as long as its hold was renewed, and the other host never moved.
+SIM_MAX=1
+sim_load p1:2:1:9999:0 b1:2:0:-1:0
+sim_tick
+sim_eq "budget 1: the vetoed reservation gives its slot to the next busy stale host" \
+  "-1 600" "${SIM_RES[p1]} ${SIM_RES[b1]}"
+sim_tick
+sim_eq "  which cordons on schedule (make before break unchanged)" 1 "${SIM_CORD[b1]}"
+sim_eq "  while the held host stays un-cordoned and un-reserved" "0 -1" \
+  "${SIM_CORD[p1]} ${SIM_RES[p1]}"
+# The hold lifts and the other host is gone: the held host is asked again and
+# recycles like any other -- reserve first, cordon a register_grace later.
+SIM_HELD[p1]=0
+SIM_GONE[b1]=1
+sim_tick
+sim_eq "a host whose hold lifted reserves first, never cordons on the spot" \
+  "0 600" "${SIM_CORD[p1]} ${SIM_RES[p1]}"
+sim_tick
+sim_eq "  and cordons once the reservation is register_grace old" 1 "${SIM_CORD[p1]}"
+
+# What did NOT change: an unheld reserved host cordons and keeps its slot, and a
+# CORDONED held host keeps its slot -- its deregistered slots do not come back.
+SIM_MAX=4
+sim_load f1:2:0:9999:0 c1:2:1:-1:1 "${IDLE[@]}"
+sim_tick
+sim_eq "an unheld mature reservation cordons and keeps its budget slot" 1 "${SIM_CORD[f1]}"
+sim_eq "  a cordoned held host keeps its marker" 1 "${SIM_CORD[c1]}"
+sim_eq "  so 2 slots stay in flight and only 2 idle hosts retire" 2 "$(sim_retired)"
+
 # --- the surge: what the autoscaler is told while hosts are replaced ------------
 # args: demand recycling_hosts recycling_busy max_hosts jobs_per_host
 # The autoscaler buys ceil(published / jobs_per_host) hosts, ceiling
