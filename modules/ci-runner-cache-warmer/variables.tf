@@ -371,7 +371,7 @@ variable "cache_scan_allow_file" {
 variable "gcloud_image" {
   description = "Image the publishing and staging steps run in, pinned by @sha256 digest (#1614). Kept in step with ci-runner-apply-trigger's local.cloud_sdk_image by cloud-sdk-digest.yml."
   type        = string
-  default     = "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:ee96387b86bf280bb162214ba5a6dbede1c8e612dc3631dabd8ecadeffc1f382"
+  default     = "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:1477a359b17c345fa107f98f6bcc53ce1973e344ab0fe219defe5b8c41a118fa"
 
   validation {
     condition     = can(regex("^[^[:space:]\"'$`\\\\]+@sha256:[0-9a-f]{64}$", var.gcloud_image))
