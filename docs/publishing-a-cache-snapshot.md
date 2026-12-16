@@ -202,60 +202,51 @@ not masked in logs, and a credential that the install writes into the cache is a
 credential published to every host in the pool. The script scans for both, and
 that scan is a floor, not a guarantee.
 
-## The git object seed (optional, Linux pools)
+## The git object seed — retired (#1876)
 
-Add `CACHE_GIT_SEED_REPO: .` to the **build** job's `Build the snapshot` env (the
-script refuses it in the publish job, which has no checkout). The snapshot then
-carries `git-seed/` with exactly two files: `seed.ref`, the default branch's HEAD
-commit id, and `seed.pack`, that commit with its whole tree. A depth-1 checkout —
-what `actions/checkout` leaves — is enough; a blobless or partial one is refused
-by the build, because every host would refuse it too. It is staged **before**
-`CACHE_PREPARE` runs, so install code never touches `.git` first.
+Snapshots used to carry `git-seed/` (`CACHE_GIT_SEED_REPO`, #1859): the default
+branch's HEAD commit and its tree as ONE pack, which a host turned into
+`/opt/ci-git-seed` and lent to every slot through
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`. It was removed because **a shallow object
+store cannot be lent as an alternate.** A borrowing repository never reads the
+alternate's `shallow` file. `actions/checkout` creates a fresh repository and
+runs `git fetch --depth=1`, and that fetch's connectivity check takes the
+alternate's refs as tips it may stop at, walks the seed commit's parents — which
+are not there — and fails:
 
-On boot a host builds `/opt/ci-git-seed` from it — a fresh, root-owned, read-only
-bare repository with `main` at the seed commit — and every slot's runner gets
-`GIT_ALTERNATE_OBJECT_DIRECTORIES=/opt/ci-git-seed/objects`. A checkout then
-advertises the seed as `have`s and receives only what changed since: measured on
-a 25k-file monorepo, a depth-2 fetch fell from 129.8 MiB to 13.5 MiB with a seed
-300 commits old. The seed ships in the nightly snapshot, so it is never more than
-a day or so behind, and hosts pick it up as they recycle.
+```
+error: Could not read <seed parent>
+fatal: Failed to traverse parents of commit <seed>
+error: remote did not send all necessary objects
+```
 
-**Why the host trusts none of it.** Git checks object ids when it *receives* a
-pack, but it does **not** re-hash objects it reads from an alternate. A forged
-pack or index would serve wrong content under a right name to every job on the
-host — and the credential content scan cannot see inside a pack at all (it is
-zlib). So only the pack's bytes cross over. The host:
+That is every checkout on the host once the default branch is two or more
+commits past the seed, which a nightly seed is within minutes. Reproduced with
+git 2.43 and 2.55. `core.alternateRefsCommand=true` avoids the failure but then
+saves nothing, because tree ids are not honoured as `have`s either. So a shallow
+seed has no safe value; the original self-test passed only because it fetched the
+seed's direct child at `--depth=2`, which put the seed inside the fetched history.
 
-- refuses unless `git-seed/` holds exactly those two regular files and the ref is
-  40 lowercase hex;
-- builds the repository itself, with an empty template (no shipped config or
-  hook can exist), and runs `git index-pack`, which **recomputes every object id
-  from content** and regenerates the index;
-- marks the repository shallow at the seed commit, points `main` at it, and walks
-  the commit's whole tree through the recomputed ids;
-- seals it `root:root`, `go-w`, and adds it to the system `safe.directory` (slots
-  run as their own users).
+What remains:
 
-**It fails open.** Any doubt removes the repository and the host boots without
-it; slots fetch exactly as they did before. One log line names the reason, and
-the `ci_cache_git_seed` series carries it as its `verdict` label: `installed`,
-`absent` (no seed in the snapshot), or the refusal (`wrong-entries`, `bad-ref`,
-`bad-pack`, `ref-not-in-pack`, `incomplete-tree`, ...). Windows hosts report
-`unsupported`. The shipped copy is deleted from the cache master either way and
-is never copied into a slot's writable cache. A host rebooted onto a snapshot it
-already hydrated has no seed until the next one.
+- The publisher no longer stages a seed; `CACHE_GIT_SEED_REPO` has no effect and
+  can be removed from a workflow.
+- A host's `CACHE_DIRS` no longer lists `git-seed`, so a snapshot that still
+  carries one has it dropped with the staging tree: it never reaches the cache
+  master, no `/opt/ci-git-seed` is built, and no slot gets
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`. `scripts/ci/git-seed-retired.selftest.sh`
+  proves that on the real move loop, and fails if any of it comes back.
+- The `ci_cache_git_seed` series is gone.
 
-**Containers.** The variable reaches every step on the runner, including the
-merge lane's merged-result check, which mounts each listed directory read-only.
-A job that runs git **inside its own container** against the workspace must do
-the same — mount `/opt/ci-git-seed` read-only at the same path and pass the
-variable through — or git inside the container will find objects missing that
-the runner-side checkout borrowed.
+**Before reintroducing anything like it**, the borrower must know where the
+seed's history stops — a seed with full history, or a borrowing repository that
+records the boundary itself — and the self-test must fetch a commit many commits
+past the seed at `--depth=1`, which is what a real checkout does.
 
 ## The action archive cache (optional, Linux pools)
 
 Add `CACHE_ACTION_ARCHIVES_REPO: .` to the **build** job's `Build the snapshot`
-env (refused in the publish job, like the seed). The build then reads every
+env (refused in the publish job, which has no checkout). The build then reads every
 `uses: <owner>/<repo>[/path]@<40-hex sha>` in the checkout's `.github/workflows`
 and `.github/actions`, follows pinned composite actions and reusable workflows
 three levels deep, downloads each action's tarball anonymously from the GitHub

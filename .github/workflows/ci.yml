@@ -724,12 +724,12 @@ jobs:
       - name: dependency cache self-test
         run: bash scripts/ci/shared-cache.selftest.sh
 
-      # The git object seed (#1859) ships in the same snapshot and fails the same
-      # silent way — a refused or missing seed only makes checkouts slower — but
-      # its failure that matters is the opposite one: a seed accepted without the
-      # host recomputing every object id, which git never does for an alternate.
-      - name: git object seed self-test
-        run: bash scripts/ci/git-seed.selftest.sh
+      # The git object seed (#1859) is retired (#1876): a shallow store lent as
+      # an alternate failed every depth-1 checkout. This proves why, that a
+      # snapshot still carrying git-seed/ never reaches a slot, and that no part
+      # of it comes back.
+      - name: git object seed retirement self-test
+        run: bash scripts/ci/git-seed-retired.selftest.sh
 
       # The action archive cache (#1859) ships in the same snapshot. Its failure
       # that matters is an archive accepted outside the runner's exact layout, or
