@@ -103,7 +103,7 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.3.2"
+SELECTOR_VERSION = "1.3.3"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -1738,7 +1738,7 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
         all_routes |= set(pages.values())
         if e["framework"] == "map":
             # A page two map entries name renders on every one of their routes,
-            # and is never cut.
+            # and reaches them all.
             pairs = [(glob_re(m.split("=", 1)[0]), m.split("=", 1)[1]) for m in e.get("map") or []]
             for f in pages:
                 got = [r for g, r in pairs if g.match(f[len(app) + 1:] if app else f)]
@@ -1759,12 +1759,13 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
     # and imports most of the pages. Anything else - a guard rendering login
     # and forbidden, a barrel, a page embedding pages, a router whose imports
     # the graph cannot see - cuts nothing, and the walk stays wide. A page two
-    # map entries name is never cut; other frameworks are not cut at all.
+    # map entries name reaches every one of its routes, so its router edge is
+    # cut like any other; other frameworks are not cut at all.
     route_files, shell_files = set(), set()
     for app, pages, _, shell, _, _, nested in per_app:
         if not nested:
             continue
-        cuttable = set(pages) - set(multi.get(app, {}))
+        cuttable = set(pages)
         hits = Counter(i for _, i in {(p, i) for p in pages for i, _ in walk.importers.get(p, ())
                                       if i.startswith(app + "/") and not is_test(i)})
         top = max(hits.values(), default=0)

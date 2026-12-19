@@ -768,7 +768,8 @@ def impact_cases(root):
     e2e_is("routes (map): a page on two routes reaches both", rec, "routes",
            routes=["/me", "/people/:id"], specs=["e2e-admin/me.spec.ts", "e2e-admin/people.spec.ts"])
     rec = scenario(root, {"apps/admin/src/pages/Profile.tsx": "export default () => 'me2';\n"}, config=".github/map.yml")
-    e2e_is("routes (map): a page two map entries name is never cut from the router: @smoke", rec, "smoke")
+    e2e_is("routes (map): a page the router mounts on two routes reaches both, not the shell", rec, "routes",
+           routes=["/me", "/people/:id"], specs=["e2e-admin/me.spec.ts", "e2e-admin/people.spec.ts"])
     rec = scenario(root, {"apps/admin/src/pages/People.tsx": "export default () => 'people2';\n"}, config=".github/map.yml")
     e2e_is("routes (map): a parent page reaches a child route named by another page's second entry", rec, "routes",
            routes=["/people", "/people/:id"], specs=["e2e-admin/people-list.spec.ts", "e2e-admin/people.spec.ts"])

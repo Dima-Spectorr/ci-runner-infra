@@ -216,7 +216,7 @@ routes:
     #   a mapped page also reaches the routes nested under its path (it may render their <Outlet>)
     #   the edge from a page into the router is not walked - only when the one non-test file importing
     #   the most pages is a `shell` file, no page, and imports most pages; else nothing is cut;
-    #   a page two map entries name reaches all its routes and is never cut;
+    #   a page two map entries name (one entry per route) reaches all of its routes;
     #   a splat parent ("/admin/*") reaches its descendant routes
 diffCoverage:                  # read by diff-coverage.py after T1's tests
   waivers: ["apps/web/src/legacy/**|#123|2027-01-31"]   # <glob>|<issue>|<expiry>
