@@ -114,6 +114,12 @@ check("t1-miss: a whole-package target of ANOTHER package",
       sm.classify(T, rec("targets", [{"tool": "vitest", "package": "apps/web", "files": []}])), "t1-miss")
 check("t1-miss: package selected, this file not",
       sm.classify(T, rec("targets", [{"tool": "vitest", "package": "apps/api", "files": ["src/other.test.ts"]}])), "t1-miss")
+_deferred = rec("targets", [{"tool": "vitest", "package": "apps/api", "files": ["src/other.test.ts"]}])
+_deferred["t2_whole_packages"] = [{"tool": "vitest", "package": "apps/api", "reason": "db: unresolved"}]
+check("t2: a package the selector handed whole to T2 (#1904) is T2's, not a T1 miss",
+      sm.classify(T, _deferred), "t2")
+_deferred["t2_whole_packages"] = [{"tool": "vitest", "package": "apps/web", "reason": "db: unresolved"}]
+check("t1-miss: ANOTHER package handed to T2 does not cover this one", sm.classify(T, _deferred), "t1-miss")
 check("hit: go package directory, test reported as the directory",
       sm.classify("pkg/a", rec("targets", [{"tool": "go", "package": ".", "files": ["./pkg/a"]}])), "hit")
 check("hit: go package directory, test reported as its file",

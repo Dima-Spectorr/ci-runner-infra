@@ -227,9 +227,14 @@ def ts_cases(root):
            rec, "targets", must=[A + "routes/users.test.ts"], must_not=[A + "app.test.ts"])
 
     rec = select(root, [A + "fixtures/orphan.yaml"])
-    check("TS: a file nothing names widens to its whole package, never to nothing",
+    check("TS: a file nothing names widens to its whole package, never to nothing - handed to T2 (#1904)",
           rec["verdict"] == "targets" and
-          {"tool": "vitest", "package": "apps/api", "files": []} in rec["targets"], rec)
+          {"tool": "vitest", "package": "apps/api", "reason": A + "fixtures/orphan.yaml: no reader found"}
+          in rec["t2_whole_packages"] and not any(not t["files"] for t in rec["targets"]), rec)
+    rec = select(root, [A + "fixtures/orphan.yaml"], closure=True)
+    check("TS: ... and the closure walk (T2's selection) runs that package whole",
+          {"tool": "vitest", "package": "apps/api", "files": []} in rec["targets"]
+          and rec["t2_whole_packages"] == [], rec)
 
     rec = select(root, [A + "__snapshots__/app.test.ts.snap"])
     expect("TS: a snapshot selects the test that owns it", rec, "targets", must=[A + "app.test.ts"])
@@ -642,7 +647,10 @@ def e2e_is(desc, rec, mode, routes=None, specs=None):
 
 
 def whole(rec, pkg):
-    return any(t["package"] == pkg and not t["files"] for t in rec["targets"])
+    """Widened to the whole package: handed to T2 (#1904), never a whole T1
+    target - T1 keeps only the files it selected in that package by name."""
+    return (any(d["package"] == pkg for d in rec["t2_whole_packages"])
+            and not any(t["package"] == pkg and not t["files"] for t in rec["targets"]))
 
 
 def impact_cases(root):
@@ -694,6 +702,47 @@ def impact_cases(root):
                           "LANGUAGE plpgsql;\n"})
     check("db: a function running dynamic SQL names no table: the owning package whole",
           rec["verdict"] == "targets" and whole(rec, "packages/db"), rec)
+
+    # --- #1904: DO blocks, roles, schema/function privileges, the T2 hand-off
+    rls = [A + "orders.rls.test.ts", A + "users.rls.test.ts", A + "items.rls.test.ts"]
+    rec = scenario(root, {"packages/db/migrations/0002_role.sql":
+                          "DO $$ BEGIN CREATE ROLE r NOLOGIN; "
+                          "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;\n"})
+    expect("db: a role made in a DO block resolves: the migration test and every security test, nothing else",
+           rec, "targets", must=["packages/db/src/migrate.test.ts"] + rls,
+           must_not=[A + "users.test.ts", A + "orders-note.test.ts", "packages/db/src/items.test.ts"])
+    check("db: ... with nothing unresolved and no package whole",
+          rec["impact"]["db"]["unresolved"] == [] and rec["impact"]["db"]["whole_packages"] == []
+          and rec["t2_whole_packages"] == [] and rec["impact"]["db"]["privileges"] is True, rec)
+
+    rec = scenario(root, {"packages/db/migrations/0002_fn.sql":
+                          "CREATE OR REPLACE FUNCTION order_sum(i int) RETURNS int LANGUAGE sql STABLE AS $fn$\n"
+                          "  SELECT total FROM orders WHERE id = i\n$fn$;\n",
+                          A + "sum.ts": "export const qSum = 'select order_sum($1)';\n",
+                          A + "sum.test.ts": "import { qSum } from './sum';\ntest('s', () => qSum);\n"})
+    expect("db: a non-dynamic LANGUAGE sql function resolves to the code naming it and its tables' readers",
+           rec, "targets", must=[A + "sum.test.ts", A + "orders-note.test.ts"], must_not=[A + "users.test.ts"])
+    check("db: ... recorded as the function's name, no package whole",
+          {"table": "order_sum", "column": "*"} in rec["impact"]["db"]["objects"]
+          and rec["t2_whole_packages"] == [], rec)
+
+    dyn = {"packages/db/migrations/0002_dyn.sql":
+           "DO $$ BEGIN EXECUTE format('GRANT SELECT ON %I TO r', 'orders'); END $$;\n"}
+    rec = scenario(root, dyn)
+    check("db: a DO block running EXECUTE format(...) stays unresolved",
+          any("dynamic SQL" in u for u in rec["impact"]["db"]["unresolved"]), rec)
+    check("db: ... its package is handed WHOLE to T2, not run whole in T1",
+          rec["verdict"] == "targets" and whole(rec, "packages/db")
+          and rec["t2_whole_packages"][0]["reason"].startswith("db: unresolved: "), rec)
+    check("db: ... T1 keeps the migration test in that package, never the rest of it",
+          {"tool": "vitest", "package": "packages/db", "files": ["src/migrate.test.ts"]} in rec["targets"]
+          and "packages/db/src/items.test.ts" not in selected(rec), rec)
+    expect("db: ... and every security test stays in T1", rec, "targets", must=rls)
+    check("db: ... the reason says where the package runs", "whole in T2, not T1: packages/db" in rec["reason"], rec)
+    rec = scenario(root, dyn, closure=True)
+    check("db: the closure walk (T2's selection) runs the deferred package whole",
+          {"tool": "vitest", "package": "packages/db", "files": []} in rec["targets"]
+          and rec["t2_whole_packages"] == [], rec)
 
     rec = scenario(root, {"packages/db/migrations/0002_age.sql": "ALTER TABLE users ADD COLUMN age int;\n"})
     check("db: a table declared shared runs its owning package whole and every reader of the table",
@@ -864,6 +913,86 @@ def impact_cases(root):
     git(root, "checkout", "-q", "base")
 
 
+# The statements of the first consumer's migration that ran a whole package in
+# T1 (#1904; its header comment trimmed): three DO blocks (one an EXECUTE of a
+# literal), a SECURITY DEFINER LANGUAGE sql function, a role and its grants.
+MIGRATION_3152 = (
+    'BEGIN;\n'
+    "SET LOCAL lock_timeout = '5s';\n"
+    '\n'
+    'ALTER TABLE replication_onboarding.enrolled_files\n'
+    '  ADD COLUMN IF NOT EXISTS running_holder_revision text;\n'
+    '\n'
+    'DO $$\n'
+    'BEGIN\n'
+    "  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) 'service') THEN\n"
+    "    EXECUTE 'GRANT UPDATE (running_holder_revision) ON replication_onboarding.enrolled_files TO service';\n"
+    '  END IF;\n'
+    'END;\n'
+    '$$;\n'
+    '\n'
+    'COMMENT ON COLUMN replication_onboarding.enrolled_files.running_holder_revision IS\n'
+    "  'The serving revision of the process whose running hold covers this file, set with running_holder_pid; NULL = unknown or off Cloud Run. Read by revision_holds_long_steps().';\n"
+    '\n'
+    'CREATE OR REPLACE FUNCTION replication_onboarding.revision_holds_long_steps(rev text)\n'
+    'RETURNS boolean\n'
+    'LANGUAGE sql\n'
+    'STABLE\n'
+    'SECURITY DEFINER\n'
+    'SET search_path = pg_catalog, pg_temp\n'
+    'AS $fn$\n'
+    '  SELECT EXISTS (\n'
+    '    SELECT 1\n'
+    '      FROM replication_onboarding.enrolled_files f\n'
+    '     WHERE f.running_holder_revision OPERATOR(pg_catalog.=) rev\n'
+    '       AND f.running_holder_pid IS NOT NULL\n'
+    '       AND f.running_started_at IS NOT NULL\n'
+    '       AND f.current_stage::text OPERATOR(pg_catalog.=) ANY (\n'
+    "             ARRAY['column-trial', 'bulk', 'apply-index', 'verdict', 'erd-resync', 'erd-validate']::text[])\n"
+    "       AND NOT (f.current_stage::text OPERATOR(pg_catalog.=) 'bulk' AND f.bulk_started_at IS NOT NULL)\n"
+    '       AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a\n'
+    '                    WHERE a.pid OPERATOR(pg_catalog.=) f.running_holder_pid)\n'
+    '  )\n'
+    '$fn$;\n'
+    '\n'
+    'REVOKE ALL ON FUNCTION replication_onboarding.revision_holds_long_steps(text) FROM PUBLIC;\n'
+    '\n'
+    'COMMENT ON FUNCTION replication_onboarding.revision_holds_long_steps(text) IS\n'
+    "  'True while a live session of the given serving revision holds a file at a long stage kind, in any organisation. '\n"
+    "  'Asked by the deploy before it lets a draining revision go (#45462). Reads as its owner so per-organisation row '\n"
+    "  'security cannot hide holds and end the drain early. One boolean, no row data. EXECUTE: replication_onboarding_drain_reader only.';\n"
+    '\n'
+    '-- Roles are cluster-wide: two databases migrating at once can both pass an\n'
+    "-- existence check, so the loser's CREATE is caught, never checked first.\n"
+    'DO $$\n'
+    'BEGIN\n'
+    '  CREATE ROLE replication_onboarding_drain_reader NOLOGIN;\n'
+    'EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;\n'
+    'END;\n'
+    '$$;\n'
+    '\n'
+    'GRANT USAGE ON SCHEMA replication_onboarding TO replication_onboarding_drain_reader;\n'
+    'GRANT EXECUTE ON FUNCTION replication_onboarding.revision_holds_long_steps(text) TO replication_onboarding_drain_reader;\n'
+    'GRANT replication_onboarding_drain_reader TO CURRENT_USER;\n'
+    '\n'
+    '-- The door must read past row security, or the drain sees no hold in any other\n'
+    '-- organisation and lets a revision go mid-step.\n'
+    'DO $$\n'
+    'BEGIN\n'
+    '  IF NOT EXISTS (\n'
+    '    SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) p.proowner\n'
+    "     WHERE p.oid OPERATOR(pg_catalog.=) 'replication_onboarding.revision_holds_long_steps(text)'::regprocedure\n"
+    '       AND (r.rolbypassrls OR r.rolsuper)\n'
+    '  ) THEN\n'
+    "    RAISE EXCEPTION '3152: replication_onboarding.revision_holds_long_steps(text) is owned by a role under row security. Fix: own it by the migrating login, which holds BYPASSRLS (0157)';\n"
+    '  END IF;\n'
+    'END;\n'
+    '$$;\n'
+    '\n'
+    'COMMIT;\n'
+)
+
+
 def impact_unit_cases():
     import importlib.util
     spec = importlib.util.spec_from_file_location("select_tests", SELECTOR)
@@ -894,7 +1023,7 @@ def impact_unit_cases():
             check("git_show: an unreadable blob raises, never reads as empty", True)
     finally:
         shutil.rmtree(gs, ignore_errors=True)
-    objs, unres = mod.sql_objects(
+    objs, unres, _ = mod.sql_objects(
         "BEGIN;\n-- c; with a semicolon\nALTER TABLE public.\"Orders\" ADD COLUMN IF NOT EXISTS note text DEFAULT 'a;b';\n"
         "CREATE UNIQUE INDEX CONCURRENTLY o_idx ON orders USING btree (tenant_id, lower(email));\n"
         "CREATE INDEX i2 ON orders (created_at DESC);\nALTER TABLE orders RENAME COLUMN a TO b;\n"
@@ -903,7 +1032,7 @@ def impact_unit_cases():
     check("sql: column-level statements resolve to their columns", unres == [] and objs == {
         ("Orders", "note"), ("orders", "*"), ("orders", "created_at"), ("orders", "a"), ("orders", "b"),
         ("items", "*")}, {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
-    objs, unres = mod.sql_objects(
+    objs, unres, _ = mod.sql_objects(
         "CREATE OR REPLACE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN\n"
         "  UPDATE s.audit SET n = n + 1; PERFORM 1 FROM a JOIN b ON true FOR UPDATE SKIP LOCKED;\n"
         "  SELECT x FROM unnest(NEW.tags) x; RETURN NEW; END $$;\n"
@@ -913,11 +1042,39 @@ def impact_unit_cases():
         ("f", "*"), ("audit", "*"), ("a", "*"), ("b", "*"), (mod.TRIGGER_FN, "f"), ("items", "*"),
         ("other_t", "*"), ("g", "*"), ("h", "*")},
         {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
-    objs, unres = mod.sql_objects("CREATE FUNCTION q() RETURNS int AS 'select 1' LANGUAGE sql;\n"
+    objs, unres, _ = mod.sql_objects("CREATE FUNCTION q() RETURNS int AS 'select 1' LANGUAGE sql;\n"
                                   "CREATE FUNCTION d() RETURNS void AS $$ BEGIN EXECUTE 'x'; END $$ LANGUAGE plpgsql;\n")
     check("sql: a quoted body or dynamic SQL stays unresolved", len(unres) == 2 and not objs, None)
-    objs, unres = mod.sql_objects("CREATE VIEW v AS SELECT 1;\nALTER TYPE e ADD VALUE 'x';\nSELECT do_things();\n")
+    objs, unres, _ = mod.sql_objects("CREATE VIEW v AS SELECT 1;\nALTER TYPE e ADD VALUE 'x';\nSELECT do_things();\n")
     check("sql: views, types and bare SELECTs are unresolved, never ignored", len(unres) == 3 and not objs, None)
+    # #1904: privileges and roles touch no table; a routine privilege names it.
+    objs, unres, facts = mod.sql_objects(
+        "GRANT USAGE ON SCHEMA app TO r;\nGRANT EXECUTE ON FUNCTION app.f(text), g() TO r;\n"
+        "GRANT r TO CURRENT_USER;\nREVOKE ALL ON FUNCTION app.f(text) FROM PUBLIC;\nCREATE ROLE r2 NOLOGIN;\n"
+        "CREATE SCHEMA IF NOT EXISTS app;\nCREATE SEQUENCE app.s;\nALTER FUNCTION app.f(text) OWNER TO r;\n"
+        "GRANT UPDATE (note) ON TABLE app.orders TO r;\n")
+    check("sql: schema, routine and role privileges and role DDL resolve without a table",
+          unres == [] and objs == {("f", "*"), ("g", "*"), ("orders", "*")} and facts == {"read": 9, "privileges": True},
+          {"verdict": "", "reason": repr((objs, unres, facts)), "tests": [], "always_run": [], "targets": []})
+    objs, unres, _ = mod.sql_objects("GRANT SELECT ON ALL TABLES IN SCHEMA app TO r;\nDROP SCHEMA app CASCADE;\n"
+                                     "ALTER SCHEMA app RENAME TO b;\nDROP OWNED BY r;\nDROP SEQUENCE s;\n"
+                                     "DO LANGUAGE plpython3u $$ plpy.execute('x') $$;\n"
+                                     "DO $$ DECLARE n int; BEGIN FOR n IN 1..3 LOOP UPDATE orders SET total = n; END LOOP; END $$;\n")
+    check("sql: what can reach every table, and an unparsed DO statement, stays unresolved",
+          len(unres) == 7, {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
+    objs, unres, facts = mod.sql_objects(
+        "DO $$\nDECLARE\n  v int := 0;\nBEGIN\n  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'r') THEN\n"
+        "    CREATE ROLE r NOLOGIN;\n  END IF;\n  PERFORM pg_advisory_xact_lock(1);\n"
+        "  ALTER TABLE orders ADD COLUMN IF NOT EXISTS region text;\n  RAISE NOTICE 'done %', v;\n"
+        "EXCEPTION WHEN duplicate_object THEN NULL;\nEND $$;\n")
+    check("sql: a DO body's statements resolve as plain ones (DECLARE, IF, PERFORM, RAISE, EXCEPTION stripped)",
+          unres == [] and objs == {("orders", "region")} and facts["privileges"],
+          {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
+    objs, unres, _ = mod.sql_objects(MIGRATION_3152)
+    check("sql: the first consumer's migration 3152 (three DO blocks, a SECURITY DEFINER function, a role) resolves",
+          unres == [] and objs >= {("enrolled_files", "running_holder_revision"), ("enrolled_files", "*"),
+                                   ("revision_holds_long_steps", "*")},
+          {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
     cases = {
         "next-pages": (["pages/index.tsx", "pages/users/[id].tsx", "pages/_app.tsx", "pages/api/x.ts"],
                        {"pages/index.tsx": "/", "pages/users/[id].tsx": "/users/:id"}, {"pages/_app.tsx"}),

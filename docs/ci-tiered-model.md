@@ -117,6 +117,14 @@ of `--base` and `HEAD`, or a list), prints one JSON document:
    template is attached to every source file that names its basename; one that
    nothing names selects its whole package; one outside any package is listed
    in `unmapped` and left to T2.
+4. **T1 never runs a package whole (#1904).** Whatever widens a package to
+   "whole" (an unresolved migration statement, a file nothing reads), T1 runs
+   only the files selected in it by name — the migration and security tests,
+   the import reach — and the package goes in `t2_whole_packages` with its
+   reason, for the full-affected tier, which shards it. The closure walk
+   (`--closure`, the narrowed T2's own selection) keeps it a whole target. One
+   T1 command holding a package of ~2,900 tests ran into the 30-minute job
+   timeout and turned `ci` red with no test failing (IntegrateIT#45745).
 
 ### Adapters — one per language, never per repository
 
@@ -236,7 +244,7 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
 
 | Key | The change | Selected | Widens to |
 |---|---|---|---|
-| `db` | a migration or model file | the files naming each touched **table and column**, case-insensitively (SQL text; the ORM identifier and field of every declared model, camelCase included; `SELECT *`, `.select()` and a column-less `INSERT` count as naming every column; `ADD COLUMN … NOT NULL` without a default, `SET NOT NULL` and `DROP DEFAULT` reach every writer; a foreign key reaches the referenced table; a `CREATE FUNCTION`/`PROCEDURE` reaches the code calling it by name and every table its dollar-quoted body reads or writes, and a trigger function also the table a migration attaches its trigger to; `CREATE`/`DROP TRIGGER` and `DROP FUNCTION` likewise), walked like any changed file; every `migrationTests`; the `securityTests` naming a touched table | `owner` (else the migration's package) whole for a dynamic statement (`DO`, a function body that runs dynamic SQL or is not dollar-quoted, a trigger function no migration attaches, a view, a type, `GRANT … ON ALL TABLES`), a deleted migration, a model line outside any table, or a `shared` table — plus every `securityTests` when anything is unresolved — and `full` when no package owns it |
+| `db` | a migration or model file | the files naming each touched **table and column**, case-insensitively (SQL text; the ORM identifier and field of every declared model, camelCase included; `SELECT *`, `.select()` and a column-less `INSERT` count as naming every column; `ADD COLUMN … NOT NULL` without a default, `SET NOT NULL` and `DROP DEFAULT` reach every writer; a foreign key reaches the referenced table; a `CREATE FUNCTION`/`PROCEDURE` reaches the code calling it by name and every table its dollar-quoted body reads or writes, and a trigger function also the table a migration attaches its trigger to; `CREATE`/`DROP TRIGGER`, `ALTER`/`DROP FUNCTION` and `GRANT`/`REVOKE … ON FUNCTION` likewise; a `DO` block's statements, read through its PL/pgSQL control words — `DECLARE`, `BEGIN`/`END`, `IF … THEN`/`ELSIF`/`ELSE`/`END IF`, `EXCEPTION WHEN … THEN`, `NULL`, `RAISE`, `RETURN`, `PERFORM` as `SELECT` — and `EXECUTE '<one literal>'` as that literal, as if written plainly; role DDL, `CREATE SCHEMA`, `ALTER SCHEMA … OWNER`, `CREATE`/`ALTER SEQUENCE`, privileges on a schema, sequence, database, type or `ALL FUNCTIONS`/`SEQUENCES IN SCHEMA`, and role membership (`GRANT r TO u`) touch no table (#1904)), walked like any changed file; every `migrationTests`; the `securityTests` naming a touched table, and every one of them when a role or a non-table privilege changed | `owner` (else the migration's package) whole — in T2, see invariant 4 — for a dynamic statement (a `DO` block or function body that runs `EXECUTE` on anything but one literal, a `DO` block in another language, a loop or an assignment in one, a function body that is not dollar-quoted, a trigger function no migration attaches, a view, a type, `GRANT … ON ALL TABLES`, `DROP SCHEMA`, `ALTER SCHEMA … RENAME`, `DROP OWNED`, `DROP SEQUENCE`), a deleted migration, a model line outside any table, or a `shared` table — plus every `securityTests` when anything is unresolved — and `full` when no package owns it |
 | `contracts` | anything whose runtime import closure reaches `backend` (a Go file by its path), or the snapshot | the `tests`; when the snapshot differs from the merge base, the consumer files naming a changed operation (its operationId, its whole path, or the literal prefix before its first `{param}`) | every consumer, and `@smoke`, when the snapshot is new, missing, not OpenAPI JSON/YAML (SDL, proto), changed outside the operations (security schemes, servers, base path), or holds a changed operation with no operationId and a path that starts with a parameter |
 | `routes` | a UI file (`.vue`, `.svelte`, `.mdx` and stylesheets included, even where the lane rule reads them as documents), or a consumer of a changed operation | the routes whose page or layout module reaches it (file-based routing; `map` only where routing is not - there a page also reaches the routes nested under its path, and its edge into the router - the one `shell` file importing most of the pages - is not walked; anything ambiguous is not cut), and the specs tagged `@route:<path>` with that exact path | `@smoke` (every app's `smokeTag`) on every route: the shell (root layout, `_app`, `root.tsx`, `__root.tsx`, `+layout` at the root, `app.vue`, `layouts/`, plus `shell`), a UI file no route reaches, a route without a spec, a changed code file whose closure has an entry point in no app and no contract `backend` (an undeclared service or script), or a Go change outside every `backend` |
 
@@ -251,7 +259,8 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
   T1 regenerating the snapshot and failing on any difference. The stop sees
   shape, not values: behaviour tests must assert values.
 - **The record** gains `impact.db` (`objects`, `references`, `unresolved`,
-  `shared`, `whole_packages`), `impact.contracts[]` (`status`
+  `shared`, `whole_packages`, `privileges`), `t2_whole_packages` (selector
+  1.4.0, #1904), `impact.contracts[]` (`status`
   `equal|ops|all`, `operations`, `consumers`) and `e2e` (`mode`
   `none|routes|smoke|full`, `routes`, `specs`, `grep`) — `null` when `routes`
   is not declared. E2E specs are never unit-test targets.

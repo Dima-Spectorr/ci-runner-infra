@@ -394,6 +394,9 @@ jobs:
           if i.get("db"):
               d = i["db"]
               print("- db: %d object(s), %d referencing file(s)%s" % (len(d["objects"]), len(d["references"]), ", unresolved: " + c(d["unresolved"][0]) if d["unresolved"] else ""))
+          # A package widened whole runs in T2, never whole in T1 (#1904).
+          for w in r.get("t2_whole_packages") or []:
+              print("- %s: whole in T2, not T1 (%s)" % (c(w["package"]), c(w["reason"])))
           for k in i.get("contracts") or []:
               print("- contract %s: %s" % (c(k["name"]), c(k["reason"])))
           e = r.get("e2e")

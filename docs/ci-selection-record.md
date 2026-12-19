@@ -19,11 +19,12 @@ holds `ci-selection.json`, which is the selector's output unchanged:
 | `verdict` | `none` \| `targets` \| `full` | what T1 did |
 | `reason` | string | why |
 | `changed_files` | string[] | repository-relative, the diff the decision read |
-| `targets` | `{tool, package, files[]}`[] | what T1 ran; `files` is relative to `package`, and an **empty `files` is the whole package** |
+| `targets` | `{tool, package, files[]}`[] | what T1 ran; `files` is relative to `package`, and an **empty `files` is the whole package** — only in the closure record (`ci-selection-t2.json`) from selector 1.4.0 |
 | `tests` | string[] | repository-relative test files T1 selected |
 | `always_run` | string[] | repository-relative, from `alwaysRun` |
 | `lint` | `{package, files[]}`[] | lint of changed files |
 | `unmapped` | string[] | changed files no adapter could place (left to T2) |
+| `t2_whole_packages` | `{tool, package, reason}`[] | packages the selection widened whole (an unresolved migration statement, a file nothing reads) that T1 did **not** run whole (#1904, selector 1.4.0). T1 ran only the files selected in them by name; the full-affected tier runs them whole, sharded. The closure record lists none: it runs them as whole targets |
 | `skipped_reason` | string | what T1 left to T2, in words |
 | `depth` | int | import hops used |
 | `closure` | bool | the unbounded walk (`--closure`) |
@@ -67,7 +68,7 @@ every **failing test**:
    |---|---|
    | `hit` | the test is in `tests` or `always_run`, or inside a target: equal to `package/file`, under a `package` whose `files` is empty, the file of a selected Go package directory, or under a Go `./x/...` |
    | `t1-miss` | `verdict: targets` and none of the above |
-   | `t2` | `verdict: full`, so T1 had no say |
+   | `t2` | `verdict: full`, or the test's package is in `t2_whole_packages`, so T1 had no say |
    | `none-miss` | `verdict: none`: nothing ran. This is the worst kind |
    | `unknown` | no record |
 
