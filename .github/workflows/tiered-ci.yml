@@ -568,7 +568,9 @@ jobs:
           export CI_SELECTION
           # Changed-line coverage (#1886): with diffCoverage declared, every
           # runner writes its coverage under CI_COVERAGE_DIR. A custom
-          # t1-command must write lcov (or a Go coverprofile) there itself.
+          # t1-command must write lcov (or a Go coverprofile) there itself, or,
+          # when it runs nothing (over its own ceiling), a `deferred` file
+          # there saying why, which reads as not-run.
           dc=$(python3 -c 'import importlib.util,sys
           s=importlib.util.spec_from_file_location("st",".tiered-ci-impl/scripts/ci/select-tests.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
           c,_=m.load_config(sys.argv[1]); d=c.get("diffCoverage")
