@@ -146,6 +146,9 @@ exclude:                       # added to the default excludes; never selected, 
   - "generated/**"
 goTags:                        # Go build tags for `go list` and `go test`
   - integration
+textReaders:                   # tests that read named files as text (1.3.4)
+  - test: "apps/api/src/routes-doc.test.ts"
+    reads: ["apps/api/src/routes/**", "docs/api.md"]
 ```
 
 Globs are repository-relative with `/` separators: `*` stays inside one path
@@ -159,6 +162,13 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   guards that walk the filesystem, contract tests reading a document. In the
   IntegrateIT sample these were 2 of 45 failures and no import graph can find
   them.
+- **`textReaders`** is for a test that reads particular files as TEXT
+  (another module's source, a document) instead of importing them. It runs,
+  beside the `alwaysRun` tests, only when a changed (or deleted) file matches
+  its `reads` globs. A test that walks the tree stays in `alwaysRun`: it can
+  be affected by a file nobody named. Measured on IntegrateIT (2026-12-19):
+  181 `alwaysRun` tests, about 860 s of work on every pull request and a
+  large share of why a small change still planned 16 test shards.
 - **`hubs`** is for files whose change genuinely reaches everything — a shared
   test server that boots every route, a global setup. Listing one is cheaper
   than raising `depth` for the whole repository.
