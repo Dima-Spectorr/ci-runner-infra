@@ -118,7 +118,9 @@ def main(argv):
         shutil.rmtree(a.coverage, ignore_errors=True)
     for pkg, cmd, cov_dir in commands(rec, a.coverage):
         if cov_dir and not a.dry_run:
-            os.makedirs(cov_dir, exist_ok=True)
+            # go -coverprofile and node --test-reporter-destination create no
+            # parent directory; vitest/jest/coverage.py recreate it after a clean.
+            os.makedirs(os.path.join(cov_dir, "report"), exist_ok=True)
             with open(os.path.join(cov_dir, "package"), "w", encoding="utf-8") as fh:
                 fh.write(pkg + "\n")
         line = "(cd %s && %s)" % (shlex.quote(pkg), " ".join(shlex.quote(c) for c in cmd))

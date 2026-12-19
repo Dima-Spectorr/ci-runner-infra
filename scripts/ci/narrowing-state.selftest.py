@@ -52,6 +52,41 @@ check("a miss from before narrowing does not revert it", not ch and st["t2"] == 
 st, ch, _ = d(clo, None, 0, "2027-06-01")
 check("closure with no miss stays closure (no flapping on a quiet month)", not ch and st["t2"] == "closure", st)
 
+st, ch, ev = d(pkg, None, 25, "2027-01-31", open_misses=1)
+check("an open miss issue holds package however clean the window", not ch and st["t2"] == "package"
+      and ev["open_misses"] == 1, (st, ev))
+
+# newest_miss: a REPEAT miss is a bot comment on the existing issue, and dates
+# the miss; a human comment or closing the issue (updated_at) does not.
+calls = []
+def fake_api(path, token):
+    calls.append(path)
+    if "state=open" in path:
+        return [{"number": 7, "state": "open"}, {"number": 9, "pull_request": {}}]
+    if path.endswith("/issues/7/comments?per_page=100"):
+        return [{"created_at": "2027-03-04T01:00:00Z", "user": {"login": "x[bot]"}},
+                {"created_at": "2027-03-09T01:00:00Z", "user": {"login": "someone", "type": "User"}}]
+    return [{"number": 7, "state": "open", "created_at": "2027-01-02T00:00:00Z", "comments": 2,
+             "updated_at": "2027-03-20T00:00:00Z"},
+            {"number": 8, "state": "closed", "created_at": "2027-02-01T00:00:00Z", "comments": 0,
+             "updated_at": "2027-03-21T00:00:00Z"}]
+real_api, mod.api = mod.api, fake_api
+try:
+    last, opened = mod.newest_miss("o/r", "t")
+finally:
+    mod.api = real_api
+check("a repeat miss is dated by its bot comment, not by creation or updated_at",
+      last == "2027-03-04", (last, calls))
+check("open miss issues are counted (pull requests excluded)", opened == 1, opened)
+calls.clear()
+mod.api = fake_api
+try:
+    mod.newest_miss("o/r", "t", "2027-03-01")
+finally:
+    mod.api = real_api
+check("comments are bounded by the state's since, so a newest repeat miss is never on an unread page",
+      any(c.endswith("/issues/7/comments?per_page=100&since=2027-03-01T00:00:00Z") for c in calls), calls)
+
 # merged-result-scoped.sh: the lane's scoped re-run. `none` is green, a change
 # that cannot be scoped is red (the lane updates the branch), never green.
 import json, shutil, subprocess, tempfile  # noqa: E401,E402

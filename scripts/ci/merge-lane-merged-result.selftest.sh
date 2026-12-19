@@ -306,8 +306,8 @@ for bad_flag in 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network hos
   if grep -qF -- "$bad_flag" <<<"$run_args"; then bad "the container must not get '$bad_flag'"; else ok; fi
 done
 mounts="$(printf '%s\n' "$run_args" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
-eq '-v "$run:$run" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
-  "mounted: the container's own directory, and the lane's object store READ-ONLY; never the lane's repository"
+eq '-v "$run:$run" -v "$tools:$tools:ro" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
+  "mounted: the container's own directory, the lane's tools and object store READ-ONLY; never the lane's repository"
 grep -qF -- '>"$work/out"' <<<"$run_args" && ok || bad "the output is written by the host, outside every mount"
 grep -qF -- '${alt_mounts[@]+"${alt_mounts[@]}"}' <<<"$run_args" && ok || bad "the git seed's alternates reach the container"
 grep -qF -- 'alt_mounts+=(-v "$p:$p:ro")' <<<"$MOD_CODE" && ok || bad "the git seed's alternates are mounted read-only, never read-write"

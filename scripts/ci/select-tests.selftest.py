@@ -788,7 +788,9 @@ def impact_unit_cases():
                      ({"routes": [{"app": "x", "framework": "gatsby"}]}, "unknown framework"),
                      ({"contracts": [{"snapshot": "a.json", "backend": ["x/**"]}]}, "contract without consumers"),
                      ({"diffCoverage": {"waivers": ["src/**|soon|2027-01-01"]}}, "waiver without an issue"),
-                     ({"db": {"migrations": ["m/**"], "shared": ["drop table x"]}}, "shared that is not a name")):
+                     ({"db": {"migrations": ["m/**"], "shared": ["drop table x"]}}, "shared that is not a name"),
+                     ({"contracts": [{"snapshot": "a.json", "backend": ["x/**"], "consumers": ["y/**"],
+                                      "command": "gen\ngit add a.json\n"}]}, "a multi-line contract command")):
         try:
             mod.validate_config(bad)
             check("config: refuses %s" % why, False)

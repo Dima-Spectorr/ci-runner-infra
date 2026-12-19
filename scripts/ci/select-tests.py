@@ -373,6 +373,11 @@ def validate_config(data):
             raise SelectError("ci-select.yml: %s must be a non-empty list of mappings" % name)
         for n, entry in enumerate(v):
             _validate_section("%s[%d]" % (name, n), entry, keys, required=req)
+    for n, c in enumerate(data.get("contracts") or []):
+        # tiered-ci.yml hands each command over one line: a block scalar
+        # (`command: |`) would be split into separate commands there.
+        if "\n" in (c.get("command") or "").strip():
+            raise SelectError("ci-select.yml: contracts[%d].command must be one line (join steps with &&)" % n)
     for n, r in enumerate(data.get("routes") or []):
         if r["framework"] not in ROUTE_FRAMEWORKS:
             raise SelectError("ci-select.yml: routes[%d].framework %r is not one of %s"

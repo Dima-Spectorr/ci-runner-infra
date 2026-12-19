@@ -410,7 +410,8 @@ mrc_exec() {
   # The scoped-set tools (#1886): the lane's own release of the selector and
   # runner, copied into the container's directory so `merged-result-check` can
   # run `sh "$MERGED_RESULT_TOOLS/merged-result-scoped.sh"`. A copy, never a
-  # mount of the lane's checkout.
+  # mount of the lane's checkout, and mounted read-only over the writable
+  # $run, so the pull request's code cannot rewrite the selector it is judged by.
   local tools="$run/tools" here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   mkdir -p "$tools"
@@ -423,6 +424,7 @@ mrc_exec() {
     "${as[@]}" \
     --security-opt no-new-privileges --cap-drop ALL --pids-limit 4096 \
     -v "$run:$run" \
+    -v "$tools:$tools:ro" \
     -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" \
     ${alt_mounts[@]+"${alt_mounts[@]}"} \
     -w "$run/tree" \

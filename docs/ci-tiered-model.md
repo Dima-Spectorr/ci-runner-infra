@@ -319,10 +319,10 @@ fail open to the whole package on any verdict but `targets`.
   `full`: there is no base to narrow against, so the run is T2.
 - **`force-full`** skips the selection and runs T2 — wire it to the
   repository's existing `workflow_dispatch` `force_full_ci` input.
-- `select` checks out `fetch-depth: 0` + `filter: blob:none`: only this
-  repository's selector reads the tree, through the filesystem. `t1` and `t2`
-  run the caller's commands and keep a full clone, because a partial clone's
-  lazy blob fetch failed on a pool for scripts that read blobs through git (#1800).
+- Every job keeps a full clone (`fetch-depth: 0`, no `filter: blob:none`). A
+  partial clone's lazy blob fetch failed on a pool for scripts that read blobs
+  through git (#1800), and `select` does that too: the impact adapters read the
+  base side of changed migrations, models and contract snapshots (#1886).
 - The scripts come from the commit the caller's `uses:` line pinned, resolved
   by the same step every reusable workflow here uses (#1555); an unresolvable
   pin fails the run, it never falls back to the default branch.
@@ -341,7 +341,8 @@ fail open to the whole package on any verdict but `targets`.
   stops) and T2 runs `t2-closure-command` over it (`CI_SELECTION` points at
   it; default `run-selection.py`). The state is written only by the nightly
   ([`selection-miss.yml` with `narrowing: true`](ci-selection-record.md#4-the-caller-your-nightly)):
-  package → closure after `clean-days` (30) with no `ci-selection-miss` issue
+  package → closure after `clean-days` (30) with no miss (a new
+  `ci-selection-miss` issue or a repeat-miss comment on one), none still open,
   and at least `min-t3-runs` (20) finished T3 runs; any miss after the switch
   reverts it to package. The change arrives as a pull request opened by the
   merge App, so it goes through the repository's own CI and review.
@@ -487,6 +488,7 @@ lane rule:
 ```
 
 The checkout needs the commit graph for the merge base:
-`fetch-depth: 0`. Add `filter: blob:none` only if every step in that job has
-run green on it
+`fetch-depth: 0`. Keep a full clone when `ci-select.yml` declares `db` or
+`contracts`: those adapters read base-side blobs through git (#1886). Otherwise
+add `filter: blob:none` only if every step in that job has run green on it
 ([#1800](https://github.com/Dima-Spectorr/ci-runner-infra/issues/1800)).

@@ -213,6 +213,7 @@ jobs:
   select:
     name: Select tests
     # dynamic-runner-allowed(select, #1798): the label is a workflow_call input, scoped by the calling repository
+    # full-history-checkout(select, #1886): the impact adapters read base-side blobs through git (changed migration and model lines, the base contract snapshot); a partial clone's lazy fetch failed on a pool (#1800), so it stays a full clone here
     runs-on: ${{ startsWith(inputs.select-runs-on, '[') && fromJSON(inputs.select-runs-on) || inputs.select-runs-on }}
     timeout-minutes: 10
     permissions:
@@ -286,13 +287,14 @@ jobs:
           echo "callee: implementation $IMPLEMENTATION_REPOSITORY@$sha, pinned by $from (ref $ref)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-      # Full history for the merge base, file contents only for the checked
-      # out tree (#1800): the graph is what the diff needs, not old blobs.
+      # Full history AND blobs: the impact adapters (#1886) read base-side
+      # contents through git (changed migration/model lines, the base contract
+      # snapshot), and a partial clone's lazy fetch fails without credentials
+      # (#1800) - which would read as `full` or "snapshot is new" on every PR.
       - name: Check out the pull request
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
 
       - name: Check out the selector
