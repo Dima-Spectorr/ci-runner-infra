@@ -224,7 +224,8 @@ def classify(test, record):
 
     hit       T1 ran it (in tests/always_run, or inside a selected target)
     t1-miss   T1 ran a bounded selection without it (T2 ran it later)
-    t2        the selector said `full`: only T2 ran, so T1 had no say
+    t2        the selector said `full`, or handed the test's package whole to
+              T2 (`t2_whole_packages`): only T2 ran it, so T1 had no say
     none-miss the selector said `none`: nothing ran at all
     unknown   no record
     """
@@ -258,6 +259,11 @@ def classify(test, record):
             # A Go target names a package directory; the test may be its file.
             if tgt.get("tool") == "go" and posixpath.dirname(test) == full:
                 return "hit"
+    # A package the selector widened whole and handed to T2 (#1904): T1 ran
+    # only its named files by design, so the rest of it was T2's to run.
+    for d in record.get("t2_whole_packages") or []:
+        if _under(test, clean_path(d.get("package") or ".")):
+            return "t2"
     return "t1-miss"
 
 

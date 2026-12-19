@@ -20,6 +20,7 @@
 #       "always_run": ["<repo-relative test file>", ...],
 #       "lint": [{"package": "...", "files": [...]}],
 #       "unmapped": ["<changed file no adapter could place>", ...],
+#       "t2_whole_packages": [{"tool": ..., "package": ..., "reason": ...}],
 #       "skipped_reason": "..." | null,
 #       "depth": N,            (null with --closure)
 #       "closure": true|false,
@@ -34,6 +35,10 @@
 #
 #   An empty `files` list in a target means "every test in that package" —
 #   the adapter could not narrow below the package, and says so in `reason`.
+#   Only the closure walk (--closure, the full-affected tier's selection)
+#   emits one. Without --closure a package widened whole is listed in
+#   `t2_whole_packages` instead, and its target keeps only the files selected
+#   by name (#1904): T1 never runs a package whole, the tier that shards it does.
 #
 # WHY THIS FILE EXISTS
 #
@@ -103,7 +108,7 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.3.4"
+SELECTOR_VERSION = "1.4.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -1186,91 +1191,200 @@ def trigger_tables(text, fn_name):
             for m in [_TRIGGER_DEF.match(s)] if m and sql_name(m.group(2)) == fn_name}
 
 
+# Role, schema and sequence DDL, and privileges on anything but a table, touch
+# no table (#1904: a migration that made a role in a `DO` block and granted
+# EXECUTE on its function ran its owner package whole, ~2,900 tests). They name
+# no table to narrow the security tests by, so they select every one of them.
+# What can drop or rename a table (DROP SCHEMA, ALTER SCHEMA … RENAME, DROP
+# OWNED, DROP SEQUENCE) is not here: it stays unresolved.
+_NO_TABLE_DDL = re.compile(
+    r"(?:create|alter|drop)\s+(?:role|user|group)\b|reassign\s+owned\b|"
+    r"create\s+schema\s+(?:if\s+not\s+exists\s+)?{i}(?:\s+authorization\s+{i})?$|"
+    r"create\s+schema\s+authorization\s+{i}$|alter\s+schema\s+{i}\s+owner\s+to\s+{i}$|"
+    r"(?:create|alter)\s+sequence\b".replace("{i}", _SQL_IDENT), re.I)
+_GRANT = re.compile(r"(?:grant|revoke)\s+(?:grant\s+option\s+for\s+)?(.+?)\s+on\s+(.+?)\s+(?:to|from)\s+", re.I)
+_GRANT_NO_TABLE = re.compile(
+    r"(?:schema|sequence|database|language|type|domain|tablespace|large\s+object|foreign\s+data\s+wrapper|"
+    r"foreign\s+server|all\s+(?:functions|procedures|routines|sequences)\s+in\s+schema)\b", re.I)
+_GRANT_ROUTINES = re.compile(r"(?:function|procedure|routine)\s+(.+)$", re.I)
+# `GRANT r1, r2 TO u` / `REVOKE r FROM u`: role membership, no ON clause.
+_GRANT_ROLE = re.compile(r"(?:grant|revoke)\s+(?:admin\s+option\s+for\s+)?(?:%s\s*,\s*)*%s\s+(?:to|from)\s+"
+                         % (_SQL_IDENT, _SQL_IDENT), re.I)
+_DO = re.compile(r"do\s+(?:language\s+(%s)\s+)?\$body\$(?:\s+language\s+(%s))?$" % (_SQL_IDENT, _SQL_IDENT), re.I)
+
+# A `DO` block's body (PL/pgSQL) is read statement by statement (#1904). The
+# control words around a statement are stripped, so `IF … THEN CREATE ROLE …`
+# and `BEGIN ALTER TABLE …` resolve as the bare statement does. An
+# `EXECUTE '<one literal>'` is that literal's statement; any other EXECUTE
+# builds SQL at run time and stays unresolved. What is left unparsed (a loop,
+# an assignment, a bare call) is unresolved by the statement rules.
+_PL_STRIP = re.compile(
+    r"^(?:<<\w+>>|begin\b|exception\b(?=\s+when\b)|(?:if|elsif|elseif|when)\b.*?\bthen\b|else\b|"
+    r"end\s+(?:if|loop|case)\b|end\b(?:\s+\w+)?\s*$|null\s*$|return\b.*$|raise\b.*$)\s*", re.I | re.S)
+_PL_EXECUTE_LITERAL = re.compile(r"\bexecute\s+'((?:[^']|'')*)'\s*(?=;)", re.I)
+
+
 def sql_objects(text):
-    """-> (objects, unresolved). An object is (table, column-or-'*'). A '*'
-    column means the statement reaches every reader and writer of the table."""
-    objs, unresolved = set(), []
+    """-> (objects, unresolved, facts). An object is (table, column-or-'*'). A
+    '*' column means the statement reaches every reader and writer of the
+    table. facts: `read`, the statements resolved (one that touches no table
+    included), and `privileges`, true when a role, a routine or a non-table
+    privilege changed - nothing to narrow the security tests by."""
+    st = {"objs": set(), "unresolved": [], "read": 0, "privileges": False}
     for stmt, dollar, bodies in sql_statements_with_bodies(text):
-        if SQL_IGNORED.match(stmt):
+        _sql_statement(stmt, dollar, bodies, st)
+    return st["objs"], st["unresolved"], {"read": st["read"], "privileges": st["privileges"]}
+
+
+def _sql_statement(stmt, dollar, bodies, st):
+    if SQL_IGNORED.match(stmt):
+        return
+    before = len(st["unresolved"])
+    _sql_one(stmt, dollar, bodies, st)
+    if len(st["unresolved"]) == before:
+        st["read"] += 1
+
+
+def _do_body(body, st):
+    """A DO block's statements, read into st like a migration's."""
+    body = _PL_EXECUTE_LITERAL.sub(lambda m: m.group(1).replace("''", "'"), body)
+    in_decl = False
+    for s, dollar, bodies in sql_statements_with_bodies(body):
+        if re.match(r"declare\b", s, re.I):
+            in_decl, s = True, s[len("declare"):]
+        if in_decl:
+            m = re.search(r"\bbegin\b", s, re.I)
+            if not m:
+                continue   # a variable declaration
+            in_decl, s = False, s[m.end():]
+        s = s.strip()
+        while True:
+            s2 = _PL_STRIP.sub("", s, count=1).strip()
+            if s2 == s:
+                break
+            s = s2
+        if not s:
             continue
-        fn = sql_function_objects(stmt, bodies)
-        if fn is not None:
-            got, why = fn
-            if why:
-                unresolved.append("%s: %s" % (why, stmt[:100]))
-            else:
-                objs |= got
+        if _FN_DYNAMIC.search(s):
+            st["unresolved"].append("a DO block that runs dynamic SQL (EXECUTE): %s" % s[:100])
             continue
-        m = _TRIGGER_DEF.match(stmt)
-        if m and not dollar:
-            objs.update({(sql_name(m.group(1)), "*"), (sql_name(m.group(2)), "*")})
-            continue
-        m = re.match(r"drop\s+trigger\s+(?:if\s+exists\s+)?%s\s+on\s+%s" % (_SQL_IDENT, _SQL_QNAME), stmt, re.I)
-        if m:
-            objs.add((sql_name(m.group(1)), "*"))
-            continue
-        m = re.match(r"drop\s+(?:function|procedure)\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$", stmt, re.I)
-        if m:
-            names = [re.match(r"\s*" + _SQL_QNAME, q) for q in _split_top(m.group(1))]
-            if all(names):
-                objs.update((sql_name(q.group(1)), "*") for q in names)
-                continue
-        if dollar:
-            unresolved.append(stmt[:120])
-            continue
-        low = stmt.lower()
-        m = re.match(r"create\s+(?:(?:global\s+|local\s+)?(?:temp|temporary|unlogged)\s+)?table\s+"
-                     r"(?:if\s+not\s+exists\s+)?" + _SQL_QNAME + r"(.*)$", stmt, re.I)
-        if m:
-            objs.add((sql_name(m.group(1)), "*"))
-            parent = re.search(r"\bpartition\s+of\s+" + _SQL_QNAME, m.group(2), re.I)
-            if parent:
-                objs.add((sql_name(parent.group(1)), "*"))
-            continue
-        m = re.match(r"drop\s+table\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$", stmt, re.I)
-        if m:
-            for q in m.group(1).split(","):
-                objs.add((sql_name(q), "*"))
-            continue
-        m = re.match(r"(?:truncate\s+(?:table\s+)?(?:only\s+)?|delete\s+from\s+(?:only\s+)?|"
-                     r"update\s+(?:only\s+)?|insert\s+into\s+)" + _SQL_QNAME, stmt, re.I)
-        if m:
-            objs.add((sql_name(m.group(1)), "*"))
-            continue
-        m = re.match(r"create\s+(?:unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?"
-                     r"(?:%s\s+)?on\s+(?:only\s+)?%s\s*(?:using\s+\w+\s*)?\((.*)\)(.*)$" % (_SQL_QNAME, _SQL_QNAME),
-                     stmt, re.I)
-        if m:
-            table = sql_name(m.group(2))
-            cols = _paren_idents(m.group(3))
-            if cols is None:
-                objs.add((table, "*"))   # an expression index: every column it might read
-            else:
-                objs.update((table, c) for c in cols)
-            continue
-        m = re.match(r"(?:create|alter|drop)\s+policy\s+(?:if\s+exists\s+)?%s\s+on\s+%s" % (_SQL_IDENT, _SQL_QNAME),
-                     stmt, re.I)
-        if m:
-            objs.add((sql_name(m.group(1)), "*"))
-            continue
-        m = re.match(r"(?:grant|revoke)\s+.+?\s+on\s+(?:table\s+)?(.+?)\s+(?:to|from)\s+", stmt, re.I)
-        if m and not re.match(r"(all\s+tables|schema|function|sequence|database|all\s+)", m.group(1), re.I):
-            for q in m.group(1).split(","):
-                objs.add((sql_name(q), "*"))
-            continue
-        m = re.match(r"alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?" + _SQL_QNAME + r"\s+(.*)$", stmt, re.I)
-        if m:
-            table = sql_name(m.group(1))
-            got = alter_actions(table, m.group(2))
-            if got is None:
-                unresolved.append(stmt[:120])
-            else:
-                objs.update(got)
-            continue
-        if re.match(r"select\s+set_config\b|select\s+pg_advisory", low):
-            continue
+        _sql_statement(re.sub(r"^perform\b", "select", s, flags=re.I), dollar, bodies, st)
+
+
+def _routine_names(s):
+    names = [re.match(r"\s*" + _SQL_QNAME, q) for q in _split_top(s)]
+    return [sql_name(q.group(1)) for q in names] if all(names) else None
+
+
+def _sql_one(stmt, dollar, bodies, st):
+    objs, unresolved = st["objs"], st["unresolved"]
+    fn = sql_function_objects(stmt, bodies)
+    if fn is not None:
+        got, why = fn
+        if why:
+            unresolved.append("%s: %s" % (why, stmt[:100]))
+        else:
+            objs |= got
+        return
+    m = _DO.match(stmt)
+    if m:
+        lang = sql_name(m.group(1) or m.group(2) or "plpgsql")
+        if lang != "plpgsql" or len(bodies) != 1:
+            unresolved.append("a DO block in %s: %s" % (lang, stmt[:100]))
+        else:
+            _do_body(bodies[0], st)
+        return
+    m = _TRIGGER_DEF.match(stmt)
+    if m and not dollar:
+        objs.update({(sql_name(m.group(1)), "*"), (sql_name(m.group(2)), "*")})
+        return
+    m = re.match(r"drop\s+trigger\s+(?:if\s+exists\s+)?%s\s+on\s+%s" % (_SQL_IDENT, _SQL_QNAME), stmt, re.I)
+    if m:
+        objs.add((sql_name(m.group(1)), "*"))
+        return
+    m = re.match(r"drop\s+(?:function|procedure|routine)\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$",
+                 stmt, re.I)
+    names = _routine_names(m.group(1)) if m else None
+    if names:
+        objs.update((n, "*") for n in names)
+        return
+    m = re.match(r"alter\s+(?:function|procedure|routine)\s+%s\s*\(" % _SQL_QNAME, stmt, re.I)
+    if m:
+        # Owner, SECURITY DEFINER, search_path, a rename: whoever calls it.
+        objs.add((sql_name(m.group(1)), "*"))
+        st["privileges"] = True
+        return
+    if dollar:
         unresolved.append(stmt[:120])
-    return objs, unresolved
+        return
+    if _NO_TABLE_DDL.match(stmt):
+        st["privileges"] = True
+        return
+    g = _GRANT.match(stmt)
+    if g and _GRANT_NO_TABLE.match(g.group(2)):
+        st["privileges"] = True
+        return
+    r = _GRANT_ROUTINES.match(g.group(2)) if g else None
+    names = _routine_names(r.group(1)) if r else None
+    if names:
+        objs.update((n, "*") for n in names)
+        st["privileges"] = True
+        return
+    if not g and _GRANT_ROLE.match(stmt):
+        st["privileges"] = True
+        return
+    low = stmt.lower()
+    m = re.match(r"create\s+(?:(?:global\s+|local\s+)?(?:temp|temporary|unlogged)\s+)?table\s+"
+                 r"(?:if\s+not\s+exists\s+)?" + _SQL_QNAME + r"(.*)$", stmt, re.I)
+    if m:
+        objs.add((sql_name(m.group(1)), "*"))
+        parent = re.search(r"\bpartition\s+of\s+" + _SQL_QNAME, m.group(2), re.I)
+        if parent:
+            objs.add((sql_name(parent.group(1)), "*"))
+        return
+    m = re.match(r"drop\s+table\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$", stmt, re.I)
+    if m:
+        for q in m.group(1).split(","):
+            objs.add((sql_name(q), "*"))
+        return
+    m = re.match(r"(?:truncate\s+(?:table\s+)?(?:only\s+)?|delete\s+from\s+(?:only\s+)?|"
+                 r"update\s+(?:only\s+)?|insert\s+into\s+)" + _SQL_QNAME, stmt, re.I)
+    if m:
+        objs.add((sql_name(m.group(1)), "*"))
+        return
+    m = re.match(r"create\s+(?:unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?"
+                 r"(?:%s\s+)?on\s+(?:only\s+)?%s\s*(?:using\s+\w+\s*)?\((.*)\)(.*)$" % (_SQL_QNAME, _SQL_QNAME),
+                 stmt, re.I)
+    if m:
+        table = sql_name(m.group(2))
+        cols = _paren_idents(m.group(3))
+        if cols is None:
+            objs.add((table, "*"))   # an expression index: every column it might read
+        else:
+            objs.update((table, c) for c in cols)
+        return
+    m = re.match(r"(?:create|alter|drop)\s+policy\s+(?:if\s+exists\s+)?%s\s+on\s+%s" % (_SQL_IDENT, _SQL_QNAME),
+                 stmt, re.I)
+    if m:
+        objs.add((sql_name(m.group(1)), "*"))
+        return
+    if g and not re.match(r"all\s+", g.group(2), re.I):
+        # A table privilege (`ON [TABLE] a, b`, columns in the privilege list).
+        for q in re.sub(r"^table\s+", "", g.group(2), flags=re.I).split(","):
+            objs.add((sql_name(q), "*"))
+        return
+    m = re.match(r"alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?" + _SQL_QNAME + r"\s+(.*)$", stmt, re.I)
+    if m:
+        table = sql_name(m.group(1))
+        got = alter_actions(table, m.group(2))
+        if got is None:
+            unresolved.append(stmt[:120])
+        else:
+            objs.update(got)
+        return
+    if re.match(r"select\s+set_config\b|select\s+pg_advisory", low):
+        return
+    unresolved.append(stmt[:120])
 
 
 def alter_actions(table, actions):
@@ -1441,8 +1555,9 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
     shared, whole_pkgs."""
     db = config["db"]
     out = {"objects": [], "references": [], "migration_tests": [], "security_tests": [],
-           "unresolved": [], "shared": [], "whole_packages": []}
+           "unresolved": [], "shared": [], "whole_packages": [], "privileges": False}
     objs, orm_names = set(), set()
+    privileges = False
     for c in changed_db:
         is_model = matches_any(c, db.get("models") or []) and not matches_any(c, db["migrations"])
         text = read_text(root, c) if os.path.isfile(os.path.join(root, c)) else None
@@ -1463,10 +1578,11 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
             if not (o1 | o2) and not (u1 + u2) and (added or removed):
                 pass   # comments, imports, blank lines only
             continue
-        o, u = sql_objects(text)
+        o, u, facts = sql_objects(text)
         objs |= o
+        privileges = privileges or facts["privileges"]
         out["unresolved"] += ["%s: %s" % (c, s) for s in u]
-        if not o and not u:
+        if not o and not u and not facts["read"]:
             out["unresolved"].append("%s: no statement read" % c)
     # A trigger function's table: where the migrations attach it. Attached
     # nowhere they show is unresolved, never "no table".
@@ -1545,12 +1661,14 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
             if whole or any(r.search(text) for r in col_res) or WILDCARD_READ_RE.search(text):
                 refs.add(f)
     out["references"] = sorted(refs)
-    if objs or out["unresolved"]:
+    if objs or out["unresolved"] or privileges:
         out["migration_tests"] = sorted(f for f in files if matches_any(f, db.get("migrationTests") or []))
     sec = [f for f in files if matches_any(f, db.get("securityTests") or [])]
-    if out["unresolved"]:
+    out["privileges"] = privileges
+    if out["unresolved"] or privileges:
         # A statement nothing resolved may be schema-wide (GRANT ... ON ALL
-        # TABLES, a policy function): every tenant/RLS/authorization test.
+        # TABLES, a policy function), and a role or a routine privilege names
+        # no table to narrow by: every tenant/RLS/authorization test.
         out["security_tests"] = sorted(sec)
     else:
         out["security_tests"] = sorted(f for f in sec if any(
@@ -1956,7 +2074,7 @@ def base_record(changed, depth, closure=False):
         "targets": [], "tests": [], "always_run": [], "lint": [],
         "unmapped": [], "skipped_reason": None,
         "depth": None if closure else depth, "closure": bool(closure),
-        "e2e": None, "impact": {},
+        "e2e": None, "impact": {}, "t2_whole_packages": [],
     }
 
 
@@ -2027,7 +2145,8 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
     if has_py:
         build_py(root, files, graph, is_test)
 
-    starts, unmapped, whole_pkgs, reasons = set(), [], set(), []
+    # whole_pkgs: package -> why it widened to the whole package.
+    starts, unmapped, whole_pkgs, reasons = set(), [], {}, []
     go_changed = []
     go_mod_dirs = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
     for c in rest:
@@ -2065,7 +2184,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                 continue
             pkg = res.package_of(c) if res else None
             if pkg is not None and pkg != "":
-                whole_pkgs.add(pkg)
+                whole_pkgs.setdefault(pkg, "%s: no reader found" % c)
                 reasons.append("%s: no reader found, whole package %s" % (c, pkg))
             else:
                 unmapped.append(c)
@@ -2088,10 +2207,9 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         starts |= set(d["references"])
         forced |= set(d["migration_tests"]) | set(d["security_tests"])
         for pkg in d["whole_packages"]:
-            whole_pkgs.add(pkg)
-            reasons.append("db: whole package %s (%s)" % (
-                pkg or ".", ("unresolved: " + d["unresolved"][0]) if d["unresolved"]
-                else "shared table " + d["shared"][0]))
+            why = ("unresolved: " + d["unresolved"][0]) if d["unresolved"] else "shared table " + d["shared"][0]
+            whole_pkgs.setdefault(pkg, "db: " + why)
+            reasons.append("db: whole package %s (%s)" % (pkg or ".", why))
         reasons.append("db: %d object(s), %d referencing file(s)" % (len(d["objects"]), len(d["references"])))
 
     # The contract stop. The HTTP edge from a backend to its consumers is in no
@@ -2207,9 +2325,22 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         key = (tool, pkg)
         rel = t[len(pkg) + 1:] if pkg else t
         targets.setdefault(key, set()).add(rel)
+    # A package widened whole never runs whole HERE (#1904): one T1 command
+    # holding a package of thousands of tests ran to the job timeout and
+    # turned `ci` red with no test failing. T1 keeps the files selected in it
+    # by name - migration and security tests, the import reach - and the
+    # package is recorded in `t2_whole_packages` for the full-affected tier,
+    # which shards it. The closure walk (`--closure`) IS that tier's
+    # selection, so there the package stays a whole target.
+    deferred = []
     for pkg in sorted(whole_pkgs):
         key = (whole_package_tool(root, files, res, pkg), pkg)
-        targets[key] = set()   # empty = whole package; overrides a file list
+        if closure:
+            targets[key] = set()   # empty = whole package; overrides a file list
+        else:
+            deferred.append({"tool": key[0], "package": pkg or ".", "reason": whole_pkgs[pkg]})
+    if deferred:
+        reasons.append("whole in T2, not T1: %s" % ", ".join(d["package"] for d in deferred))
     out_targets = [{"tool": k[0], "package": k[1] or ".", "files": sorted(v)}
                    for k, v in sorted(targets.items())]
     if go_changed:
@@ -2252,6 +2383,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         always_run=sorted(always),
         lint=[{"package": k or ".", "files": sorted(v)} for k, v in sorted(lint.items())],
         unmapped=sorted(unmapped),
+        t2_whole_packages=deferred,
         impact=impact,
         skipped_reason=(("tests no import path from the change reaches"
                          if closure else
