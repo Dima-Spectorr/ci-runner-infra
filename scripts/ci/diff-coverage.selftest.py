@@ -27,6 +27,7 @@ routes:
 BASE = {
     ".github/ci-select.yml": CFG,
     ".github/off.yml": "version: 1\n",
+    ".github/empty-dc.yml": "version: 1\ndiffCoverage: {}\n",
     "package.json": '{"name": "fx"}\n',
     "apps/web/package.json": '{"name": "@fx/web", "devDependencies": {"vitest": "1"}}\n',
     "apps/web/src/button.tsx": "export function Button() {\n  return 1;\n}\n",
@@ -83,10 +84,12 @@ def lcov(path, entries):
             fh.write("end_of_record\n")
 
 
-def run(root, cov, verdict="targets", config=None, today="2026-12-19"):
+def run(root, cov, verdict="targets", config=None, today="2026-12-19", targets=None):
     sel = os.path.join(root, "..", "sel.json")
+    if targets is None:
+        targets = [{"package": "apps/web", "tool": "vitest", "files": ["src/button.test.tsx"]}]
     with open(sel, "w", encoding="utf-8") as fh:
-        json.dump({"schema": 1, "verdict": verdict, "targets": []}, fh)
+        json.dump({"schema": 1, "verdict": verdict, "targets": targets}, fh)
     args = [sys.executable, TOOL, "--selection", sel, "--base", "base", "--coverage-dir", cov,
             "--root", root, "--today", today, "--output", sel]
     if config:
@@ -162,6 +165,39 @@ def cases(root, tmp):
 
     rc, res, out = run(root, os.path.join(tmp, "absent"))
     check("error: no coverage directory is an error, never a pass", rc == 1 and res["status"] == "error", res)
+
+    rc, res, out = run(root, os.path.join(tmp, "absent"), config=".github/empty-dc.yml")
+    check("`diffCoverage: {}` is on (enabled defaults to true), never off", res["status"] == "error", res)
+
+    # #1888: the record T1 writes after running pull-request code never
+    # replaces the select job's `ci-selection` artifact.
+    with open(os.path.join(HERE, "..", "..", ".github", "workflows", "tiered-ci.yml"), encoding="utf-8") as fh:
+        wf = fh.read()
+    check("tiered-ci: coverage goes to its own artifact and nothing overwrites ci-selection",
+          "name: ci-selection-coverage" in wf and "overwrite: true" not in wf
+          and 'sel="$RUNNER_TEMP/coverage-record/ci-selection.json"' in wf, None)
+
+    rc, res, out = run(root, os.path.join(tmp, "absent"), targets=[])
+    check("no targets: no report is expected, and changed code still fails as unloaded (never error, never pass)",
+          rc == 1 and res["status"] == "fail" and "apps/web/src/button.tsx" in files_of(res, "uncovered"), res)
+
+    # added_lines: an added line whose text starts `++ ` shows as `+++ ...` in
+    # the diff and must never be read as the next file's header.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("diff_coverage", TOOL)
+    dc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dc)
+    side = os.path.join(tmp, "side")
+    os.makedirs(side)
+    git(side, "init", "-q")
+    write(side, {"notes.txt": "a\nb\nc\nd\n"})
+    git(side, "add", "-A")
+    git(side, "commit", "-qm", "base")
+    git(side, "tag", "base")
+    write(side, {"notes.txt": "a\n++ b/src/ghost.ts\nb\nc\nd\nz\n"})
+    git(side, "commit", "-qam", "head")
+    got = dc.added_lines(side, "base")
+    check("added_lines: a `++ ` content line is not a file header", got == {"notes.txt": {2, 6}}, got)
 
     os.makedirs(os.path.join(tmp, "empty", "0"))
     rc, res, out = run(root, os.path.join(tmp, "empty"))

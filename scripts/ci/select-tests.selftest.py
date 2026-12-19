@@ -740,6 +740,31 @@ def impact_unit_cases():
     spec = importlib.util.spec_from_file_location("select_tests", SELECTOR)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # git_show: absent at base is None; present but unreadable (a blob a
+    # partial clone lacks) raises, so the adapter widens instead of reading "".
+    gs = tempfile.mkdtemp(prefix="gitshow-")
+    try:
+        gcmd = ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q"], cwd=gs, check=True)
+        os.makedirs(os.path.join(gs, "d"))
+        with open(os.path.join(gs, "d", "m.ts"), "w", encoding="utf-8") as fh:
+            fh.write("export const t = 1;\n")
+        subprocess.run(gcmd + ["add", "-A"], cwd=gs, check=True)
+        subprocess.run(gcmd + ["commit", "-qm", "b"], cwd=gs, check=True)
+        check("git_show: a file present at the revision is read", mod.git_show(gs, "HEAD", "d/m.ts") == "export const t = 1;\n", None)
+        check("git_show: a file absent at the revision is None", mod.git_show(gs, "HEAD", "d/n.ts") is None, None)
+        blob = subprocess.run(["git", "rev-parse", "HEAD:d/m.ts"], cwd=gs, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        obj = os.path.join(gs, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(obj, 0o644)  # git writes objects read-only
+        os.remove(obj)
+        try:
+            mod.git_show(gs, "HEAD", "d/m.ts")
+            check("git_show: an unreadable blob raises, never reads as empty", False)
+        except mod.SelectError:
+            check("git_show: an unreadable blob raises, never reads as empty", True)
+    finally:
+        shutil.rmtree(gs, ignore_errors=True)
     objs, unres = mod.sql_objects(
         "BEGIN;\n-- c; with a semicolon\nALTER TABLE public.\"Orders\" ADD COLUMN IF NOT EXISTS note text DEFAULT 'a;b';\n"
         "CREATE UNIQUE INDEX CONCURRENTLY o_idx ON orders USING btree (tenant_id, lower(email));\n"

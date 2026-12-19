@@ -28,16 +28,24 @@ tools="${MERGED_RESULT_TOOLS:?run me as the merge lane merged-result-check}"
 base="${MERGED_RESULT_BASE:?the merge lane sets MERGED_RESULT_BASE}"
 tip="${MERGED_RESULT_TIP:-}"
 sel="${HOME:-/tmp}/ci-selection-merged.json"
+# The same paths tiered-ci.yml's `config` and `narrowing-state` inputs name;
+# set them in the command when the repository moved either file.
+config="${MERGED_RESULT_SELECT_CONFIG:-.github/ci-select.yml}"
+state="${MERGED_RESULT_NARROWING_STATE:-.github/ci-narrowing.json}"
+if [ -n "${MERGED_RESULT_SELECT_CONFIG:-}" ] && [ ! -f "$config" ]; then
+  echo "merged result: MERGED_RESULT_SELECT_CONFIG names $config, which the merged tree does not have" >&2
+  exit 1
+fi
 
 closure=""
-if [ -n "$tip" ] && git show "$tip:.github/ci-narrowing.json" 2>/dev/null |
+if [ -n "$tip" ] && git show "$tip:$state" 2>/dev/null |
   python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("t2") == "closure" else 1)' 2>/dev/null; then
   closure="--closure"
 fi
 
 # shellcheck disable=SC2086 # $closure is one flag or nothing
 python3 "$tools/select-tests.py" --root . --base "$base" --lane-decision "$tools/lane-decision.sh" \
-  $closure --output "$sel" >/dev/null
+  --config "$config" $closure --output "$sel" >/dev/null
 verdict=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$sel")
 reason=$(python3 -c 'import json,re,sys; print(re.sub(r"[\x00-\x1f]", " ", json.load(open(sys.argv[1]))["reason"]))' "$sel")
 echo "merged result: selection $verdict${closure:+ (closure)} - $reason"
