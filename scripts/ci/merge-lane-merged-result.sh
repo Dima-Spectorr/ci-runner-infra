@@ -340,9 +340,11 @@ lane_merged_result_batch_apply() {
 # same head, in the same relative order (the lane merges in rank order, and a
 # batch merges in stack order). The tip is compared after the fetch, by the
 # caller. Prints `<tip> <lo> <hi> <hi-verdict> <members>` or `none:<reason>`.
-# A resumed state only chooses WHAT to check next; whether anything merges is
-# still decided by a check on the exact stacked tree — this run's, or the green
-# answer an earlier run got on the identical tree (same tip, same heads).
+# A resumed state only chooses WHAT to check next. It is restored from the
+# Actions cache, which anyone who can write that cache can shape, so it is a
+# hint and never a proof: its green prefix is dropped by the caller, and its red
+# prefix is checked again in THIS run before any member is named the culprit.
+# Nothing merges, and nobody is updated, on an answer an earlier run got.
 lane_merged_result_batch_resume() {
   local line="${1:-}" eligible="${2:-}" v='' tip='' lo='' hi='' hv='' members='' m rest
   read -r v tip lo hi hv members <<<"$line"
@@ -362,6 +364,58 @@ lane_merged_result_batch_resume() {
     esac
   done
   echo "$tip $lo $hi $hv $members"
+}
+
+# lane_merged_result_share_room <armed> <tip-verdict> <verdict-share> <N> — how
+# many merges in a row base health lets this pass make, read at the top of the
+# pass, before the first merge clears `LANE_VERDICT_SHARE`. Unarmed: no limit
+# (prints 99). A tip that answered green: N (`merges-per-verdict`). A tip riding
+# a green answer below it (`<h>/<N> on <sha>`): the N-h+1 merges that answer
+# still carries. Anything else (vouched by a window, a chain, the grace clock,
+# or unreadable): 1, because nothing promises the tip after one merge.
+lane_merged_result_share_room() {
+  local armed="${1:-}" verdict="${2:-}" share="${3:-}" n="${4:-1}" used
+  [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] || n=1
+  if [ -z "$armed" ]; then echo 99; return 0; fi
+  if [ "$verdict" = healthy ] && [ -z "$share" ]; then echo "$n"; return 0; fi
+  used="${share%%/*}"
+  if [ -n "$share" ] && [[ "$used" =~ ^[0-9]+$ ]] && [ "$used" -ge 1 ] && [ "$used" -le "$n" ]; then
+    echo $((n - used + 1))
+    return 0
+  fi
+  echo 1
+}
+
+# How long one more merge of a batch takes, for the pass-deadline promise
+# below: the guard's tip read, the fresh pull-request read, the landed read, the
+# merge call, the post-merge reads and the next member's base-health read.
+# Measured at well under this; it is a bound, not an average.
+MERGED_RESULT_BATCH_MERGE_SECS=30
+
+# lane_merged_result_batch_segment <p> <ends> <room-left> <secs-left> — may
+# member <p> (1-based, in merge order) of the cleared prefix start merging?
+#
+# <ends> are the prefix lengths whose OWN stacked tree a check in this run
+# answered green, space-separated. Only after the member that ends one of them
+# is the base on a tree that was checked. A member that is not such an end may
+# start only if this pass can still merge every member up to the next end:
+# <room-left> merges (the pass's action allowance and the base-health share,
+# whichever is smaller, less what the pass already did) and <secs-left> before
+# the pass deadline, one MERGED_RESULT_BATCH_MERGE_SECS per merge after it.
+#
+# Asked once per segment, at its first member; the members after it are
+# already promised. Prints `go:<end>` or `stop:<reason>`.
+lane_merged_result_batch_segment() {
+  local p="${1:-0}" ends="${2:-}" room="${3:-0}" secs="${4:-0}" e end='' rest
+  for e in $ends; do
+    if [ "$e" -ge "$p" ] && { [ -z "$end" ] || [ "$e" -lt "$end" ]; }; then end="$e"; fi
+  done
+  if [ -z "$end" ]; then echo stop:no-checked-end; return 0; fi
+  if [ "$end" -eq "$p" ]; then echo "go:$end"; return 0; fi
+  rest=$((end - p))
+  if [ "$room" -lt $((rest + 1)) ]; then echo "stop:room-$room-for-$((rest + 1))"; return 0; fi
+  if [ "$secs" -le $((rest * MERGED_RESULT_BATCH_MERGE_SECS)) ]; then echo "stop:time-${secs}s-for-$rest-more"; return 0; fi
+  echo "go:$end"
 }
 
 # ---------------------------------------------------------------------------

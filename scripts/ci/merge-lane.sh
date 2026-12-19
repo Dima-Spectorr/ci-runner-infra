@@ -366,6 +366,17 @@ LANE_MRC_BATCH_TIP=''
 LANE_MRC_BATCH_PREV=''
 LANE_MRC_BATCH_PENDING=''
 declare -A LANE_MRC_BATCH_FACTS=()
+# Which prefixes of the cleared queue a check in THIS run answered green on
+# their own stacked tree (`<k> <k>...`), the position of the next member, and
+# the end of the segment already promised (#1820 review, finding 2): a member
+# between two such ends merges only if the pass can still reach the next end.
+# The merges the pass may make in a row, from the action allowance and the
+# base-health share (`lane_merged_result_share_room`, read at the top of the pass).
+LANE_MRC_BATCH_ENDS=''
+LANE_MRC_BATCH_POS=0
+LANE_MRC_BATCH_SEG_END=0
+LANE_MRC_BATCH_ROOM=0
+LANE_MRC_SHARE_ROOM=1
 
 # `-` for an unknown field, never the empty string: every row is split on tabs
 # further down, tab is IFS whitespace, and an empty field would collapse and
@@ -3215,6 +3226,10 @@ one_pass() {
     LANE_TIP_UNVOUCHED="$LANE_BASE_VERDICT"
     echo "::notice::lane: $LANE_HALT_REASON. The queue is read anyway: only a merge '$FULL_CHECK' already tested on ${base_sha:0:8} — a head that contains it, or a green batch built on it — lands before it answers."
   fi
+  # How many merges in a row base health lets this pass make, read NOW: the
+  # first merge clears `LANE_VERDICT_SHARE`. A merged-result batch is never
+  # wider than this, so it never clears more than the pass may merge.
+  LANE_MRC_SHARE_ROOM="$(lane_merged_result_share_room "${LANE_BASE_ARMED:-}" "$LANE_BASE_VERDICT" "${LANE_VERDICT_SHARE:-}" "${MERGES_PER_VERDICT:-1}")"
 
   # Paginated: past a hundred open pull requests on one base, an unpaginated
   # read would make every candidate after the first page permanently invisible
@@ -3941,14 +3956,18 @@ lane_walk() {
   # before the first of them is taken. Only on a base that does not require
   # up-to-date branches, only when the pass may act more than once, and never
   # on a silent tip (there only one tested merge lands). Nothing merges here.
+  # Never wider than the merges the pass may make in a row: the action
+  # allowance, and on an armed base the base-health share (#1820 review).
   LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP='' LANE_MRC_BATCH_PENDING=''
+  LANE_MRC_BATCH_ROOM="$batch"
+  [ "${LANE_MRC_SHARE_ROOM:-1}" -ge "$LANE_MRC_BATCH_ROOM" ] || LANE_MRC_BATCH_ROOM="${LANE_MRC_SHARE_ROOM:-1}"
   if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ] && [ "$MERGED_RESULT_BATCH_MAX" -gt 1 ] && [ "$LANE_STRICT" = 0 ] \
-    && [ "$batch" -gt 1 ] && [ -z "${LANE_TIP_UNVOUCHED:-}" ]; then
+    && [ "$LANE_MRC_BATCH_ROOM" -gt 1 ] && [ -z "${LANE_TIP_UNVOUCHED:-}" ]; then
     local mrc_members=() b_num b_sha b_verdict
     while IFS=$'\t' read -r _ b_num b_sha b_verdict _; do
       [ -n "$b_num" ] || continue
       [ "${b_verdict%%:*}" = merge ] || break
-      [ "${#mrc_members[@]}" -lt "$batch" ] || break
+      [ "${#mrc_members[@]}" -lt "$LANE_MRC_BATCH_ROOM" ] || break
       mrc_members+=("$b_num:$b_sha")
     done <<<"$ranked"
     lane_merged_result_batch ${mrc_members[@]+"${mrc_members[@]}"}
@@ -4561,14 +4580,37 @@ lane_merged_result_guard() {
   if [ "${#LANE_MRC_BATCH_QUEUE[@]}" -gt 0 ] && [[ " ${LANE_MRC_BATCH_QUEUE[*]} " == *" $num:$sha "* ]]; then
     local live=''
     live="$(LANE_SNAP='' gh api "repos/$R/commits/$LANE_BASE" --jq '.sha' 2>/dev/null)" || live=''
+    # NEVER STOP THE BASE ON AN UNCHECKED TREE (#1820 review, finding 2). Only
+    # the member that ends a prefix a check in this run answered green leaves
+    # the base on a checked tree. So the first member of each stretch up to
+    # such an end goes only if this pass can still merge the whole stretch —
+    # its action allowance, its base-health share, its deadline; otherwise the
+    # cleared prefix shrinks to the last checked end, which is where the base
+    # already is. The members inside a promised stretch are not asked again.
+    local seg='' pos=$((${LANE_MRC_BATCH_POS:-0} + 1))
     if [ "${LANE_MRC_BATCH_QUEUE[0]}" = "$num:$sha" ] && [ -n "$LANE_MRC_BATCH_TIP" ] && [ "$live" = "$LANE_MRC_BATCH_TIP" ]; then
+      if [ "$pos" -le "${LANE_MRC_BATCH_SEG_END:-0}" ]; then
+        seg="go:$LANE_MRC_BATCH_SEG_END"
+      else
+        seg="$(lane_merged_result_batch_segment "$pos" "${LANE_MRC_BATCH_ENDS:-}" \
+          $((${LANE_MRC_BATCH_ROOM:-0} - ${PASS_ACTED:-0})) $((${PASS_BUDGET:-600} - ($(date -u +%s) - LANE_STARTED))))"
+      fi
+      if [ "${seg%%:*}" != go ]; then
+        echo "lane: merged-result batch shrunk to its last checked prefix ($((pos - 1)) merged) — #$num starts a stretch this pass cannot finish (${seg#stop:}); #$num and the rest are checked on their own"
+        LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP=''
+      fi
+    fi
+    if [ "${seg%%:*}" = go ]; then
+      LANE_MRC_BATCH_SEG_END="${seg#go:}" LANE_MRC_BATCH_POS="$pos"
       LANE_MRC_BATCH_QUEUE=("${LANE_MRC_BATCH_QUEUE[@]:1}")
       LANE_MRC_LAST="$num $sha ${LANE_MRC_BATCH_FACTS[$num:$sha]:-b - -}"
       LANE_MRC_BATCH_PENDING="$num:$sha" LANE_MRC_BATCH_PREV="$live" LANE_MRC_BATCH_TIP=''
       echo "lane: merged-result #$num ${sha:0:8}: cleared by this pass's batch check, merging onto ${live:0:8}"
       return 0
     fi
-    echo "lane: merged-result batch ended at #$num — $LANE_BASE is ${live:0:8}, the batch expected ${LANE_MRC_BATCH_TIP:-the merge of the member before it} with #${LANE_MRC_BATCH_QUEUE[0]%%:*} next; #$num and the rest are checked on their own"
+    # A refused merge inside a promised stretch lands here too: its tip never
+    # advanced, so nothing after it merges on the batch's verdict.
+    [ -n "$seg" ] || echo "lane: merged-result batch ended at #$num — $LANE_BASE is ${live:0:8}, the batch expected ${LANE_MRC_BATCH_TIP:-the merge of the member before it} with #${LANE_MRC_BATCH_QUEUE[0]%%:*} next; #$num and the rest are checked on their own"
     LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP=''
   fi
   if tip_date="$(gh api "repos/$R/commits/$LANE_BASE" --jq '.commit.committer.date' 2>/dev/null)" && [ -n "$tip_date" ]; then
@@ -4679,9 +4721,9 @@ lane_merged_result_out() {
 # ---------------------------------------------------------------------------
 lane_merged_result_batch() {
   local m members=() eligible state='' resume='' saved_tip='' lo=0 hi=0 hv='-' n step k res rc secs fork would
-  local spent work label i next deferred='' line hi_seen=1
+  local spent work label i next deferred='' line hi_seen=1 greens=''
   LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP='' LANE_MRC_BATCH_PENDING=''
-  LANE_MRC_BATCH_FACTS=()
+  LANE_MRC_BATCH_FACTS=() LANE_MRC_BATCH_ENDS='' LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0
   for m in "$@"; do
     [ -z "${LANE_MRC_DONE[$m]:-}" ] || continue
     members+=("$m")
@@ -4754,7 +4796,7 @@ lane_merged_result_batch() {
     lane_merged_result_out "batch of $k" "$work/out"
     if [ "$MERGED_RESULT_MODE" = report ]; then
       [ "$would" = merge ] || echo "::notice::lane: merged-result batch $label would be '$would' under enforce and bisected; report mode merges as before"
-      lo="$n" hi=0
+      lo="$n" hi=0 greens="$n"
       break
     fi
     next="$(lane_merged_result_batch_apply "$lo" "$hi" "$k" "$would")"
@@ -4762,6 +4804,9 @@ lane_merged_result_batch() {
       echo "::warning::lane: merged-result batch $label answered '$would', which implicates no member — nothing is cleared by it, and each candidate is checked on its own"
       return 0
     fi
+    # A prefix this run's own check answered green on its own stacked tree:
+    # the base may stop on it (`lane_merged_result_batch_segment`).
+    [ "$would" != merge ] || greens="$greens $k"
     if [ "$would" != merge ]; then
       hv="$would" hi_seen=1
       cp "$work/out" "$work/out.red" 2>/dev/null || true
@@ -4776,6 +4821,11 @@ lane_merged_result_batch() {
     LANE_MRC_BATCH_QUEUE+=("${MRC_B_IN[i]}")
     LANE_MRC_BATCH_FACTS[${MRC_B_IN[i]}]='b - -'
   done
+  # The checked ends inside the cleared prefix (lo is always one of them).
+  for k in $greens; do
+    [ "$k" -gt "$lo" ] || LANE_MRC_BATCH_ENDS="$LANE_MRC_BATCH_ENDS $k"
+  done
+  LANE_MRC_BATCH_ENDS="${LANE_MRC_BATCH_ENDS# }"
   # shellcheck disable=SC2153 # MRC_B_TREE is set by mrc_stack, in the module
   if [ "$lo" -gt 0 ]; then
     LANE_MRC_BATCH_FACTS[${MRC_B_IN[lo - 1]}]="0 $MRC_TIP ${MRC_B_TREE[lo - 1]}"

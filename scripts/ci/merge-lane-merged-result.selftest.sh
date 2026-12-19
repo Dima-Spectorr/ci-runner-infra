@@ -313,6 +313,17 @@ eq none:member-gone-or-moved "$(lane_merged_result_batch_resume "v1 $T40 0 3 x 1
 eq none:unreadable "$(lane_merged_result_batch_resume "v2 $T40 0 3 x 1:a" '1:a')" "resume: an unknown version is unreadable"
 eq none:unreadable "$(lane_merged_result_batch_resume "v1 $T40 3 3 x 1:a" '1:a')" "resume: hi must be above lo"
 eq none:unreadable "$(lane_merged_result_batch_resume '' '1:a')" "resume: empty is unreadable"
+eq 99 "$(lane_merged_result_share_room '' unanswered '' 3)" "share room: an unarmed base sets no limit"
+eq 3 "$(lane_merged_result_share_room 1 healthy '' 3)" "share room: a green tip carries merges-per-verdict"
+eq 2 "$(lane_merged_result_share_room 1 unanswered "2/3 on $T40" 3)" "share room: a shared answer carries what is left of it"
+eq 1 "$(lane_merged_result_share_room 1 unanswered '' 3)" "share room: a tip vouched any other way promises one"
+eq 1 "$(lane_merged_result_share_room 1 unanswered 'x/3 on y' 3)" "share room: an unreadable share is one"
+eq go:2 "$(lane_merged_result_batch_segment 2 '2' 0 0)" "segment: the member that ends a checked prefix always goes"
+eq go:4 "$(lane_merged_result_batch_segment 1 '4' 4 600)" "segment: a stretch the pass can finish goes"
+eq stop:room-3-for-4 "$(lane_merged_result_batch_segment 1 '4' 3 600)" "segment: not enough merges left for the stretch"
+eq stop:time-90s-for-3-more "$(lane_merged_result_batch_segment 1 '4' 4 90)" "segment: not enough time left for the stretch"
+eq go:2 "$(lane_merged_result_batch_segment 2 '1 2 4' 1 0)" "segment: the nearest checked end counts"
+eq stop:no-checked-end "$(lane_merged_result_batch_segment 3 '2' 9 600)" "segment: past every checked end nothing goes"
 
 # The mechanics, on the same repository: main is D, E is unrelated to all.
 g checkout -qb e "$BASE0"
@@ -359,6 +370,7 @@ bsim() {
   LANE_STRICT=0 R=remote LANE_BASE=main GITHUB_SERVER_URL="$TMP" LANE_TMP="$(mktemp -d "$TMP/lt.XXXXXX")"
   LANE_STARTED="$(date -u +%s)" MERGED_RESULT_CHECK="$CHECK" MERGED_RESULT_IMAGE=img MERGED_RESULT_TIMEOUT=30
   MERGED_RESULT_MODE=enforce MERGED_RESULT_BATCH_MAX=4 MERGED_RESULT_STATE_FILE='' MERGED_RESULT_STATE_SAVED=''
+  LANE_MRC_BATCH_ROOM=4 LANE_MRC_BATCH_ENDS='' LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0 PASS_ACTED=0 PASS_BUDGET=600
   declare -gA LANE_MRC_DONE=() LANE_MRC_HELD=() LANE_MRC_BATCH_FACTS=()
   GH_LOG="$(mktemp "$TMP/gh.XXXXXX")" BLOG="$(mktemp "$TMP/blog.XXXXXX")"
 }
@@ -447,6 +459,49 @@ batch_defers_then_resumes() { (
   [ -s "$MERGED_RESULT_STATE_FILE" ] && bfail "a finished bisection leaves no state"
   exit 0
 ) }
+# FINDING 2 (#1820 review): a member that does not end a checked prefix starts
+# merging only when the pass can still reach the next checked end; otherwise
+# the cleared prefix shrinks to the last checked end, where the base already is.
+batch_budget_stops_mid_prefix() { (
+  bsim
+  lane_merged_result_batch "1:$PR_A" "5:$PR_E" >"$BLOG" 2>&1
+  [ "$LANE_MRC_BATCH_ENDS" = 2 ] || bfail "a green whole stack is one checked end: '$LANE_MRC_BATCH_ENDS'"
+  MERGED_RESULT_CHECK=''   # past the batch, the guard's own path is `off` here
+  # The action allowance / base-health share cannot carry both: nothing merges.
+  LANE_MRC_BATCH_ROOM=1 PASS_ACTED=0 PASS_BUDGET=600 GH_OUT="$PR_D"
+  lane_merged_result_guard 1 "$PR_A" >"$BLOG" 2>&1
+  grep -q 'shrunk to its last checked prefix (0 merged) — #1 .*(room-1-for-2)' "$BLOG" || bfail "room: $(cat "$BLOG")"
+  grep -q 'cleared by this pass' "$BLOG" && bfail "the first member of an unfinishable stretch is not cleared"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "the queue is emptied"
+  # The deadline cannot carry the second merge: nothing merges either.
+  LANE_MRC_BATCH_QUEUE=("1:$PR_A" "5:$PR_E") LANE_MRC_BATCH_TIP="$PR_D" LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0
+  LANE_MRC_BATCH_ROOM=4 PASS_BUDGET=$(($(date -u +%s) - LANE_STARTED + 20))
+  lane_merged_result_guard 1 "$PR_A" >"$BLOG" 2>&1
+  grep -q 'shrunk .*(time-' "$BLOG" || bfail "time: $(cat "$BLOG")"
+  # Room and time for the stretch: the first goes, and the second is already
+  # promised, so a spent allowance or deadline does not strand it.
+  LANE_MRC_BATCH_QUEUE=("1:$PR_A" "5:$PR_E") LANE_MRC_BATCH_TIP="$PR_D" LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0
+  LANE_MRC_BATCH_ROOM=2 PASS_BUDGET=600
+  lane_merged_result_guard 1 "$PR_A" >"$BLOG" 2>&1 || bfail "a stretch the pass can finish starts: $(cat "$BLOG")"
+  GH_OUT="newtip1 $PR_D"
+  lane_merged_result_batch_advance >>"$BLOG"
+  PASS_ACTED=2 PASS_BUDGET=1 GH_OUT=newtip1
+  lane_merged_result_guard 5 "$PR_E" >>"$BLOG" 2>&1
+  grep -q '^lane: merged-result #5 .*cleared by this pass' "$BLOG" || bfail "the promised end goes: $(cat "$BLOG")"
+  # Two checked ends, 1 and 3, and room for two: the first end merges, the
+  # stretch to 3 needs two more and gets one, so the base stays on prefix 1.
+  LANE_MRC_BATCH_QUEUE=("1:a1" "2:b2" "3:c3") LANE_MRC_BATCH_TIP=t0 LANE_MRC_BATCH_ENDS='1 3'
+  LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0 LANE_MRC_BATCH_ROOM=2 PASS_ACTED=0 PASS_BUDGET=600 GH_OUT=t0
+  lane_merged_result_guard 1 a1 >"$BLOG" 2>&1
+  GH_OUT="t1 t0"
+  lane_merged_result_batch_advance >>"$BLOG"
+  PASS_ACTED=1 GH_OUT=t1
+  lane_merged_result_guard 2 b2 >>"$BLOG" 2>&1
+  grep -q '^lane: merged-result #1 .*cleared by this pass' "$BLOG" || bfail "a checked end of one merges: $(cat "$BLOG")"
+  grep -q 'shrunk to its last checked prefix (1 merged) — #2 .*(room-1-for-2)' "$BLOG" || bfail "the stretch to 3 is cut: $(cat "$BLOG")"
+  grep -q 'batch ended at' "$BLOG" && bfail "a shrink is not reported as a foreign tip"
+  exit 0
+) }
 batch_of_one_is_todays_check() { (
   bsim
   : >"$FAKE_DOCKER_LOG"
@@ -459,7 +514,7 @@ batch_of_one_is_todays_check() { (
   exit 0
 ) }
 for prop in batch_bisects_to_the_breaking_member batch_green_clears_all_in_order batch_ends_on_a_foreign_tip_or_order \
-  batch_defers_then_resumes batch_of_one_is_todays_check; do
+  batch_defers_then_resumes batch_budget_stops_mid_prefix batch_of_one_is_todays_check; do
   if out="$($prop 2>&1)"; then ok; else bad "$prop: $out"; fi
 done
 unset GH_TOKEN MERGED_RESULT_READ_TOKEN

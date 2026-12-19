@@ -2335,6 +2335,20 @@ top N merges are merged, in rank order, onto the live tip in one throwaway tree
   member merges only onto the tip the previous member's merge made, directly on
   the one it was cleared on. Any other tip (a push in between, a member that
   did not land) ends the batch, and the rest are checked one by one, as before.
+- **The base never stops on a tree no check in this run passed.** Only the
+  member that ends a prefix whose own stacked tree a check *in this run*
+  answered green (a *checked end*) leaves the base on a checked tree. The
+  members before it merge on the promise that the pass reaches that end. So
+  the first member of each stretch up to a checked end starts only if the pass
+  can still merge the whole stretch: its action allowance (`max-actions` less
+  what it already did), its base-health share (on an armed base:
+  `merges-per-verdict` on a tip that answered green, what is left of a shared
+  answer, otherwise 1), and its deadline (`pass-budget-seconds`, 30s per merge
+  still to come). If it cannot, the cleared prefix shrinks to the last checked
+  end, which is where the base already is, and the rest are checked one by one
+  (log: `batch shrunk to its last checked prefix`). The batch is also never
+  wider than the allowance and the share, so on an armed base with
+  `merges-per-verdict: 1` no batch runs at all.
 - **Red:** the shortest red **prefix** is found by bisection (prefix *k* is
   members 1..*k* stacked on the tip). The member that turns a green prefix red
   gets `update:behind(merged-result-red)` and the usual comment, which names the
@@ -2354,10 +2368,31 @@ two-minute fetch + 15s grace within 720s of the run). A bisection that does not
 fit is **deferred**: the green prefix found so far merges, nothing else merges,
 and the state (`v1 <tip> <lo> <hi> <verdict> <members>`) is kept in the Actions
 cache (`.merge-lane-state`, restored and saved around the lane step only when a
-check is declared). The next run resumes it only for the same tip and the same
-heads in the same order. Otherwise it starts a fresh batch. The state only
-chooses what to check next. With a ~400s check that is one check per run, so a
-red batch of 4 finds its culprit in three runs, while a green one merges four.
+check is declared). The cache key is `merge-lane-mrc:<base>:<run>-<attempt>`,
+restored by the prefix `merge-lane-mrc:<base>:`. A branch name cannot contain
+`:`, so one base's prefix never matches another base's state. The next run
+resumes it only for the same tip and the same heads in the same order.
+Otherwise it starts a fresh batch.
+
+**A resume is a fresh check.** Anyone who can write the repository's Actions
+cache can shape the state, so it is a hint, never a proof. Its green prefix is
+dropped: nothing merges on a green answer an earlier run got. Its red prefix
+only picks the next prefix to check, and that prefix is checked again in this
+run before any member is named the culprit or updated. With a ~400s check that
+is one check per run, so a red batch of 4 finds its culprit in about three
+runs, while a green one merges four.
+
+**What no budget can predict.** GitHub can still refuse a merge inside a
+promised stretch (a conflict that appeared, a ruleset, a 5xx), and the fresh
+pre-merge read can still hold a member (a label removed, a draft flipped, the
+head already on the base). Then the base stays on an intermediate tree that no
+merged-result check passed. The lane bounds it, it does not prevent it: the
+held member's merge did not land, so the batch's expected tip never advances
+and **nothing further merges on that batch's verdict**. The rest of the stretch
+is checked one by one, and every later merged-result check, single or batched,
+builds on the live tip, so the next merge onto it is a checked tree that
+contains it. The intermediate tip itself is answered only by base health, as
+any merge is.
 
 **The facts.** A prefix of one gets exactly a single check's facts. A larger
 prefix gets `MERGED_RESULT_BASE` = the merge base of the tip and every head in
@@ -2365,13 +2400,19 @@ it, `MERGED_RESULT_HEAD` = the prefix's stacked merge commit,
 `MERGED_RESULT_PR` = the numbers comma-joined (one token, so a
 `merged-result-summary: pr=…` field stays one field), and
 `MERGED_RESULT_PRS` / `MERGED_RESULT_HEADS` = every member's number and head,
-space-separated in merge order. **A check that compares "both sides"** (what
-the head changed against what the tip changed since the fork) must treat each
-member as a side of its own from `MERGED_RESULT_HEADS`. With `HEAD` set to the
-stacked commit, the head side contains the tip side, and a break between two
-members that the tip never touched would not be compared. A check that diffs
+space-separated in merge order.
+
+**The caller contract, before you raise `merged-result-batch-max` above 1.**
+In a batch your check gets `MERGED_RESULT_HEADS` (all member heads, in merge
+order), `MERGED_RESULT_PRS` (their numbers), `MERGED_RESULT_HEAD` (the stacked
+merge commit), `MERGED_RESULT_TIP`, and `MERGED_RESULT_BASE` (the merge base of
+the tip and every head). A check that compares "head side against tip side"
+(what the head changed against what the tip changed since the fork) must treat
+**each member as its own side**, from `MERGED_RESULT_HEADS`. With `HEAD` set to
+the stacked commit, the head side contains every member, so a break between two
+members that the tip never touched is never compared. A check that diffs
 `MERGED_RESULT_BASE` against the tree (such as `merged-result-scoped.sh`) needs
-no change.
+no change. Until your check meets this, set `merged-result-batch-max: 1`.
 
 Each check logs one line in the single check's shape:
 
@@ -2385,8 +2426,8 @@ everything merges as before.
 
 **Rules it keeps.** `merged-result-batch-max: 1` is the per-candidate check,
 unchanged. A batch runs only off a strict base, when the pass may act more than
-once (`max-actions`), and never on a silent tip. Merging all N in one pass on an
-armed base also needs `merges-per-verdict` ≥ N, or the vouch. Only the last
+once (`max-actions`) and base health lets it merge more than once in a row, and
+never on a silent tip. It is never wider than that room. Only the last
 cleared member's merge produces the exact tree that was checked, so only it can
 vouch (`merged-result-vouch-max`). The others log `no:batch-member-not-last`.
 
