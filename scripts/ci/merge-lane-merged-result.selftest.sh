@@ -347,7 +347,7 @@ eq "$BASE0|$PR_D|${MRC_B_COMMIT[1]}|1,2|1 2|$PR_A $PR_B" "$(cat "$BW/out")" "bat
 bcheck 1 "$BFACTS" >/dev/null
 eq "$BASE0|$PR_D|$PR_A|1|1|$PR_A" "$(cat "$BW/out")" "batch facts: a prefix of one is a single check's facts"
 grep -q -- '-e MERGED_RESULT_PRS=1 2' "$FAKE_DOCKER_LOG" && ok || bad "a batch check hands MERGED_RESULT_PRS to the container"
-grep -q -- '--name merge-lane-mrc-local-1-2-' "$FAKE_DOCKER_LOG" && ok || bad "a batch's container name has no comma"
+grep -qE -- '--name merge-lane-mrc-[^ ]+-1-2-[0-9]+' "$FAKE_DOCKER_LOG" && ok || bad "a batch's container name has no comma"
 eq 0 "$(find "$BW" -maxdepth 1 -name 'run.*' | wc -l | tr -d ' ')" "batch: every container directory is discarded"
 mrc_stack "$BW" "$REMOTE" main "1:$PR_A" "5:$PR_B" 2>/dev/null
 eq "1:$PR_A" "${MRC_B_IN[*]}" "stack: a head that is not the walk's is skipped"
