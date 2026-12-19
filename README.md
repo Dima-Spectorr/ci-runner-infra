@@ -1336,6 +1336,9 @@ scripts/ci/lane-decision.sh      pure CI-lane rule (unit-tested)
 scripts/ci/select-tests.py       changed files -> the tests to run first (T1);
                                  one adapter per language (unit-tested)
 scripts/ci/run-selection.py      runs a selection's targets with their runner
+scripts/ci/diff-coverage.py      changed lines no selected test executed (T1 gate)
+scripts/ci/narrowing-state.py    nightly decision: T2 package-level or closure
+scripts/ci/merged-result-scoped.sh  the scoped set, re-run by the merge lane
 scripts/ci/tiered-rollup.sh      when a tiered run adds up to green (unit-tested)
 .github/workflows/tiered-ci.yml  the reusable T0 -> T1 -> T2 workflow
 .github/workflows/ci-measure.yml  weekly CI metric per fleet repository (CI_MEASURE_REPOS)

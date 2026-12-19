@@ -432,6 +432,11 @@ jobs:
             if [ -z "$c" ]; then c='python3 .tiered-ci-impl/scripts/ci/run-selection.py "$CI_SELECTION"'; fi
             m=$(jq -cn --arg c "$c" '[{name: "closure", command: $c}]')
             echo "matrix=$m" >>"$GITHUB_OUTPUT"
+            if [ -n "$T2_MATRIX$T2_COMMAND" ]; then
+              legs=$(jq -r 'map(.name) | join(", ")' <<<"${T2_MATRIX:-[]}" 2>/dev/null || true)
+              echo "::notice title=tiered-ci::T2 narrowed to the closure; the package-level T2 (${legs:-t2-command}) does not run on this pull request"
+              echo "- T2 closure replaces the package-level legs: ${legs:-t2-command}" >>"$GITHUB_STEP_SUMMARY"
+            fi
             exit 0
           fi
           if [ "$T2_EXTERNAL" = true ]; then
@@ -541,7 +546,8 @@ jobs:
           bad=0
           while IFS=$'\t' read -r snap cmd; do
             echo "::group::regenerate $snap"
-            bash -euo pipefail -c "$cmd"
+            # stdin is the loop's list: a command that reads stdin would eat it
+            bash -euo pipefail -c "$cmd" </dev/null
             echo "::endgroup::"
             if ! git diff --quiet -- "$snap" || [ -n "$(git ls-files --others --exclude-standard -- "$snap")" ]; then
               echo "::error file=$snap,title=contract snapshot::regenerating $snap changes it - commit the regenerated snapshot so the contract stop compares the real API"
@@ -580,16 +586,20 @@ jobs:
           fi
 
       - name: Changed-line coverage
+        id: coverage
         if: steps.tests.outputs.diff-coverage == 'on'
         env:
           BASE_REF: ${{ github.base_ref }}
           CONFIG: ${{ inputs.config }}
         run: |
           set -euo pipefail
-          sel="$RUNNER_TEMP/selection/ci-selection.json"
+          # The select job's record stays as it wrote it: this job has run the
+          # pull request's code, so what it writes goes to its own artifact.
+          mkdir -p "$RUNNER_TEMP/coverage-record"
+          sel="$RUNNER_TEMP/coverage-record/ci-selection.json"
           rc=0
-          python3 .tiered-ci-impl/scripts/ci/diff-coverage.py --selection "$sel" --base "origin/$BASE_REF" \
-            --coverage-dir "$RUNNER_TEMP/coverage" --config "$CONFIG" --output "$sel" || rc=$?
+          python3 .tiered-ci-impl/scripts/ci/diff-coverage.py --selection "$RUNNER_TEMP/selection/ci-selection.json" \
+            --base "origin/$BASE_REF" --coverage-dir "$RUNNER_TEMP/coverage" --config "$CONFIG" --output "$sel" || rc=$?
           {
             echo "### Changed-line coverage"
             python3 -c 'import json,re,sys
@@ -600,15 +610,18 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
           exit "$rc"
 
-      # The record now carries diff_coverage: the nightly miss check reads it.
-      - name: Re-upload the selection record with its coverage
-        if: ${{ !cancelled() && steps.tests.outputs.diff-coverage == 'on' }}
+      # The record with diff_coverage, under its own name: `ci-selection` (which
+      # the closure T2 and the nightly miss check trust) is never replaced by a
+      # job that ran pull-request code (#1888).
+      - name: Upload the changed-line coverage record
+        # Only when the gate ran (red or green): a failed test step skips it,
+        # and then there is no record to upload.
+        if: ${{ !cancelled() && steps.coverage.outcome != 'skipped' && steps.tests.outputs.diff-coverage == 'on' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ci-selection
-          path: ${{ runner.temp }}/selection/
+          name: ci-selection-coverage
+          path: ${{ runner.temp }}/coverage-record/
           retention-days: 30
-          overwrite: true
           if-no-files-found: error
 
       # Route-scoped E2E (#1886, claude-config reference/e2e-ci-policy.md §5).

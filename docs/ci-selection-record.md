@@ -29,7 +29,7 @@ holds `ci-selection.json`, which is the selector's output unchanged:
 | `closure` | bool | the unbounded walk (`--closure`) |
 | `impact` | object | what the db and contract adapters resolved (#1886), as listed in [ci-tiered-model.md § Impact selection](ci-tiered-model.md#impact-selection--db-contracts-routes-diffcoverage-1886): `db.objects` (`{table, column}`, `*` = the whole table), `db.references`, `db.unresolved`, `db.shared`, `db.whole_packages`, `contracts[].status` (`equal`, `ops`, `all`), `operations`, `consumers` |
 | `e2e` | object \| null | route scope: `mode` (`none`, `routes`, `smoke`, `full`), `routes`, `specs`, `grep`; `null` when the repository declares no `routes` |
-| `diff_coverage` | object | added by T1 when `diffCoverage` is declared: `status`, `uncovered`, `waived`, `expired_waivers` (same section) |
+| `diff_coverage` | object | when `diffCoverage` is declared, T1 writes a copy of the record with this field to its own artifact, `ci-selection-coverage`: `status`, `uncovered`, `waived`, `expired_waivers` (same section). `ci-selection` itself stays as `select` wrote it, because T1 runs the pull request's code |
 
 What each verdict means for the run:
 

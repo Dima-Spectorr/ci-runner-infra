@@ -79,9 +79,14 @@ def added_lines(root, base):
     mb = git(root, "merge-base", base, "HEAD").strip()
     out = git(root, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff",
               "--src-prefix=a/", "--dst-prefix=b/", "-U0", mb, "HEAD")
-    files, cur = {}, None
+    files, cur, header = {}, None, False
     for line in out.splitlines():
-        if line.startswith("+++ "):
+        # A `+++ ` line is a header only between `diff --git` and the first
+        # hunk: an added line whose text starts with `++ ` reads the same.
+        if line.startswith("diff --git "):
+            header = True
+            continue
+        if header and line.startswith("+++ "):
             path = line[4:].rstrip("\t")
             if path.startswith('"') and path.endswith('"'):
                 path = path[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
@@ -92,7 +97,9 @@ def added_lines(root, base):
             else:
                 raise CovError("cannot read the diff header %r" % line)
             continue
-        m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+        m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line) if line.startswith("@@") else None
+        if m:
+            header = False
         if m and cur:
             n, c = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
             if c:
@@ -356,14 +363,19 @@ def main(argv):
     try:
         config, _ = mod.load_config(a.config or os.path.join(root, ".github", "ci-select.yml"))
         dc = config.get("diffCoverage")
-        if not dc or dc.get("enabled") is False:
+        if dc is None or dc.get("enabled") is False:
             res = {"status": "off"}
         elif rec.get("verdict") != "targets":
             res = {"status": "not-run", "reason": "verdict %s: T1 ran no selection" % rec.get("verdict")}
         else:
             today = a.today or datetime.date.today().isoformat()
             tracked = set(git(root, "ls-files").splitlines())
-            cov, n = read_reports(a.coverage_dir, root, tracked, dc.get("reports"), mod)
+            if rec.get("targets"):
+                cov, n = read_reports(a.coverage_dir, root, tracked, dc.get("reports"), mod)
+            else:
+                # Nothing ran, so nothing wrote a report: changed code still
+                # fails below as "no selected test loaded this file".
+                cov, n = {}, 0
             res = evaluate(root, rec, config, added_lines(root, a.base), cov, today, mod)
             res["reports"] = n
     except Exception as exc:  # unknown is never a pass

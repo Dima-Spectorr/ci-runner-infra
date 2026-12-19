@@ -9,7 +9,7 @@ step may be. Epic: [#1796](https://github.com/Dima-Spectorr/ci-runner-infra/issu
 | Tier | When | Runs | Published as |
 |---|---|---|---|
 | **T0 lane** | every push | `none` / `partial` / `full` | `scripts/ci/lane-decision.sh` |
-| **T1 impact** | every push of a pull request | changed tests + importers to depth 2 + declared always-run tests + lint of changed files | `scripts/ci/select-tests.py` (this page) |
+| **T1 impact** | every push of a pull request | changed tests + importers to depth 2 + declared always-run tests + lint of changed files; with `db` / `contracts` / `routes` declared, the column, contract and route reach, contract snapshot regeneration, changed-line coverage and the browser specs the change reaches | `scripts/ci/select-tests.py` (this page) |
 | **T2 full-affected** | after T1 is green | exactly what the repository runs today: package-level build, type-check, lint, test | the consumer's own commands |
 | **T3 nightly full** | default branch, daily | everything | the consumer's own schedule |
 
@@ -247,8 +247,10 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
   declared, T1 runs the selection with `run-selection.py --coverage DIR` (each
   runner writes lcov, Go a coverprofile, with the package's own thresholds
   zeroed: a selection covers a slice by design), then `diff-coverage.py
-  --selection … --base … --coverage-dir DIR` adds `diff_coverage` to the
-  record: `status` (`pass`, `fail`, `error`, `off`, `not-run`), `uncovered`
+  --selection … --base … --coverage-dir DIR` writes a copy of the record with
+  `diff_coverage` to the artifact `ci-selection-coverage` (never over
+  `ci-selection`, which a job running pull-request code must not replace):
+  `status` (`pass`, `fail`, `error`, `off`, `not-run`), `uncovered`
   (`{file, lines, why}` per file), `waived`, `expired_waivers`,
   `checked_lines`, `covered_lines`. A changed line of real code that no
   selected test executed fails T1 — a selection miss (widen) or a missing

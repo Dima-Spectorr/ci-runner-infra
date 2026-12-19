@@ -2212,7 +2212,8 @@ hold placed while it ran is still honoured:
 
 The lane fetches the tip and the head, merges them locally (the *merged
 result*), and runs the command on that tree with `MERGED_RESULT_BASE` (the fork
-point), `MERGED_RESULT_TIP`, `MERGED_RESULT_HEAD` and `MERGED_RESULT_PR` set.
+point), `MERGED_RESULT_TIP`, `MERGED_RESULT_HEAD`, `MERGED_RESULT_PR` and
+`MERGED_RESULT_TOOLS` (a read-only copy of this release's selector, see below) set.
 Diffing against `MERGED_RESULT_BASE` covers everything the candidate **and** the
 commits it is behind touched, which is the union a pairwise break lives in.
 
@@ -2231,7 +2232,10 @@ tests T1 would pick for that union:
 script selects against `MERGED_RESULT_BASE`, adds `--closure` when
 `.github/ci-narrowing.json` on the tip says `closure`, exits 0 on `none`, runs
 the targets, and exits 1 on `full`, which in enforce mode updates the branch so
-its own full CI runs.
+its own full CI runs. A repository that moved either file (tiered-ci.yml's
+`config` / `narrowing-state` inputs) sets `MERGED_RESULT_SELECT_CONFIG` /
+`MERGED_RESULT_NARROWING_STATE` in the command; a named config the merged tree
+lacks is red, never the defaults.
 
 | result | enforce | report |
 |---|---|---|
@@ -2260,7 +2264,8 @@ process with the same uid can read the lane's environment through `/proc`. In a
 container it sees its own throwaway repository checked out at the merged commit. That
 repository is a fresh directory for every check and is never reused,
 plus the lane's object store mounted read-only (borrowed through `alternates`,
-so nothing is copied). It sees no token, no docker socket, and no host process.
+so nothing is copied), and the copy of the selector tools mounted read-only
+over it, so the pull request's code cannot rewrite what judges it. It sees no token, no docker socket, and no host process.
 The lane's own repository is never mounted writable, because a hook or config
 line planted there would run in the lane's next git call. Every host-side git
 call also runs with hooks off and without the token in its environment. The
@@ -2286,8 +2291,8 @@ plus the names a caller lists in `merged-result-env-passthrough` (below).
 On a busy base almost every candidate is behind, so it runs on almost every
 merge. A check of `T` seconds caps the lane at about `3600 / T` merges an hour.
 On top of that, the first check in a run pays one full fetch. Keep the command
-at compile level, filtered to what changed, and give it a timeout you can
-afford. A check that times out becomes an update, which costs the full CI run
+at compile level, or the scoped test set (`merged-result-scoped.sh`), filtered
+to what changed, and give it a timeout you can afford. A check that times out becomes an update, which costs the full CI run
 that strict up-to-date would have charged anyway. Turning strict on instead
 costs a full CI run for *every* behind pull request on *every* merge. The check
 costs one compile-level run per merge, and a full CI run only for the

@@ -44,10 +44,20 @@ import datetime
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 STATES = ("package", "closure")
+
+
+def usable_since(current):
+    """The state's `since` when it is a real date, else None."""
+    try:
+        return datetime.date.fromisoformat(str((current or {}).get("since"))).isoformat()
+    except ValueError:
+        return None
 
 
 def decide(current, last_miss, t3_runs, today, clean_days=30, min_runs=20, open_misses=0):
@@ -56,12 +66,15 @@ def decide(current, last_miss, t3_runs, today, clean_days=30, min_runs=20, open_
     -> (new_state, changed, evidence)."""
     cur = dict(current or {})
     t2 = cur.get("t2") if cur.get("t2") in STATES else "package"
-    since = cur.get("since") or today
+    dated = usable_since(cur) is not None
+    since = cur["since"] if dated else today
     anchor = max(since, last_miss) if last_miss else since
     clean = (datetime.date.fromisoformat(today) - datetime.date.fromisoformat(anchor)).days
     ev = {"since": since, "last_miss": last_miss, "clean_days": clean, "t3_runs": t3_runs,
           "need_clean_days": clean_days, "need_t3_runs": min_runs, "open_misses": open_misses}
-    if current is None or cur.get("t2") not in STATES:
+    # No usable `since` would anchor on today every night: a closure that never
+    # reverts, a package that never promotes. Unreadable restarts the measure.
+    if current is None or cur.get("t2") not in STATES or not dated:
         return ({"t2": "package", "since": today, "decided": today,
                  "reason": "measuring starts: T2 stays package-level until %d clean days" % clean_days},
                 True, ev)
@@ -76,13 +89,24 @@ def decide(current, last_miss, t3_runs, today, clean_days=30, min_runs=20, open_
     return cur, False, ev
 
 
-def api(path, token):
+def api(path, token, tries=3, sleep=time.sleep):
+    """One GitHub API read. A network error, a 5xx or a 429 is retried with
+    backoff; anything else (a 404, a bad token) fails at once."""
     base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     req = urllib.request.Request(base + path, headers={
         "Accept": "application/vnd.github+json", "Authorization": "Bearer " + token,
         "X-GitHub-Api-Version": "2022-11-28"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode())
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 and exc.code != 429 or attempt == tries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == tries - 1:
+                raise
+        sleep(5 * 2 ** attempt)
 
 
 def is_bot(item):
@@ -148,8 +172,9 @@ def main(argv):
             current = {"t2": "invalid"}   # rewritten as package: unreadable is never closure
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     try:
-        last, open_misses = newest_miss(a.repo, token, (current or {}).get("since"))
-        since = (current or {}).get("since") or today
+        # An unusable `since` is read as today here, as decide() reads it.
+        since = usable_since(current) or today
+        last, open_misses = newest_miss(a.repo, token, usable_since(current))
         start = max(since, last) if last else since
         runs = t3_runs(a.repo, a.t3_workflow, token, start)
     except Exception as exc:

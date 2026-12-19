@@ -992,13 +992,21 @@ def go_select(root, files, changed, tags=()):
 # consumer, a UI file no route reaches is `@smoke` on every route.
 # ---------------------------------------------------------------------------
 def git_show(root, rev, rel):
-    """The file at `rev`, or None when it did not exist there."""
+    """The file at `rev`, or None when it did not exist there. A file that
+    existed but cannot be read (a blob a partial clone lacks) raises, so the
+    caller widens instead of reading it as empty."""
     if not rev:
+        return None
+    ls = subprocess.run(["git", "ls-tree", "--name-only", rev, "--", rel], cwd=root,
+                        capture_output=True, check=False)
+    if ls.returncode != 0:
+        raise SelectError("cannot list %s at %s" % (rel, rev))
+    if not ls.stdout.strip():
         return None
     p = subprocess.run(["git", "show", "%s:%s" % (rev, rel)], cwd=root,
                        capture_output=True, check=False)
     if p.returncode != 0:
-        return None
+        raise SelectError("cannot read %s at %s: %s" % (rel, rev, p.stderr.decode(errors="replace")[:200]))
     return p.stdout.decode("utf-8", errors="replace")
 
 
