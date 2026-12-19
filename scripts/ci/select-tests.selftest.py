@@ -536,14 +536,21 @@ IMPACT = {
     ".github/bad-db.yml": "version: 1\ndb:\n  migrations: ['sql/**']\n  colums: [x]\n",
     # A declared-map app whose router imports every page (React Router JSX).
     ".github/map.yml": "version: 1\nexclude: ['e2e-admin/**']\nroutes:\n  - app: apps/admin\n    framework: map\n"
-                       "    map: ['src/pages/Orders.tsx=/admin/orders', 'src/pages/Home.tsx=/admin']\n"
-                       "    shell: ['apps/admin/src/App.tsx', 'apps/admin/src/main.tsx']\n"
-                       "    e2e: ['e2e-admin/*.spec.ts']\n",
+                       "    map: ['src/pages/Orders.tsx=/admin/orders', 'src/pages/Home.tsx=/admin', 'src/pages/Login.tsx=/login', 'src/pages/Forbidden.tsx=/403', 'src/pages/Shop.tsx=/shop/*', 'src/pages/Cart.tsx=/shop/cart', 'src/pages/Profile.tsx=/me', 'src/pages/Profile.tsx=/people/:id', 'src/pages/People.tsx=/people']\n"
+                       "    shell: ['apps/admin/src/App.tsx', 'apps/admin/src/main.tsx', 'apps/admin/src/auth/**']\n"
+                       "    e2e: ['e2e-admin/**/*.spec.ts']\n",
     "apps/admin/package.json": '{"name": "@fx/admin", "devDependencies": {"vitest": "1"}}\n',
     "apps/admin/src/main.tsx": "import { App } from './App';\nexport const root = App;\n",
     "apps/admin/src/App.tsx": "import { lazy } from 'react';\n"
                               "const Orders = lazy(() => import('./pages/Orders'));\n"
-                              "const Home = lazy(() => import('./pages/Home'));\nexport const App = [Orders, Home];\n",
+                              "const Home = lazy(() => import('./pages/Home'));\n"
+                              "const Shop = lazy(() => import('./pages/Shop'));\n"
+                              "const Cart = lazy(() => import('./pages/Cart'));\n"
+                              "const Profile = lazy(() => import('./pages/Profile'));\n"
+                              "const Login = lazy(() => import('./pages/Login'));\n"
+                              "const Forbidden = lazy(() => import('./pages/Forbidden'));\n"
+                              "const People = lazy(() => import('./pages/People'));\n"
+                              "export const App = [Orders, Home, Shop, Cart, Profile, Login, Forbidden, People];\n",
     "apps/admin/src/pages/Orders.tsx": "import { Badge } from '../components/Badge';\nexport default () => Badge;\n",
     "apps/admin/src/pages/Orders.test.tsx": "import O from './Orders';\ntest('o', () => O);\n",
     "apps/admin/src/pages/Home.tsx": "import { OrdersModal } from '../components/OrdersModal';\nexport default () => OrdersModal;\n",
@@ -552,6 +559,36 @@ IMPACT = {
     "apps/admin/src/components/Badge.tsx": "export const Badge = 1;\n",
     "e2e-admin/orders.spec.ts": "test('orders list @route:/admin/orders', () => 1);\n",
     "e2e-admin/home.spec.ts": "test('home @route:/admin @smoke', () => 1);\n",
+    # The same app with the router left out of `shell`: a guard importing two
+    # pages is not the router, so its pages still reach it.
+    ".github/map-noshell.yml": "version: 1\nroutes:\n  - app: apps/admin\n    framework: map\n"
+                               "    map: ['src/pages/Orders.tsx=/admin/orders', 'src/pages/Login.tsx=/login', 'src/pages/Forbidden.tsx=/403', 'src/pages/Profile.tsx=/me', 'src/pages/Profile.tsx=/people/:id']\n"
+                               "    shell: ['apps/admin/src/auth/**']\n"
+                               "    e2e: ['e2e-admin/**/*.spec.ts']\n",
+    # An auth guard (shell) rendering the login page on every route: not the
+    # router, so a Login change still reaches the shell.
+    "apps/admin/src/pages/Login.tsx": "export default () => 'login';\n",
+    "apps/admin/src/auth/RequireAuth.tsx": "import Login from '../pages/Login';\nimport F from '../pages/Forbidden';\n"
+                                           "export const RequireAuth = [Login, F];\n",
+    "apps/admin/src/pages/Forbidden.tsx": "export default () => 403;\n",
+    # A splat parent hosting descendant routes.
+    "apps/admin/src/pages/Shop.tsx": "export default () => 'shop';\n",
+    "apps/admin/src/pages/Cart.tsx": "export default () => 'cart';\n",
+    # One page the router mounts on two routes.
+    "apps/admin/src/pages/Profile.tsx": "export default () => 'me';\n",
+    # A smoke unit test rendering every page is not the router.
+    "apps/admin/src/routes.test.tsx": "".join("import P%d from './pages/%s';\n" % (i, n) for i, n in enumerate(
+        ["Orders", "Home", "Shop", "Cart", "Profile", "Login", "Forbidden"])) + "test('all', () => 1);\n",
+    "e2e-admin/me.spec.ts": "test('me @route:/me', () => 1);\n",
+    "e2e-admin/people.spec.ts": "test('person @route:/people/:id', () => 1);\n",
+    # A parent page over a route another page's second map entry names.
+    "apps/admin/src/pages/People.tsx": "export default () => 'people';\n",
+    "e2e-admin/people-list.spec.ts": "test('people @route:/people', () => 1);\n",
+    "e2e-admin/cart.spec.ts": "test('cart @route:/shop/cart', () => 1);\n",
+    "e2e-admin/shop.spec.ts": "test('shop @route:/shop/*', () => 1);\n",
+    "e2e-admin/login.spec.ts": "test('login @route:/login', () => 1);\n",
+    # A vendored spec matching the e2e glob is never a route spec.
+    "e2e-admin/vendor/ghost.spec.ts": "test('ghost @route:/admin/orders', () => 1);\n",
 }
 
 
@@ -708,12 +745,36 @@ def impact_cases(root):
     # page is that page's route - not the shell.
     rec = scenario(root, {"apps/admin/src/pages/Orders.tsx": "export default () => 2;\n"}, config=".github/map.yml")
     expect("routes (map): a one-page change runs that page's tests only", rec, "targets",
-           must=["apps/admin/src/pages/Orders.test.tsx"])
+           must=["apps/admin/src/pages/Orders.test.tsx"], must_not=["apps/admin/src/pages/Home.test.tsx"])
     e2e_is("routes (map): ... and its routes' specs, though the router imports the page", rec, "routes",
            routes=["/admin", "/admin/orders"], specs=["e2e-admin/home.spec.ts", "e2e-admin/orders.spec.ts"])
     rec = scenario(root, {"apps/admin/src/components/Badge.tsx": "export const Badge = 2;\n"}, config=".github/map.yml")
     e2e_is("routes (map): a component reaches every page rendering it, through a wrapper into another page",
            rec, "routes", routes=["/admin", "/admin/orders"])
+    # A map names no layouts, so a parent page may render an <Outlet> for the
+    # routes under it: its change runs its child routes' specs too.
+    rec = scenario(root, {"apps/admin/src/pages/Home.tsx": IMPACT["apps/admin/src/pages/Home.tsx"] + "// tweak\n"},
+                   config=".github/map.yml")
+    e2e_is("routes (map): a parent page reaches the routes nested under it", rec, "routes",
+           routes=["/admin", "/admin/orders"], specs=["e2e-admin/home.spec.ts", "e2e-admin/orders.spec.ts"])
+    rec = scenario(root, {"apps/admin/src/pages/Login.tsx": "export default () => 'login2';\n"},
+                   config=".github/map.yml")
+    e2e_is("routes (map): a page a guard rendering two pages imports still reaches the shell: @smoke", rec, "smoke")
+    rec = scenario(root, {"apps/admin/src/pages/Login.tsx": "export default () => 'login3';\n"},
+                   config=".github/map-noshell.yml")
+    e2e_is("routes (map): ... and so when the router is not in `shell`", rec, "smoke")
+    rec = scenario(root, {"apps/admin/src/pages/Profile.tsx": "export default () => 'me3';\n"},
+                   config=".github/map-noshell.yml")
+    e2e_is("routes (map): a page on two routes reaches both", rec, "routes",
+           routes=["/me", "/people/:id"], specs=["e2e-admin/me.spec.ts", "e2e-admin/people.spec.ts"])
+    rec = scenario(root, {"apps/admin/src/pages/Profile.tsx": "export default () => 'me2';\n"}, config=".github/map.yml")
+    e2e_is("routes (map): a page two map entries name is never cut from the router: @smoke", rec, "smoke")
+    rec = scenario(root, {"apps/admin/src/pages/People.tsx": "export default () => 'people2';\n"}, config=".github/map.yml")
+    e2e_is("routes (map): a parent page reaches a child route named by another page's second entry", rec, "routes",
+           routes=["/people", "/people/:id"], specs=["e2e-admin/people-list.spec.ts", "e2e-admin/people.spec.ts"])
+    rec = scenario(root, {"apps/admin/src/pages/Shop.tsx": "export default () => 'shop2';\n"}, config=".github/map.yml")
+    e2e_is("routes (map): a splat parent reaches its descendant routes", rec, "routes",
+           routes=["/shop/*", "/shop/cart"], specs=["e2e-admin/cart.spec.ts", "e2e-admin/shop.spec.ts"])
     rec = scenario(root, {"apps/admin/src/App.tsx": IMPACT["apps/admin/src/App.tsx"] + "// tweak\n"},
                    config=".github/map.yml")
     e2e_is("routes (map): the router itself is the shell: @smoke", rec, "smoke")

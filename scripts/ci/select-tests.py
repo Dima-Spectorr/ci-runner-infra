@@ -101,9 +101,9 @@ import os
 import re
 import subprocess
 import sys
-from collections import deque
+from collections import Counter, deque
 
-SELECTOR_VERSION = "1.3.1"
+SELECTOR_VERSION = "1.3.2"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -1724,6 +1724,7 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
     `@route:` spec, or a change whose HTTP reach is unknown (`unknown`) is
     `@smoke` on every route too - never nothing."""
     smoke, routes, specs, all_routes, per_app = list(unknown), set(), set(), set(), []
+    multi = {}
     for e in entries:
         app = e["app"].strip("/")
         app_files = [f for f in files if f.startswith(app + "/")]
@@ -1735,22 +1736,48 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
         e2e = {f for f in (spec_pool or files)
                if matches_any(f, e.get("e2e") or []) and not matches_any(f, DEFAULT_EXCLUDE)}
         all_routes |= set(pages.values())
-        per_app.append((app, pages, layouts, shell, e2e, e.get("smokeTag") or "@smoke"))
+        if e["framework"] == "map":
+            # A page two map entries name renders on every one of their routes,
+            # and is never cut.
+            pairs = [(glob_re(m.split("=", 1)[0]), m.split("=", 1)[1]) for m in e.get("map") or []]
+            for f in pages:
+                got = [r for g, r in pairs if g.match(f[len(app) + 1:] if app else f)]
+                if len(got) > 1:
+                    multi.setdefault(app, {})[f] = got
+                    all_routes |= set(got)
+        # A declared map names no layouts: any mapped page may render an <Outlet>
+        # for the routes under it, so a page reaches its child routes too.
+        per_app.append((app, pages, layouts, shell, e2e, e.get("smokeTag") or "@smoke",
+                        e["framework"] == "map"))
     e2e_all = set().union(*(x[4] for x in per_app)) if per_app else set()
     specs |= {c for c in changed if c in e2e_all}
     bound = len(walk.importers) + len(starts) + 2
-    # A declared map's router imports every page: the edge from a page or
-    # layout into the shell is that page's route, never the shell. Every other
-    # edge is walked - a wrapper, a barrel or another page that renders it.
+    # A declared map's router imports every page: the edge from a page into
+    # the router is that page's route, never the shell. The cut is taken only
+    # when it is unambiguous: the one non-test file in the app importing the
+    # most of its pages (no tie) is a declared `shell` file, is no page itself,
+    # and imports most of the pages. Anything else - a guard rendering login
+    # and forbidden, a barrel, a page embedding pages, a router whose imports
+    # the graph cannot see - cuts nothing, and the walk stays wide. A page two
+    # map entries name is never cut; other frameworks are not cut at all.
     route_files, shell_files = set(), set()
-    for _, pages, layouts, shell, _, _ in per_app:
-        route_files |= set(pages) | set(layouts)
-        shell_files |= shell
+    for app, pages, _, shell, _, _, nested in per_app:
+        if not nested:
+            continue
+        cuttable = set(pages) - set(multi.get(app, {}))
+        hits = Counter(i for _, i in {(p, i) for p in pages for i, _ in walk.importers.get(p, ())
+                                      if i.startswith(app + "/") and not is_test(i)})
+        top = max(hits.values(), default=0)
+        routers = [i for i, n in hits.items() if n == top]
+        if (len(routers) == 1 and routers[0] in shell and routers[0] not in pages
+                and top >= 2 and top * 2 > len(cuttable)):
+            route_files |= cuttable
+            shell_files |= set(routers)
     for s in sorted(starts):
         if s in e2e_all or is_test(s):
             continue
         one = walk.reach([s], bound, cut=(route_files, shell_files))
-        for app, pages, layouts, shell, e2e, _ in per_app:
+        for app, pages, layouts, shell, e2e, _, nested in per_app:
             inside = [n for n in one if n.startswith(app + "/") and not is_test(n) and n not in e2e]
             if not inside:
                 continue
@@ -1759,9 +1786,15 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
                 smoke.append("%s reaches the app shell (%s)" % (s, hit_shell[0]))
                 continue
             hit = set()
+            app_routes = set(pages.values()) | {r for rs in multi.get(app, {}).values() for r in rs}
             for n in inside:
                 if n in pages:
-                    hit.add(pages[n])
+                    for own in multi.get(app, {}).get(n) or [pages[n]]:
+                        hit.add(own)
+                        if nested:
+                            # A splat parent ('/admin/*') renders its descendants.
+                            pre = re.sub(r"/?\*$", "", own).rstrip("/")
+                            hit |= {r for r in app_routes if r != own and r.startswith(pre + "/")}
                 if n in layouts:
                     pre = layouts[n].rstrip("/")
                     hit |= {r for r in pages.values() if r == layouts[n] or r.startswith(pre + "/")}
