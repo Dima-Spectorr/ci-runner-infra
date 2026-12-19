@@ -26,6 +26,9 @@ holds `ci-selection.json`, which is the selector's output unchanged:
 | `unmapped` | string[] | changed files no adapter could place (left to T2) |
 | `skipped_reason` | string | what T1 left to T2, in words |
 | `depth` | int | import hops used |
+| `closure` | bool | the unbounded walk (`--closure`) |
+| `impact` | object | what the db and contract adapters resolved (#1886): `db.objects` (`{table, column}`, `*` = the whole table), `db.unresolved`, `db.shared`, `contracts[].status` (`equal`, `ops`, `all`) and `operations` |
+| `e2e` | object \| null | route scope: `mode` (`none`, `routes`, `smoke`, `full`), `routes`, `specs`, `grep`; `null` when the repository declares no `routes` |
 
 What each verdict means for the run:
 

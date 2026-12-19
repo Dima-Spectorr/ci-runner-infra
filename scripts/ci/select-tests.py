@@ -22,7 +22,15 @@
 #       "unmapped": ["<changed file no adapter could place>", ...],
 #       "skipped_reason": "..." | null,
 #       "depth": N,            (null with --closure)
-#       "closure": true|false }
+#       "closure": true|false,
+#       "impact": {"db": {...}, "contracts": [...]},   (#1886, see below)
+#       "e2e": null | {"mode": "none|routes|smoke|full", "routes": [...],
+#                      "specs": [...], "grep": "<regex for the runner>"} }
+#
+#   --base REF is the merge base for reading changed files AND, with
+#   --changed-files, for the line-level reads (ORM models) and the contract
+#   snapshot comparison; without it those widen (owning package / every
+#   consumer).
 #
 #   An empty `files` list in a target means "every test in that package" —
 #   the adapter could not narrow below the package, and says so in `reason`.
@@ -95,10 +103,11 @@ import subprocess
 import sys
 from collections import deque
 
-SELECTOR_VERSION = "1.2.0"
+SELECTOR_VERSION = "1.3.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
-CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags"}
+CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
+               "db", "contracts", "routes", "diffCoverage"}
 GO_TAG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 
 TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -207,37 +216,101 @@ def _strip_comment(line):
     return "".join(out).rstrip()
 
 
+_KEY_RE = re.compile(r"""([A-Za-z_][\w./-]*|'[^']*'|"[^"]*")\s*:(?:\s+(.*))?$""")
+
+
+def _inline(val, raw):
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise SelectError("ci-select.yml: multi-line flow list in %r" % raw)
+        inner = val[1:-1].strip()
+        if "[" in inner or "{" in inner:
+            raise SelectError("ci-select.yml: nested flow collection in %r" % raw)
+        return [_scalar(x) for x in inner.split(",")] if inner else []
+    if val.startswith(("{", "|", ">", "&", "*", "!")):
+        raise SelectError("ci-select.yml: unsupported construct in %r" % raw)
+    return _scalar(val)
+
+
+def _is_item(content):
+    return content == "-" or content.startswith("- ")
+
+
+def _yaml_block(lines, i, ind):
+    if _is_item(lines[i][1]):
+        return _yaml_seq(lines, i, ind)
+    return _yaml_map(lines, i, ind)
+
+
+def _yaml_map(lines, i, ind):
+    out = {}
+    while i < len(lines) and lines[i][0] == ind and not _is_item(lines[i][1]):
+        _, content, raw = lines[i]
+        m = _KEY_RE.match(content)
+        if not m:
+            raise SelectError("ci-select.yml: cannot read line %r" % raw)
+        key, val = _scalar(m.group(1)), (m.group(2) or "").strip()
+        if key in out:
+            raise SelectError("ci-select.yml: duplicate key %r" % key)
+        i += 1
+        if val:
+            out[key] = _inline(val, raw)
+        elif i < len(lines) and (lines[i][0] > ind or (lines[i][0] == ind and _is_item(lines[i][1]))):
+            out[key], i = _yaml_block(lines, i, lines[i][0])
+        else:
+            out[key] = None
+    if i < len(lines) and lines[i][0] > ind:
+        raise SelectError("ci-select.yml: cannot read line %r" % lines[i][2])
+    return out, i
+
+
+def _yaml_seq(lines, i, ind):
+    out = []
+    while i < len(lines) and lines[i][0] == ind and _is_item(lines[i][1]):
+        _, content, raw = lines[i]
+        rest = content[1:].strip()
+        if not rest:
+            i += 1
+            if i < len(lines) and lines[i][0] > ind:
+                v, i = _yaml_block(lines, i, lines[i][0])
+            else:
+                v = None
+            out.append(v)
+            continue
+        if not rest.startswith(("'", '"')) and _KEY_RE.match(rest):
+            # `- key: value` opens a mapping whose further keys sit at the
+            # column of `key`.
+            col = ind + len(content) - len(rest)
+            lines[i] = (col, rest, raw)
+            v, i = _yaml_map(lines, i, col)
+            out.append(v)
+            continue
+        out.append(_inline(rest, raw))
+        i += 1
+    if i < len(lines) and lines[i][0] > ind:
+        raise SelectError("ci-select.yml: cannot read line %r" % lines[i][2])
+    return out, i
+
+
 def parse_yaml_subset(text):
-    data, key = {}, None
+    """Block mappings and sequences of scalars, nested by indentation, plus
+    one-line flow lists. Anything else is an error, never an empty value."""
+    lines = []
     for raw in text.splitlines():
         line = _strip_comment(raw)
         if not line.strip() or line.strip() == "---":
             continue
-        if not line.startswith((" ", "\t", "-")):
-            m = re.fullmatch(r"([A-Za-z_][\w-]*)\s*:\s*(.*)", line)
-            if not m:
-                raise SelectError("ci-select.yml: cannot read line %r" % raw)
-            key, val = m.group(1), m.group(2).strip()
-            if val.startswith("["):
-                if not val.endswith("]"):
-                    raise SelectError("ci-select.yml: multi-line flow list for %r" % key)
-                inner = val[1:-1].strip()
-                data[key] = [_scalar(x) for x in inner.split(",")] if inner else []
-            elif val in ("", "|", ">"):
-                if val:
-                    raise SelectError("ci-select.yml: block scalar for %r" % key)
-                data[key] = None
-            else:
-                data[key] = _scalar(val)
-        else:
-            m = re.fullmatch(r"\s*-\s+(.*)", line)
-            if not m or key is None:
-                raise SelectError("ci-select.yml: cannot read line %r" % raw)
-            if data.get(key) is None:
-                data[key] = []
-            if not isinstance(data[key], list):
-                raise SelectError("ci-select.yml: %r mixes a scalar and a list" % key)
-            data[key].append(_scalar(m.group(1)))
+        lead = line[:len(line) - len(line.lstrip())]
+        if "\t" in lead:
+            raise SelectError("ci-select.yml: tab indentation in %r" % raw)
+        lines.append((len(lead), line.strip(), raw))
+    if not lines:
+        return {}
+    data, i = _yaml_block(lines, 0, lines[0][0])
+    if i != len(lines):
+        raise SelectError("ci-select.yml: cannot read line %r" % lines[i][2])
+    if not isinstance(data, dict):
+        raise SelectError("ci-select.yml: top level must be a mapping")
     return data
 
 
@@ -283,7 +356,87 @@ def validate_config(data):
         # an argument (#1805).
         if not isinstance(tags, list) or not all(isinstance(t, str) and GO_TAG_RE.match(t) for t in tags):
             raise SelectError("ci-select.yml: goTags must be a list of Go build-tag names")
+    if data.get("db") is not None:
+        _validate_section("db", data["db"], DB_KEYS, required=("migrations",))
+        for t in data["db"].get("shared") or []:
+            if not SQL_NAME_RE.match(t):
+                raise SelectError("ci-select.yml: db.shared entry %r is not a table name" % t)
+        owner = data["db"].get("owner")
+        if owner is not None and (not isinstance(owner, str) or owner.startswith(("/", "-")) or ".." in owner):
+            raise SelectError("ci-select.yml: db.owner must be a repository-relative directory")
+    for name, keys, req in (("contracts", CONTRACT_KEYS, ("snapshot", "backend", "consumers")),
+                            ("routes", ROUTE_KEYS, ("app", "framework"))):
+        v = data.get(name)
+        if v is None:
+            continue
+        if not isinstance(v, list) or not v:
+            raise SelectError("ci-select.yml: %s must be a non-empty list of mappings" % name)
+        for n, entry in enumerate(v):
+            _validate_section("%s[%d]" % (name, n), entry, keys, required=req)
+    for n, r in enumerate(data.get("routes") or []):
+        if r["framework"] not in ROUTE_FRAMEWORKS:
+            raise SelectError("ci-select.yml: routes[%d].framework %r is not one of %s"
+                              % (n, r["framework"], ", ".join(sorted(ROUTE_FRAMEWORKS))))
+        if (r["framework"] == "map") != bool(r.get("map")):
+            raise SelectError("ci-select.yml: routes[%d]: `map` is required with framework map, "
+                              "and only there (routes come from the framework's files)" % n)
+        for m in r.get("map") or []:
+            if "=" not in m or not m.split("=", 1)[1].startswith("/"):
+                raise SelectError("ci-select.yml: routes[%d].map entry %r is not '<glob>=/<route>'" % (n, m))
+            glob_re(m.split("=", 1)[0])
+    if data.get("diffCoverage") is not None:
+        _validate_section("diffCoverage", data["diffCoverage"], DIFF_COVERAGE_KEYS, required=())
+        for w in data["diffCoverage"].get("waivers") or []:
+            parse_waiver(w)
     return data
+
+
+DB_KEYS = {"migrations": "globs", "models": "globs", "migrationTests": "globs",
+           "securityTests": "globs", "shared": "strings", "owner": "string"}
+CONTRACT_KEYS = {"name": "string", "snapshot": "string", "command": "string",
+                 "backend": "globs", "consumers": "globs", "tests": "globs"}
+ROUTE_KEYS = {"app": "string", "framework": "string", "map": "strings",
+              "shell": "globs", "e2e": "globs", "smokeTag": "string"}
+DIFF_COVERAGE_KEYS = {"enabled": "bool", "include": "globs", "exclude": "globs",
+                      "reports": "globs", "waivers": "strings"}
+ROUTE_FRAMEWORKS = {"next-app", "next-pages", "sveltekit", "nuxt", "remix", "tanstack", "map"}
+SQL_NAME_RE = re.compile(r"^[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)?$")
+WAIVER_RE = re.compile(r"^([^|]+)\|([^|]+)\|(\d{4}-\d{2}-\d{2})$")
+
+
+def parse_waiver(w):
+    """`<glob>|<issue>|<YYYY-MM-DD>`: a changed-line coverage waiver that names
+    the issue tracking the missing test and the day it stops applying."""
+    m = WAIVER_RE.match(w) if isinstance(w, str) else None
+    if not m or not re.search(r"(#\d+|/issues/\d+)$", m.group(2).strip()):
+        raise SelectError("ci-select.yml: diffCoverage waiver %r is not '<glob>|<issue #N or URL>|<YYYY-MM-DD>'" % (w,))
+    glob_re(m.group(1).strip())
+    return m.group(1).strip(), m.group(2).strip(), m.group(3)
+
+
+def _validate_section(name, v, keys, required):
+    if not isinstance(v, dict):
+        raise SelectError("ci-select.yml: %s must be a mapping" % name)
+    unknown = sorted(set(v) - set(keys))
+    if unknown:
+        raise SelectError("ci-select.yml: unknown key(s) in %s: %s" % (name, ", ".join(unknown)))
+    for k in required:
+        if not v.get(k):
+            raise SelectError("ci-select.yml: %s.%s is required" % (name, k))
+    for k, kind in keys.items():
+        x = v.get(k)
+        if x is None:
+            continue
+        if kind in ("globs", "strings"):
+            if not isinstance(x, list) or not all(isinstance(s, str) and s for s in x):
+                raise SelectError("ci-select.yml: %s.%s must be a list of strings" % (name, k))
+            if kind == "globs":
+                for g in x:
+                    glob_re(g)
+        elif kind == "string" and (not isinstance(x, str) or not x):
+            raise SelectError("ci-select.yml: %s.%s must be a string" % (name, k))
+        elif kind == "bool" and not isinstance(x, bool):
+            raise SelectError("ci-select.yml: %s.%s must be true or false" % (name, k))
 
 
 # ---------------------------------------------------------------------------
@@ -819,6 +972,740 @@ def go_select(root, files, changed, tags=()):
 
 
 # ---------------------------------------------------------------------------
+# Impact selection (#1886): the aspects an import graph cannot see.
+#
+#   db         a migration / ORM model change -> the tables and columns it
+#              touches -> the code that names them (SQL text, ORM fields).
+#   contracts  a committed API contract snapshot (OpenAPI, SDL, proto) is the
+#              HTTP edge: equal on base and head -> nothing crosses it; changed
+#              -> the consumers of the changed operations.
+#   routes     UI files -> the routes whose page modules reach them, read from
+#              the framework's file-based routing -> `@route:<path>` E2E specs.
+#
+# Every adapter widens on anything it cannot prove: an unresolved migration
+# statement is the owning package, a changed snapshot it cannot parse is every
+# consumer, a UI file no route reaches is `@smoke` on every route.
+# ---------------------------------------------------------------------------
+def git_show(root, rev, rel):
+    """The file at `rev`, or None when it did not exist there."""
+    if not rev:
+        return None
+    p = subprocess.run(["git", "show", "%s:%s" % (rev, rel)], cwd=root,
+                       capture_output=True, check=False)
+    if p.returncode != 0:
+        return None
+    return p.stdout.decode("utf-8", errors="replace")
+
+
+def changed_lines(root, base_rev, rel):
+    """(added line numbers in head, removed line numbers in base) of one file."""
+    out = run(["git", "diff", "--no-renames", "-U0", base_rev, "HEAD", "--", rel], root)
+    added, removed = set(), set()
+    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", out, re.M):
+        o, oc, n, nc = int(m.group(1)), int(m.group(2) or 1), int(m.group(3)), int(m.group(4) or 1)
+        removed.update(range(o, o + oc))
+        added.update(range(n, n + nc))
+    return added, removed
+
+
+# --- DB: SQL migrations -----------------------------------------------------
+_SQL_IDENT = r'(?:"[^"]+"|[A-Za-z_][\w$]*)'
+_SQL_QNAME = r'(%s(?:\s*\.\s*%s)?)' % (_SQL_IDENT, _SQL_IDENT)
+SQL_IGNORED = re.compile(
+    r"^(begin|commit|end|rollback|start\s+transaction|set\s|reset\s|savepoint\s|release\s|"
+    r"analyze\b|vacuum\b|comment\s+on\s)", re.I)
+
+
+def sql_name(q):
+    """`public."Users"` -> `Users`; `public.users` -> `users` (schema dropped)."""
+    last = re.split(r"\s*\.\s*", q.strip())[-1]
+    return last[1:-1] if last.startswith('"') else last.lower()
+
+
+def sql_statements(text):
+    """Split on `;` outside quotes and comments. A dollar-quoted body is kept
+    whole and marked, since what runs inside it is opaque here."""
+    stmts, cur, i, n = [], [], 0, len(text)
+    dollar = False
+    while i < n:
+        c = text[i]
+        if text.startswith("--", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            cur.append(" ")
+            continue
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == "'" and text.startswith("''", j):
+                    j += 2
+                    continue
+                if text[j] == "'":
+                    break
+                j += 1
+            cur.append("''")
+            i = j + 1
+            continue
+        if c == '"':
+            j = text.find('"', i + 1)
+            j = n - 1 if j < 0 else j
+            cur.append(text[i:j + 1])
+            i = j + 1
+            continue
+        m = re.match(r"\$([A-Za-z_]\w*)?\$", text[i:i + 64]) if c == "$" else None
+        if m:
+            tag = m.group(0)
+            j = text.find(tag, i + len(tag))
+            i = n if j < 0 else j + len(tag)
+            cur.append(" $body$ ")
+            dollar = True
+            continue
+        if c == ";":
+            s = " ".join("".join(cur).split())
+            if s:
+                stmts.append((s, dollar))
+            cur, dollar = [], False
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    s = " ".join("".join(cur).split())
+    if s:
+        stmts.append((s, dollar))
+    return stmts
+
+
+def _split_top(s):
+    out, depth, cur = [], 0, []
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        out.append("".join(cur).strip())
+    return out
+
+
+def _paren_idents(s):
+    """Plain column names inside an index / constraint column list."""
+    names = []
+    for part in _split_top(s):
+        m = re.match(r"\s*(%s)\s*(?:asc|desc|nulls\s+\w+|\w+_ops|collate\s+\S+|\s)*$" % _SQL_IDENT, part, re.I)
+        if not m:
+            return None
+        names.append(sql_name(m.group(1)))
+    return names
+
+
+def sql_objects(text):
+    """-> (objects, unresolved). An object is (table, column-or-'*'). A '*'
+    column means the statement reaches every reader and writer of the table."""
+    objs, unresolved = set(), []
+    for stmt, dollar in sql_statements(text):
+        if SQL_IGNORED.match(stmt):
+            continue
+        if dollar:
+            unresolved.append(stmt[:120])
+            continue
+        low = stmt.lower()
+        m = re.match(r"create\s+(?:(?:global\s+|local\s+)?(?:temp|temporary|unlogged)\s+)?table\s+"
+                     r"(?:if\s+not\s+exists\s+)?" + _SQL_QNAME + r"(.*)$", stmt, re.I)
+        if m:
+            objs.add((sql_name(m.group(1)), "*"))
+            parent = re.search(r"\bpartition\s+of\s+" + _SQL_QNAME, m.group(2), re.I)
+            if parent:
+                objs.add((sql_name(parent.group(1)), "*"))
+            continue
+        m = re.match(r"drop\s+table\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$", stmt, re.I)
+        if m:
+            for q in m.group(1).split(","):
+                objs.add((sql_name(q), "*"))
+            continue
+        m = re.match(r"(?:truncate\s+(?:table\s+)?(?:only\s+)?|delete\s+from\s+(?:only\s+)?|"
+                     r"update\s+(?:only\s+)?|insert\s+into\s+)" + _SQL_QNAME, stmt, re.I)
+        if m:
+            objs.add((sql_name(m.group(1)), "*"))
+            continue
+        m = re.match(r"create\s+(?:unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?"
+                     r"(?:%s\s+)?on\s+(?:only\s+)?%s\s*(?:using\s+\w+\s*)?\((.*)\)(.*)$" % (_SQL_QNAME, _SQL_QNAME),
+                     stmt, re.I)
+        if m:
+            table = sql_name(m.group(2))
+            cols = _paren_idents(m.group(3))
+            if cols is None:
+                objs.add((table, "*"))   # an expression index: every column it might read
+            else:
+                objs.update((table, c) for c in cols)
+            continue
+        m = re.match(r"(?:create|alter|drop)\s+policy\s+(?:if\s+exists\s+)?%s\s+on\s+%s" % (_SQL_IDENT, _SQL_QNAME),
+                     stmt, re.I)
+        if m:
+            objs.add((sql_name(m.group(1)), "*"))
+            continue
+        m = re.match(r"(?:grant|revoke)\s+.+?\s+on\s+(?:table\s+)?(.+?)\s+(?:to|from)\s+", stmt, re.I)
+        if m and not re.match(r"(all\s+tables|schema|function|sequence|database|all\s+)", m.group(1), re.I):
+            for q in m.group(1).split(","):
+                objs.add((sql_name(q), "*"))
+            continue
+        m = re.match(r"alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?" + _SQL_QNAME + r"\s+(.*)$", stmt, re.I)
+        if m:
+            table = sql_name(m.group(1))
+            got = alter_actions(table, m.group(2))
+            if got is None:
+                unresolved.append(stmt[:120])
+            else:
+                objs.update(got)
+            continue
+        if re.match(r"select\s+set_config\b|select\s+pg_advisory", low):
+            continue
+        unresolved.append(stmt[:120])
+    return objs, unresolved
+
+
+def alter_actions(table, actions):
+    out = set()
+    for act in _split_top(actions):
+        a = act.strip()
+        m = re.match(r"add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(%s)\s+(.*)$" % _SQL_IDENT, a, re.I)
+        if m and m.group(1).lower() not in ("constraint", "primary", "unique", "check", "foreign", "exclude"):
+            rest = m.group(2).lower()
+            # NOT NULL without a default breaks every INSERT that omits it:
+            # every writer of the table is reached, not only the column's.
+            if re.search(r"\bnot\s+null\b", rest) and not re.search(r"\bdefault\b|\bgenerated\b", rest):
+                out.add((table, "*"))
+            out.add((table, sql_name(m.group(1))))
+            continue
+        m = re.match(r"(?:drop|alter)\s+(?:column\s+)?(?:if\s+exists\s+)?(%s)" % _SQL_IDENT, a, re.I)
+        if m and m.group(1).lower() not in ("constraint",):
+            out.add((table, sql_name(m.group(1))))
+            continue
+        m = re.match(r"rename\s+(?:column\s+)?(%s)\s+to\s+(%s)$" % (_SQL_IDENT, _SQL_IDENT), a, re.I)
+        if m and m.group(1).lower() not in ("constraint",):
+            out.update({(table, sql_name(m.group(1))), (table, sql_name(m.group(2)))})
+            continue
+        m = re.match(r"rename\s+to\s+(%s)$" % _SQL_IDENT, a, re.I)
+        if m:
+            out.update({(table, "*"), (sql_name(m.group(1)), "*")})
+            continue
+        m = re.match(r"add\s+(?:constraint\s+%s\s+)?(?:unique|primary\s+key)\s*(?:nulls\s+(?:not\s+)?distinct\s*)?\((.*?)\)" % _SQL_IDENT,
+                     a, re.I)
+        if m:
+            cols = _paren_idents(m.group(1))
+            out.update({(table, c) for c in cols} if cols else {(table, "*")})
+            continue
+        m = re.match(r"add\s+(?:constraint\s+%s\s+)?foreign\s+key\s*\((.*?)\)\s*references\s+%s" % (_SQL_IDENT, _SQL_QNAME),
+                     a, re.I)
+        if m:
+            cols = _paren_idents(m.group(1))
+            out.update({(table, c) for c in cols} if cols else {(table, "*")})
+            continue
+        if re.match(r"(add\s+(constraint\s|check\b|exclude\b)|drop\s+constraint\b|validate\s+constraint\b|"
+                    r"rename\s+constraint\b|(enable|disable|force|no\s+force)\s+row\s+level\s+security\b|"
+                    r"(enable|disable)\s+trigger\b|replica\s+identity\b)", a, re.I):
+            out.add((table, "*"))
+            continue
+        if re.match(r"owner\s+to\b|set\s*\(|reset\s*\(|set\s+tablespace\b", a, re.I):
+            continue
+        return None
+    return out
+
+
+# --- DB: ORM models (Drizzle-style `*Table('name', {...})`, Prisma, SQLAlchemy)
+DRIZZLE_TABLE_RE = re.compile(r"""(?:const|let|var)\s+(\w+)\s*(?::[^=]+)?=\s*(?:[\w.]+\.)?\w*[Tt]able\s*\(\s*['"`]([\w.]+)['"`]""")
+DRIZZLE_COL_RE = re.compile(r"""^\s*(\w+)\s*:\s*[\w.]+\s*\(\s*(?:['"`](\w+)['"`])?""")
+PRISMA_MODEL_RE = re.compile(r"^\s*model\s+(\w+)\s*\{")
+PRISMA_FIELD_RE = re.compile(r"""^\s*(\w+)\s+[\w\[\]?]+(?:.*?@map\(\s*"(\w+)"\s*\))?""")
+SQLA_CLASS_RE = re.compile(r"^class\s+(\w+)\s*\(")
+SQLA_TABLE_RE = re.compile(r"""^\s+__tablename__\s*=\s*['"](\w+)['"]""")
+SQLA_COL_RE = re.compile(r"""^\s+(\w+)\s*(?::\s*[^=]+)?=\s*(?:\w+\.)?(?:mapped_column|Column)\(\s*(?:['"](\w+)['"])?""")
+_BORING_LINE = re.compile(r"""^\s*(|//.*|#.*|/\*.*|\*.*|import\s.*|from\s.*import.*|export\s+\{.*\}\s*(from\s.*)?;?|[)\]}]*[,;]?)\s*$""")
+
+
+def snake(s):
+    return re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", s).lower()
+
+
+def model_spans(text):
+    """-> [(start, end, table, orm_name, {line: column-or-None})], 1-based."""
+    lines = text.splitlines()
+    spans = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = DRIZZLE_TABLE_RE.search(line)
+        if m:
+            depth, j, started = 0, i, False
+            while j < len(lines):
+                for ch in lines[j][m.start() if j == i else 0:]:
+                    if ch in "([{":
+                        depth += 1
+                        started = True
+                    elif ch in ")]}":
+                        depth -= 1
+                if started and depth <= 0:
+                    break
+                j += 1
+            cols = {}
+            for k in range(i + 1, min(j, len(lines) - 1) + 1):
+                c = DRIZZLE_COL_RE.match(lines[k])
+                cols[k + 1] = (c.group(2) or snake(c.group(1)), c.group(1)) if c else None
+            spans.append((i + 1, j + 1, m.group(2), m.group(1), cols))
+            i = j + 1
+            continue
+        m = PRISMA_MODEL_RE.match(line)
+        if m:
+            j = i
+            while j < len(lines) and not lines[j].strip().startswith("}"):
+                j += 1
+            body = lines[i + 1:j]
+            mapped = next((re.search(r'@@map\(\s*"(\w+)"', b).group(1) for b in body
+                           if re.search(r'@@map\(\s*"(\w+)"', b)), m.group(1))
+            cols = {}
+            for k in range(i + 1, j):
+                c = PRISMA_FIELD_RE.match(lines[k]) if not lines[k].strip().startswith("@@") else None
+                cols[k + 1] = (c.group(2) or c.group(1), c.group(1)) if c else None
+            spans.append((i + 1, j + 1, mapped, m.group(1)[:1].lower() + m.group(1)[1:], cols))
+            i = j + 1
+            continue
+        m = SQLA_CLASS_RE.match(line)
+        if m:
+            j = i + 1
+            while j < len(lines) and (not lines[j].strip() or lines[j][:1] in " \t"):
+                j += 1
+            body = range(i + 1, j)
+            table = next((SQLA_TABLE_RE.match(lines[k]).group(1) for k in body if SQLA_TABLE_RE.match(lines[k])), None)
+            if table:
+                cols = {}
+                for k in body:
+                    c = SQLA_COL_RE.match(lines[k])
+                    cols[k + 1] = (c.group(2) or c.group(1), c.group(1)) if c else None
+                spans.append((i + 1, j, table, m.group(1), cols))
+            i = j
+            continue
+        i += 1
+    return spans
+
+
+def model_objects(text, line_nos):
+    """Changed lines of a model file -> (objects, orm names, unresolved)."""
+    objs, names, unresolved = set(), set(), []
+    lines = text.splitlines()
+    spans = model_spans(text)
+    for ln in sorted(line_nos):
+        if ln < 1 or ln > len(lines):
+            continue
+        span = next((s for s in spans if s[0] <= ln <= s[1]), None)
+        if span is None:
+            if not _BORING_LINE.match(lines[ln - 1]):
+                unresolved.append("line %d: %s" % (ln, lines[ln - 1].strip()[:80]))
+            continue
+        start, _, table, orm, cols = span
+        names.add((table, orm))
+        col = cols.get(ln)
+        if col:
+            objs.add((table, col[0]))
+            names.add(((table, col[0]), col[1]))
+        elif _BORING_LINE.match(lines[ln - 1]) and ln != start:
+            continue
+        else:
+            objs.add((table, "*"))
+    return objs, names, unresolved
+
+
+WILDCARD_READ_RE = re.compile(
+    r"select\s+\*|\.\*\s+from|returning\s+\*|\.select\(\s*\)|\.returning\(\s*\)|"
+    r"insert\s+into\s+[\w.\"]+\s+(?:values|select)\b", re.I)
+
+
+def db_reach(root, files, changed_db, config, base_rev, res, is_test):
+    """-> dict with objects, references (files naming them), tests, unresolved,
+    shared, whole_pkgs."""
+    db = config["db"]
+    out = {"objects": [], "references": [], "migration_tests": [], "security_tests": [],
+           "unresolved": [], "shared": [], "whole_packages": []}
+    objs, orm_names = set(), set()
+    for c in changed_db:
+        is_model = matches_any(c, db.get("models") or []) and not matches_any(c, db["migrations"])
+        text = read_text(root, c) if os.path.isfile(os.path.join(root, c)) else None
+        if text is None:
+            out["unresolved"].append("%s: deleted" % c)
+            continue
+        if is_model or not c.endswith(".sql"):
+            if not base_rev:
+                out["unresolved"].append("%s: an ORM model change needs --base to read its changed lines" % c)
+                continue
+            added, removed = changed_lines(root, base_rev, c)
+            o1, n1, u1 = model_objects(text, added)
+            old = git_show(root, base_rev, c) or ""
+            o2, n2, u2 = model_objects(old, removed)
+            objs |= o1 | o2
+            orm_names |= n1 | n2
+            out["unresolved"] += ["%s %s" % (c, u) for u in u1 + u2]
+            if not (o1 | o2) and not (u1 + u2) and (added or removed):
+                pass   # comments, imports, blank lines only
+            continue
+        o, u = sql_objects(text)
+        objs |= o
+        out["unresolved"] += ["%s: %s" % (c, s) for s in u]
+        if not o and not u:
+            out["unresolved"].append("%s: no statement read" % c)
+    shared = {t.split(".")[-1].lower() for t in db.get("shared") or []}
+    tables = {t for t, _ in objs}
+    out["shared"] = sorted(t for t in tables if t.lower() in shared)
+    out["objects"] = [{"table": t, "column": col} for t, col in sorted(objs)]
+    if out["unresolved"] or out["shared"]:
+        owner = db.get("owner")
+        if owner is None:
+            owners = {res.package_of(c) if res else None for c in changed_db}
+            if None in owners or "" in owners:
+                raise SelectError("db: %s, and no package owns %s (declare db.owner)"
+                                  % ("unresolved: " + out["unresolved"][0] if out["unresolved"]
+                                     else "shared table " + out["shared"][0],
+                                     ", ".join(sorted(changed_db))[:200]))
+            out["whole_packages"] = sorted(owners)
+        else:
+            out["whole_packages"] = [owner]
+
+    # Code that names a touched table (SQL text, ORM identifier), narrowed to a
+    # touched column unless the statement reached the whole table or the code
+    # reads every column (`SELECT *`, `.select()`, an INSERT without a list).
+    orm_tables = {}
+    orm_cols = {}
+    for key, name in orm_names:
+        if isinstance(key, tuple):
+            orm_cols.setdefault(key, set()).add(name)
+        else:
+            orm_tables.setdefault(key, set()).add(name)
+    db_globs = db["migrations"] + (db.get("models") or [])
+    candidates = [f for f in files if f.endswith(LINT_EXTS + (".sql",)) and not matches_any(f, db_globs)]
+    refs = set()
+    word = lambda w: re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(w))
+    by_table = {}
+    for t, col in objs:
+        by_table.setdefault(t, set()).add(col)
+    for t, cols in by_table.items():
+        t_res = [word(t)] + [word(n) for n in orm_tables.get(t, ())]
+        col_res = []
+        for col in cols - {"*"}:
+            col_res.append(word(col))
+            col_res += [word(n) for n in orm_cols.get((t, col), ())]
+            if "_" in col:
+                col_res.append(word(re.sub(r"_(\w)", lambda m: m.group(1).upper(), col)))
+        whole = "*" in cols or t in out["shared"]
+        for f in candidates:
+            text = read_text(root, f)
+            if not any(r.search(text) for r in t_res):
+                continue
+            if whole or any(r.search(text) for r in col_res) or WILDCARD_READ_RE.search(text):
+                refs.add(f)
+    out["references"] = sorted(refs)
+    if objs or out["unresolved"]:
+        out["migration_tests"] = sorted(f for f in files if matches_any(f, db.get("migrationTests") or []))
+    sec = [f for f in files if matches_any(f, db.get("securityTests") or [])]
+    out["security_tests"] = sorted(f for f in sec if any(word(t).search(read_text(root, f)) for t in tables))
+    return out
+
+
+# --- Contracts ----------------------------------------------------------------
+HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+
+
+def load_doc(text, rel):
+    if rel.endswith(".json"):
+        return json.loads(text)
+    if rel.endswith((".yaml", ".yml")):
+        import yaml  # noqa: PLC0415 - an absent PyYAML is an error, and an error widens
+        return yaml.safe_load(text)
+    raise ValueError("not a JSON or YAML document")
+
+
+def _refs(node, acc):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "$ref" and isinstance(v, str) and v.startswith("#/"):
+                acc.add(v)
+            else:
+                _refs(v, acc)
+    elif isinstance(node, list):
+        for x in node:
+            _refs(x, acc)
+    return acc
+
+
+def _pointer(doc, ref):
+    cur = doc
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def openapi_ops(doc):
+    """{(METHOD, path): (operationId, signature)}; the signature folds in every
+    component the operation reaches through $ref, transitively."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("paths"), dict):
+        raise ValueError("no `paths` mapping")
+    ops = {}
+    for path, item in doc["paths"].items():
+        if not isinstance(item, dict):
+            continue
+        shared = item.get("parameters")
+        for meth in HTTP_METHODS:
+            op = item.get(meth)
+            if not isinstance(op, dict):
+                continue
+            seen, todo = set(), _refs([op, shared], set())
+            while todo:
+                r = todo.pop()
+                if r in seen:
+                    continue
+                seen.add(r)
+                todo |= _refs(_pointer(doc, r), set()) - seen
+            sig = json.dumps([op, shared, {r: _pointer(doc, r) for r in sorted(seen)},
+                              doc.get("security"), doc.get("servers")], sort_keys=True)
+            ops[(meth.upper(), path)] = (op.get("operationId"), sig)
+    return ops
+
+
+def contract_change(root, contract, base_rev):
+    """-> ("equal"|"ops"|"all", [ {method, path, operationId} ], reason)."""
+    snap = contract["snapshot"]
+    head = read_text(root, snap) if os.path.isfile(os.path.join(root, snap)) else None
+    base = git_show(root, base_rev, snap)
+    if head is None:
+        return "all", [], "snapshot %s is missing on the head" % snap
+    if base is None:
+        return "all", [], ("no base revision to compare %s with" % snap if not base_rev
+                           else "snapshot %s is new" % snap)
+    if head == base:
+        return "equal", [], "snapshot %s unchanged" % snap
+    try:
+        a, b = openapi_ops(load_doc(base, snap)), openapi_ops(load_doc(head, snap))
+    except Exception as exc:  # SDL, proto, or an unreadable document: every consumer
+        return "all", [], "snapshot %s changed and cannot be compared per operation (%s)" % (snap, exc)
+    changed = []
+    for key in sorted(set(a) | set(b)):
+        if a.get(key, (None, None))[1] != b.get(key, (None, None))[1]:
+            op_id = (b.get(key) or a.get(key))[0]
+            changed.append({"method": key[0], "path": key[1], "operationId": op_id})
+    if not changed:
+        return "equal", [], "snapshot %s changed outside every operation" % snap
+    return "ops", changed, "snapshot %s: %d operation(s) changed" % (snap, len(changed))
+
+
+def op_consumers(root, files, contract, ops):
+    """Consumer files naming a changed operation: its operationId as a word, or
+    its path with every `{param}` matched by anything a client interpolates."""
+    pats = []
+    for op in ops:
+        if op.get("operationId"):
+            pats.append(re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(op["operationId"])))
+        pieces = re.split(r"\{[^}]*\}", op["path"])
+        if len(pieces[0].strip("/")) >= 2 or len(pieces) == 1 and len(op["path"]) > 1:
+            pats.append(re.compile(r"[^'\"`\s]*".join(re.escape(p) for p in pieces)
+                                   + r"(?=['\"`?/\s]|$)"))
+    out = []
+    for f in files:
+        if matches_any(f, contract["consumers"]) and f.endswith(TS_EXTS + PY_EXTS + GO_EXTS + (".vue", ".svelte")):
+            text = read_text(root, f)
+            if any(p.search(text) for p in pats):
+                out.append(f)
+    return out
+
+
+# --- Routes ---------------------------------------------------------------------
+PAGE_EXTS = TS_EXTS + (".vue", ".svelte", ".mdx")
+
+
+def _seg(s, fw):
+    if (s.startswith("(") and s.endswith(")")) or s.startswith("@"):
+        return None                                   # route groups, parallel slots
+    if fw in ("remix", "tanstack"):
+        if s.startswith("_") and s not in ("_index",):
+            return None                               # pathless layout
+        s = s.rstrip("_")
+        if s == "$":
+            return "*"
+        if s.startswith("$"):
+            return ":" + s[1:]
+        return s.replace("[.]", ".")
+    m = re.fullmatch(r"\[\[?\.\.\.(\w+)\]?\]", s)
+    if m:
+        return "*"
+    m = re.fullmatch(r"\[\[(\w+)\]\]", s)
+    if m:
+        return ":" + m.group(1) + "?"
+    m = re.fullmatch(r"\[(\w+)\]", s)
+    if m:
+        return ":" + m.group(1)
+    return s
+
+
+def _route(segs, fw):
+    out = [x for x in (_seg(s, fw) for s in segs) if x not in (None, "", "index", "_index")]
+    return "/" + "/".join(out)
+
+
+def derive_routes(app, fw, app_files, route_map):
+    """-> (pages {file: route}, layouts {file: route-prefix}, shell set).
+    A layout reaches every route under its prefix; a shell file every route."""
+    pages, layouts, shell = {}, {}, set()
+
+    def rel(f):
+        return f[len(app) + 1:] if app else f
+
+    for f in app_files:
+        r = rel(f)
+        stem, ext = os.path.splitext(r)
+        if ext not in PAGE_EXTS:
+            continue
+        parts = stem.split("/")
+        if fw == "next-app":
+            base = 1 if parts[0] == "app" else 2 if parts[:2] == ["src", "app"] else 0
+            if not base:
+                continue
+            dirs, name = parts[base:-1], parts[-1]
+            if name == "page":
+                pages[f] = _route(dirs, fw)
+            elif name in ("layout", "template", "loading", "error", "not-found", "default"):
+                (shell.add(f) if not dirs or all(_seg(d, fw) is None for d in dirs)
+                 else layouts.__setitem__(f, _route(dirs, fw)))
+            elif name in ("global-error",):
+                shell.add(f)
+        elif fw == "next-pages":
+            base = 1 if parts[0] == "pages" else 2 if parts[:2] == ["src", "pages"] else 0
+            if not base or (len(parts) > base and parts[base] == "api"):
+                continue
+            segs = parts[base:]
+            if segs[-1] in ("_app", "_document", "_error", "_middleware"):
+                shell.add(f)
+            else:
+                pages[f] = _route(segs, fw)
+        elif fw == "sveltekit":
+            if parts[:2] != ["src", "routes"]:
+                if parts[0] == "src" and len(parts) == 2 and parts[1].startswith(("app", "hooks")):
+                    shell.add(f)
+                continue
+            dirs, name = parts[2:-1], parts[-1]
+            if name.startswith("+page"):
+                pages[f] = _route(dirs, fw)
+            elif name.startswith(("+layout", "+error")):
+                (shell.add(f) if all(_seg(d, fw) is None for d in dirs)
+                 else layouts.__setitem__(f, _route(dirs, fw)))
+        elif fw == "nuxt":
+            base = 1 if parts[0] == "pages" else 2 if parts[:2] == ["app", "pages"] else 0
+            if parts[-1] in ("app", "error") and len(parts) <= 2 or (
+                    parts[0] in ("layouts", "middleware") or parts[:2] in (["app", "layouts"], ["app", "middleware"])):
+                shell.add(f)
+                continue
+            if base:
+                pages[f] = _route(parts[base:], fw)
+        elif fw in ("remix", "tanstack"):
+            if fw == "remix" and stem in ("app/root",) or fw == "tanstack" and parts[-1] == "__root":
+                shell.add(f)
+                continue
+            base = (2 if parts[:2] == ["app", "routes"] else 0) if fw == "remix" else \
+                (2 if parts[:2] == ["src", "routes"] else 1 if parts[0] == "routes" else 0)
+            if not base:
+                continue
+            segs = parts[base:]
+            if segs[-1] == "route":
+                segs = segs[:-1]
+            flat = []
+            for s in segs:
+                flat += re.split(r"(?<!\[)\.(?![^\[]*\])", s)
+            route = _route(flat, fw)
+            # A route module renders its children through an outlet: it is the
+            # page of its own path and the layout of everything under it.
+            pages[f] = route
+            layouts[f] = route
+        elif fw == "map":
+            for entry in route_map:
+                g, route = entry.split("=", 1)
+                if glob_re(g).match(r):
+                    pages[f] = route
+                    break
+    return pages, layouts, shell
+
+
+def route_scope(root, files, entries, walk, starts, unknown, changed, is_test):
+    """-> {"mode", "routes", "specs", "grep", "reason"} for E2E.
+
+    `walk` is the runtime import graph (no type-only edges). A start reaches the
+    routes whose page or layout module it reaches; the app shell reaches every
+    route (`@smoke`); a UI file that reaches no route, a route with no
+    `@route:` spec, or a change whose HTTP reach is unknown (`unknown`) is
+    `@smoke` on every route too - never nothing."""
+    smoke, routes, specs, all_routes, per_app = list(unknown), set(), set(), set(), []
+    for e in entries:
+        app = e["app"].strip("/")
+        app_files = [f for f in files if f.startswith(app + "/")]
+        pages, layouts, shell = derive_routes(app, e["framework"], app_files, e.get("map") or [])
+        shell |= {f for f in app_files if matches_any(f, e.get("shell") or [])}
+        e2e = {f for f in files if matches_any(f, e.get("e2e") or [])}
+        all_routes |= set(pages.values())
+        per_app.append((app, pages, layouts, shell, e2e, e.get("smokeTag") or "@smoke"))
+    e2e_all = set().union(*(x[4] for x in per_app)) if per_app else set()
+    specs |= {c for c in changed if c in e2e_all}
+    bound = len(walk.importers) + len(starts) + 2
+    for s in sorted(starts):
+        if s in e2e_all or is_test(s):
+            continue
+        one = walk.reach([s], bound)
+        for app, pages, layouts, shell, e2e, _ in per_app:
+            inside = [n for n in one if n.startswith(app + "/") and not is_test(n) and n not in e2e]
+            if not inside:
+                continue
+            hit_shell = sorted(n for n in inside if n in shell)
+            if hit_shell:
+                smoke.append("%s reaches the app shell (%s)" % (s, hit_shell[0]))
+                continue
+            hit = set()
+            for n in inside:
+                if n in pages:
+                    hit.add(pages[n])
+                if n in layouts:
+                    pre = layouts[n].rstrip("/")
+                    hit |= {r for r in pages.values() if r == layouts[n] or r.startswith(pre + "/")}
+            if not hit:
+                smoke.append("%s reaches no route of %s" % (s, app))
+            routes |= hit
+    tag_specs = {}
+    for f in sorted(e2e_all):
+        for m in re.finditer(r"@route:(/[^\s'\"`,)\]]*)", read_text(root, f)):
+            tag_specs.setdefault(m.group(1).rstrip("/") or "/", set()).add(f)
+    if not smoke:
+        for r in sorted(routes):
+            got = tag_specs.get(r.rstrip("/") or "/")
+            if not got:
+                smoke.append("route %s has no @route:%s spec" % (r, r))
+            else:
+                specs |= got
+    smoke_tag = per_app[0][5] if per_app else "@smoke"
+    if smoke:
+        return {"mode": "smoke", "routes": sorted(all_routes), "specs": sorted(specs),
+                "grep": re.escape(smoke_tag), "reason": "; ".join(smoke[:5])}
+    if not routes and not specs:
+        return {"mode": "none", "routes": [], "specs": [], "grep": None,
+                "reason": "no UI file is reached and no API operation a page calls changed"}
+    grep = "|".join(re.escape("@route:" + r) + r"(?=[\s'\"`,)\]]|$)" for r in sorted(routes)) or None
+    return {"mode": "routes", "routes": sorted(routes), "specs": sorted(specs), "grep": grep,
+            "reason": "%d route(s) reached%s" % (len(routes), "; changed spec(s) run too" if specs - set().union(*tag_specs.values() or [set()]) else "")}
+
+
+# ---------------------------------------------------------------------------
 # Selection
 # ---------------------------------------------------------------------------
 def self_digest():
@@ -837,17 +1724,38 @@ def base_record(changed, depth, closure=False):
         "targets": [], "tests": [], "always_run": [], "lint": [],
         "unmapped": [], "skipped_reason": None,
         "depth": None if closure else depth, "closure": bool(closure),
+        "e2e": None, "impact": {},
     }
 
 
-def select(root, changed, config, lane_script, depth_override=None, closure=False):
+def select(root, changed, config, lane_script, depth_override=None, closure=False, base_rev=None):
     depth = depth_override if depth_override is not None else config.get("depth", DEFAULT_DEPTH)
     rec = base_record(changed, depth, closure)
+    if config.get("routes"):
+        rec["e2e"] = {"mode": "full", "routes": [], "specs": [], "grep": None,
+                      "reason": "the selection is the full run"}
 
-    lane, why = lane_verdict(lane_script, changed, root)
+    # A declared migration / model path is judged by the db adapter, not by
+    # the lane rule's "a schema change is full" (#1886): it leaves the lane
+    # input, and the adapter answers for it - widening to the owning package,
+    # or to `full`, on anything it cannot resolve.
+    db = config.get("db")
+    db_globs = (db["migrations"] + (db.get("models") or [])) if db else []
+    db_changed = [c for c in changed if db_globs and matches_any(c, db_globs)]
+    rest = [c for c in changed if c not in db_changed]
+    if rest:
+        lane, why = lane_verdict(lane_script, rest, root)
+        if lane == "none" and db_changed:
+            lane, why = "partial", "migration/model files and non-code"
+    elif changed:
+        lane, why = "partial", "migration/model files only"
+    else:
+        lane, why = lane_verdict(lane_script, changed, root)
     if lane == "none":
         rec.update(verdict="none", reason="lane none: " + why,
                    skipped_reason="no path in the diff is code")
+        if rec["e2e"]:
+            rec["e2e"] = {"mode": "none", "routes": [], "specs": [], "grep": None, "reason": "lane none"}
         return rec
     if lane == "full":
         rec.update(verdict="full", reason="lane full: " + why)
@@ -877,7 +1785,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
     starts, unmapped, whole_pkgs, reasons = set(), [], set(), []
     go_changed = []
     go_mod_dirs = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
-    for c in changed:
+    for c in rest:
         if c.endswith(".go"):
             go_changed.append(c)
             continue
@@ -928,6 +1836,48 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                     if f.endswith(".py") and mod.split(".")[-1] in read_text(root, f):
                         starts.add(f)
 
+    impact, forced, e2e_unknown = {}, set(), []
+    if db_changed:
+        d = db_reach(root, files, db_changed, config, base_rev, res, is_test)
+        impact["db"] = d
+        starts |= set(d["references"])
+        forced |= set(d["migration_tests"]) | set(d["security_tests"])
+        for pkg in d["whole_packages"]:
+            whole_pkgs.add(pkg)
+            reasons.append("db: whole package %s (%s)" % (
+                pkg or ".", ("unresolved: " + d["unresolved"][0]) if d["unresolved"]
+                else "shared table " + d["shared"][0]))
+        reasons.append("db: %d object(s), %d referencing file(s)" % (len(d["objects"]), len(d["references"])))
+
+    # The contract stop. The HTTP edge from a backend to its consumers is in no
+    # import graph; a committed snapshot equal on base and head proves nothing
+    # crossed it. Changed: the consumers of the changed operations join the
+    # starts. The contract tests run whenever the backend side is reached.
+    runtime = graph.closure_walk()
+    far_bound = len(runtime.importers) + len(starts) + 2
+    far = runtime.reach(starts, far_bound) if starts else {}
+    contracts = config.get("contracts") or []
+    backend_globs = [g for k in contracts for g in k["backend"]]
+    impact["contracts"] = []
+    for k in contracts:
+        in_play = [n for n in far if matches_any(n, k["backend"]) and not is_test(n)]
+        snap_changed = k["snapshot"] in changed
+        if not in_play and not snap_changed:
+            continue
+        status, ops, why = contract_change(root, k, base_rev)
+        entry = {"name": k.get("name") or k["snapshot"], "snapshot": k["snapshot"], "status": status,
+                 "operations": ops, "reason": why, "consumers": []}
+        forced |= {f for f in files if matches_any(f, k.get("tests") or [])}
+        if status == "ops":
+            entry["consumers"] = op_consumers(root, files, k, ops)
+        elif status == "all":
+            entry["consumers"] = [f for f in files if matches_any(f, k["consumers"])
+                                  and f.endswith(TS_EXTS + PY_EXTS + GO_EXTS + (".vue", ".svelte"))]
+            e2e_unknown.append("contract %s: %s" % (entry["name"], why))
+        starts |= set(entry["consumers"])
+        impact["contracts"].append(entry)
+        reasons.append("contract %s: %s" % (entry["name"], why))
+
     if closure:
         # Unbounded, with a runner config's fan-out only on a direct change
         # (header, "--closure"). A config at distance 0 or 1 is the config
@@ -944,8 +1894,38 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                 reached.setdefault(sorted(cfg_tests)[0], 2)
     else:
         reached = graph.reach(starts, depth)
-    tests = {n for n in reached if n in fileset and is_test(n)}
-    always = {f for f in files if matches_any(f, config.get("alwaysRun") or [])}
+    e2e_specs = {f for r in config.get("routes") or [] for f in files if matches_any(f, r.get("e2e") or [])}
+    tests = {n for n in reached if n in fileset and is_test(n)} | forced
+    tests -= e2e_specs   # browser specs are selected by route, below, never by import
+    always = {f for f in files if matches_any(f, config.get("alwaysRun") or [])} - e2e_specs
+
+    if config.get("routes"):
+        # A changed code file outside every app and every declared contract
+        # backend reaches the UI over an edge nothing here can see when its
+        # import closure holds an entry point (a file nothing imports) that is
+        # in neither: an undeclared service, a script. That is @smoke.
+        apps = tuple(r["app"].strip("/") + "/" for r in config["routes"])
+        imps = runtime.importers
+
+        def has_importer(n):
+            # A test importing a module does not make it a library: a file
+            # only tests import is still an entry point of something.
+            return any(not is_test(i) and (not i.startswith("pkg:")
+                                           or any(not is_test(j) for j, _ in imps.get(i, ())))
+                       for i, _ in imps.get(n, ()))
+
+        for s in sorted(starts):
+            if is_test(s) or s in e2e_specs or not s.endswith(LINT_EXTS + (".vue", ".svelte")):
+                continue
+            if s.startswith(apps) or matches_any(s, backend_globs):
+                continue
+            tops = [n for n in runtime.reach([s], far_bound)
+                    if not n.startswith("pkg:") and not is_test(n) and not n.startswith(apps)
+                    and not matches_any(n, backend_globs) and not has_importer(n)]
+            if tops:
+                e2e_unknown.append("%s: HTTP reach unknown (entry point %s is in no app and no contract backend)"
+                                   % (s, sorted(tops)[0]))
+        rec["e2e"] = route_scope(root, files, config["routes"], runtime, starts, e2e_unknown, changed, is_test)
 
     targets = {}
     for t in sorted(tests | always):
@@ -1005,6 +1985,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         always_run=sorted(always),
         lint=[{"package": k or ".", "files": sorted(v)} for k, v in sorted(lint.items())],
         unmapped=sorted(unmapped),
+        impact=impact,
         skipped_reason=(("tests no import path from the change reaches"
                          if closure else
                          "tests further than %d import hop(s) from the change, and "
@@ -1041,7 +2022,13 @@ def main(argv):
     root = os.path.abspath(args.root)
     cfg_path = args.config or os.path.join(root, ".github", "ci-select.yml")
     changed = []
+    base_rev = None
     try:
+        if args.base:
+            # The merge base: line-level reads (ORM models) and the contract
+            # snapshot compare against it. With --changed-files the list still
+            # comes from the file.
+            base_rev = run(["git", "merge-base", args.base, "HEAD"], root).strip()
         if args.changed_files == "-":
             changed = [x.strip() for x in sys.stdin.read().splitlines() if x.strip()]
         elif args.changed_files:
@@ -1054,7 +2041,7 @@ def main(argv):
         if args.closure and args.depth is not None:
             raise SelectError("--closure and --depth are exclusive")
         config, _ = load_config(cfg_path)
-        rec = select(root, changed, config, args.lane_decision, args.depth, args.closure)
+        rec = select(root, changed, config, args.lane_decision, args.depth, args.closure, base_rev)
     except Exception as exc:  # fail-safe: any error is the full run
         rec = base_record(changed, args.depth if args.depth is not None else DEFAULT_DEPTH,
                           args.closure)

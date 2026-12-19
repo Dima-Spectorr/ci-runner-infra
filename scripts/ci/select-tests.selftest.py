@@ -442,16 +442,314 @@ def go_cases(root):
         print("SKIP: no `go` on PATH; the canned graph above is the Go assertion")
 
 
+# ---------------------------------------------------------------------------
+# Impact selection (#1886): db column reach, the contract stop, route scope.
+# Every scenario is a commit on top of a tagged base, read with --base, so
+# the line-level and snapshot comparisons run exactly as in CI.
+# ---------------------------------------------------------------------------
+OPENAPI_BASE = json.dumps({
+    "openapi": "3.0.0",
+    "paths": {
+        "/api/orders/{id}": {"get": {"operationId": "getOrder", "responses": {"200": {
+            "description": "ok", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}}}}},
+        "/api/users": {"get": {"operationId": "listUsers", "responses": {"200": {"description": "ok"}}}},
+    },
+    "components": {"schemas": {"Order": {"type": "object", "properties": {"total": {"type": "integer"}}}}},
+}, indent=1, sort_keys=True) + "\n"
+IMPACT_CFG = """version: 1
+depth: 2
+db:
+  migrations: ['packages/db/migrations/**', 'sql/**']
+  models: [packages/db/src/schema.ts]
+  migrationTests: ['packages/db/src/migrate.test.ts']
+  securityTests: ['**/*.rls.test.ts']
+  shared: [users]
+contracts:
+  - name: api
+    snapshot: apps/api/openapi.json
+    backend: ['apps/api/src/**']
+    consumers: ['apps/web/**']
+    tests: [apps/api/src/contract.test.ts]
+routes:
+  - app: apps/web
+    framework: next-app
+    e2e: ['e2e/**/*.spec.ts']
+"""
+IMPACT = {
+    "package.json": '{"name": "fx", "private": true, "devDependencies": {"vitest": "1"}}\n',
+    "packages/db/package.json": '{"name": "@fx/db", "devDependencies": {"vitest": "1"}}\n',
+    "packages/db/migrations/0001_init.sql": "CREATE TABLE orders (id serial primary key, total int, note text);\n"
+                                            "CREATE TABLE users (id serial primary key, email text);\n",
+    "packages/db/src/schema.ts": "import { pgTable, serial, integer, text } from 'drizzle-orm/pg-core';\n"
+                                 "export const orders = pgTable('orders', {\n  id: serial('id'),\n"
+                                 "  total: integer('total'),\n  note: text('note'),\n});\n"
+                                 "export const users = pgTable('users', {\n  id: serial('id'),\n  email: text('email'),\n});\n",
+    "packages/db/src/migrate.test.ts": "test('migrations apply', () => 1);\n",
+    "packages/shared/package.json": '{"name": "@fx/shared", "devDependencies": {"vitest": "1"}}\n',
+    "packages/shared/src/fmt.ts": "export const fmt = (n: number) => String(n);\n",
+    "apps/api/package.json": '{"name": "@fx/api", "devDependencies": {"vitest": "1"}}\n',
+    "apps/api/openapi.json": OPENAPI_BASE,
+    "apps/api/src/orders-note.ts": "export const qNote = 'select note from orders where id = $1';\n",
+    "apps/api/src/orders-note.test.ts": "import { qNote } from './orders-note';\ntest('n', () => qNote);\n",
+    "apps/api/src/orders-total.ts": "import { orders } from '@fx/db/src/schema';\nexport const qTotal = () => orders.total;\n",
+    "apps/api/src/orders-total.test.ts": "import { qTotal } from './orders-total';\ntest('t', () => qTotal);\n",
+    "apps/api/src/users.ts": "export const qUsers = 'select email from users';\n",
+    "apps/api/src/users.test.ts": "import { qUsers } from './users';\ntest('u', () => qUsers);\n",
+    "apps/api/src/orders.rls.test.ts": "test('tenant isolation on orders', () => 1);\n",
+    "apps/api/src/users.rls.test.ts": "test('tenant isolation on users', () => 1);\n",
+    "apps/api/src/handler.ts": "import { qTotal } from './orders-total';\nimport { fmt } from '@fx/shared';\n"
+                               "export const handler = () => fmt(qTotal().length);\n",
+    "apps/api/src/handler.test.ts": "import { handler } from './handler';\ntest('h', () => handler);\n",
+    "apps/api/src/contract.test.ts": "import { readFileSync } from 'node:fs';\n"
+                                     "test('contract', () => readFileSync('openapi.json'));\n",
+    "apps/web/package.json": '{"name": "@fx/web", "devDependencies": {"vitest": "1"}}\n',
+    "apps/web/app/layout.tsx": "import { Header } from './components/Header';\nexport default Header;\n",
+    "apps/web/app/components/Header.tsx": "export const Header = 1;\n",
+    "apps/web/app/components/Table.tsx": "export const Table = 1;\n",
+    "apps/web/app/components/Unused.tsx": "export const Unused = 1;\n",
+    "apps/web/app/orders/page.tsx": "import { Table } from '../components/Table';\nimport { getOrder } from '../../lib/api-orders';\n"
+                                    "import { fmt } from '@fx/shared';\nexport default () => [Table, getOrder, fmt];\n",
+    "apps/web/app/orders/page.test.tsx": "import Page from './page';\ntest('p', () => Page);\n",
+    "apps/web/app/users/page.tsx": "import { Table } from '../components/Table';\nimport { listUsers } from '../../lib/api-users';\n"
+                                   "export default () => [Table, listUsers];\n",
+    "apps/web/app/users/page.test.tsx": "import Page from './page';\ntest('p', () => Page);\n",
+    "apps/web/app/settings/page.tsx": "export default () => 1;\n",
+    "apps/web/lib/api-orders.ts": "export const getOrder = (id: string) => fetch('/api/orders/' + id);\n",
+    "apps/web/lib/api-users.ts": "export const listUsers = () => fetch(`/api/users`);\n",
+    "e2e/orders.spec.ts": "test('orders list @route:/orders', () => 1);\n",
+    "e2e/users.spec.ts": "test('users list @route:/users', () => 1);\n",
+    "e2e/smoke.spec.ts": "test('boots @smoke', () => 1);\n",
+    "tools/report.ts": "import { fmt } from '@fx/shared';\nconsole.log(fmt(1));\n",
+    ".github/ci-select.yml": IMPACT_CFG,
+    ".github/no-db.yml": "version: 1\n",
+    ".github/no-contract.yml": IMPACT_CFG.split("contracts:")[0] + "routes:" + IMPACT_CFG.split("routes:")[1],
+    ".github/bad-db.yml": "version: 1\ndb:\n  migrations: ['sql/**']\n  colums: [x]\n",
+}
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t"] + list(args),
+                          cwd=root, check=True, capture_output=True, text=True).stdout
+
+
+def scenario(root, mods, config=None, closure=False, deletes=()):
+    git(root, "checkout", "-q", "-B", "scenario", "base")
+    write(root, mods)
+    for d in deletes:
+        os.remove(os.path.join(root, d))
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "scenario", "--allow-empty")
+    args = [sys.executable, SELECTOR, "--root", root, "--base", "base", "--lane-decision", LANE]
+    if config:
+        args += ["--config", os.path.join(root, config)]
+    if closure:
+        args += ["--closure"]
+    p = subprocess.run(args, capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        raise AssertionError("selector exited %d: %s" % (p.returncode, p.stderr))
+    return json.loads(p.stdout)
+
+
+def e2e_is(desc, rec, mode, routes=None, specs=None):
+    e = rec.get("e2e") or {}
+    ok = e.get("mode") == mode
+    if routes is not None:
+        ok = ok and e.get("routes") == routes
+    if specs is not None:
+        ok = ok and e.get("specs") == specs
+    check(desc, ok, dict(rec, tests=rec.get("tests"), reason="%s | e2e=%s" % (rec.get("reason"), json.dumps(e))))
+
+
+def whole(rec, pkg):
+    return any(t["package"] == pkg and not t["files"] for t in rec["targets"])
+
+
+def impact_cases(root):
+    A, W = "apps/api/src/", "apps/web/app/"
+    git(root, "tag", "base")
+
+    # --- db column reach ---------------------------------------------------
+    rec = scenario(root, {"packages/db/migrations/0002_note.sql": "-- note grows\nALTER TABLE orders ALTER COLUMN note TYPE varchar(400);\n"})
+    expect("db: a one-column migration selects that column's code, the migration test and the table's RLS test",
+           rec, "targets",
+           must=[A + "orders-note.test.ts", "packages/db/src/migrate.test.ts", A + "orders.rls.test.ts"],
+           must_not=[A + "orders-total.test.ts", A + "users.test.ts", A + "users.rls.test.ts",
+                     W + "orders/page.test.tsx"])
+    check("db: the migration path left the full lane", "lane full" not in rec["reason"], rec)
+    check("db: the touched object is recorded", rec["impact"]["db"]["objects"] == [{"table": "orders", "column": "note"}], rec)
+    e2e_is("db: a column change with an unchanged contract runs no E2E", rec, "none")
+
+    rec = scenario(root, {"packages/db/src/schema.ts": IMPACT["packages/db/src/schema.ts"].replace(
+        "total: integer('total')", "total: bigint('total')")})
+    expect("db: an ORM model column change selects that column's code only", rec, "targets",
+           must=[A + "orders-total.test.ts", "packages/db/src/migrate.test.ts"],
+           must_not=[A + "orders-note.test.ts", A + "users.test.ts"])
+
+    rec = scenario(root, {"packages/db/migrations/0002_add.sql": "ALTER TABLE orders ADD COLUMN region text NOT NULL;\n"})
+    expect("db: NOT NULL without a default reaches every writer of the table", rec, "targets",
+           must=[A + "orders-note.test.ts", A + "orders-total.test.ts"], must_not=[A + "users.test.ts"])
+
+    rec = scenario(root, {"packages/db/migrations/0002_fn.sql":
+                          "CREATE FUNCTION bump() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;\n"})
+    check("db: an unresolvable statement widens to the owning package, never narrower",
+          rec["verdict"] == "targets" and whole(rec, "packages/db"), rec)
+
+    rec = scenario(root, {"packages/db/migrations/0002_age.sql": "ALTER TABLE users ADD COLUMN age int;\n"})
+    check("db: a table declared shared runs its owning package whole and every reader of the table",
+          rec["verdict"] == "targets" and whole(rec, "packages/db") and A + "users.test.ts" in selected(rec), rec)
+
+    rec = scenario(root, {"sql/0009.sql": "DO $$ BEGIN PERFORM 1; END $$;\n"})
+    check("db: unresolvable with no owning package is full, never none",
+          rec["verdict"] == "full" and "db:" in rec["reason"], rec)
+
+    rec = scenario(root, {"packages/db/migrations/0002_note.sql": "ALTER TABLE orders ADD COLUMN x int;\n"},
+                   config=".github/no-db.yml")
+    check("db: without a db declaration a migration stays in the full lane", rec["verdict"] == "full"
+          and "lane full" in rec["reason"], rec)
+
+    rec = scenario(root, {"packages/db/migrations/0002_note.sql": "ALTER TABLE orders ADD COLUMN x int;\n"},
+                   config=".github/bad-db.yml")
+    check("db: an unknown db key is full", rec["verdict"] == "full" and "colums" in rec["reason"], rec)
+
+    # --- the contract stop -------------------------------------------------
+    rec = scenario(root, {A + "handler.ts": IMPACT[A + "handler.ts"] + "// refactor\n"})
+    expect("contract: a backend change with an unchanged snapshot runs its tests and the contract test",
+           rec, "targets", must=[A + "handler.test.ts", A + "contract.test.ts"],
+           must_not=[W + "orders/page.test.tsx", W + "users/page.test.tsx"])
+    e2e_is("contract: ... and no E2E", rec, "none")
+    check("contract: the stop is recorded", rec["impact"]["contracts"][0]["status"] == "equal", rec)
+
+    changed_api = json.loads(OPENAPI_BASE)
+    changed_api["components"]["schemas"]["Order"]["properties"]["note"] = {"type": "string"}
+    rec = scenario(root, {A + "handler.ts": IMPACT[A + "handler.ts"] + "// note\n",
+                          "apps/api/openapi.json": json.dumps(changed_api, indent=1, sort_keys=True) + "\n"})
+    expect("contract: a changed operation reaches the consumers that call it, and only them", rec, "targets",
+           must=[A + "contract.test.ts", W + "orders/page.test.tsx"], must_not=[W + "users/page.test.tsx"])
+    e2e_is("contract: ... and that page's route specs", rec, "routes", routes=["/orders"], specs=["e2e/orders.spec.ts"])
+    check("contract: the changed operation is named",
+          [o["operationId"] for o in rec["impact"]["contracts"][0]["operations"]] == ["getOrder"], rec)
+
+    rec = scenario(root, {"apps/api/openapi.json": "{ not json\n"})
+    check("contract: a snapshot that cannot be compared widens to every consumer (never none)",
+          rec["verdict"] == "targets" and W + "users/page.test.tsx" in selected(rec)
+          and rec["e2e"]["mode"] == "smoke", rec)
+
+    rec = scenario(root, {A + "handler.ts": IMPACT[A + "handler.ts"] + "// x\n"}, config=".github/no-contract.yml")
+    e2e_is("contract: a backend with no declared contract has unknown HTTP reach: @smoke", rec, "smoke")
+
+    # --- route scope -------------------------------------------------------
+    rec = scenario(root, {W + "orders/page.tsx": IMPACT[W + "orders/page.tsx"] + "// tweak\n"})
+    expect("routes: a one-page change runs that page's tests only", rec, "targets",
+           must=[W + "orders/page.test.tsx"], must_not=[W + "users/page.test.tsx", A + "handler.test.ts",
+                                                       A + "contract.test.ts", "e2e/orders.spec.ts"])
+    e2e_is("routes: ... and that route's specs only", rec, "routes", routes=["/orders"], specs=["e2e/orders.spec.ts"])
+
+    rec = scenario(root, {W + "components/Table.tsx": "export const Table = 2;\n"})
+    e2e_is("routes: a shared component reaches the pages importing it", rec, "routes",
+           routes=["/orders", "/users"], specs=["e2e/orders.spec.ts", "e2e/users.spec.ts"])
+
+    rec = scenario(root, {W + "components/Header.tsx": "export const Header = 2;\n"})
+    e2e_is("routes: a file the root layout imports is the shell: @smoke on every route", rec, "smoke")
+
+    rec = scenario(root, {W + "components/Unused.tsx": "export const Unused = 2;\n"})
+    e2e_is("routes: a UI file no route reaches widens to @smoke, never none", rec, "smoke")
+
+    rec = scenario(root, {W + "settings/page.tsx": "export default () => 2;\n"})
+    e2e_is("routes: a route with no @route spec widens to @smoke", rec, "smoke")
+
+    rec = scenario(root, {"e2e/users.spec.ts": "test('users list @route:/users', () => 2);\n"})
+    check("routes: a changed spec runs itself, and is never a unit-test target",
+          rec["e2e"]["specs"] == ["e2e/users.spec.ts"] and "e2e/users.spec.ts" not in selected(rec), rec)
+
+    rec = scenario(root, {"tools/report.ts": "import { fmt } from '@fx/shared';\nconsole.log(fmt(2));\n"})
+    e2e_is("routes: code outside every app and contract backend has unknown HTTP reach: @smoke", rec, "smoke")
+
+    rec = scenario(root, {"packages/shared/src/fmt.ts": "export const fmt = (n: number) => String(n) + '';\n"})
+    e2e_is("routes: a library an undeclared entry point also imports is @smoke", rec, "smoke")
+    rec = scenario(root, {"packages/shared/src/fmt.ts": "export const fmt = (n: number) => String(n) + '';\n"},
+                   deletes=["tools/report.ts"])
+    e2e_is("routes: without the undeclared entry point the library reaches /orders only", rec, "routes",
+           routes=["/orders"])
+    rec = scenario(root, {W + "orders/page.tsx": IMPACT[W + "orders/page.tsx"] + "// tweak\n"}, closure=True)
+    e2e_is("routes: --closure keeps the same stops", rec, "routes", routes=["/orders"])
+    git(root, "checkout", "-q", "base")
+
+
+def impact_unit_cases():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("select_tests", SELECTOR)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    objs, unres = mod.sql_objects(
+        "BEGIN;\n-- c; with a semicolon\nALTER TABLE public.\"Orders\" ADD COLUMN IF NOT EXISTS note text DEFAULT 'a;b';\n"
+        "CREATE UNIQUE INDEX CONCURRENTLY o_idx ON orders USING btree (tenant_id, lower(email));\n"
+        "CREATE INDEX i2 ON orders (created_at DESC);\nALTER TABLE orders RENAME COLUMN a TO b;\n"
+        "ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\nCREATE POLICY p ON items USING (true);\n"
+        "COMMENT ON COLUMN orders.note IS 'x';\nCOMMIT;\n")
+    check("sql: column-level statements resolve to their columns", unres == [] and objs == {
+        ("Orders", "note"), ("orders", "*"), ("orders", "created_at"), ("orders", "a"), ("orders", "b"),
+        ("items", "*")}, {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
+    objs, unres = mod.sql_objects("CREATE VIEW v AS SELECT 1;\nALTER TYPE e ADD VALUE 'x';\nSELECT do_things();\n")
+    check("sql: views, types and bare SELECTs are unresolved, never ignored", len(unres) == 3 and not objs, None)
+    cases = {
+        "next-pages": (["pages/index.tsx", "pages/users/[id].tsx", "pages/_app.tsx", "pages/api/x.ts"],
+                       {"pages/index.tsx": "/", "pages/users/[id].tsx": "/users/:id"}, {"pages/_app.tsx"}),
+        "sveltekit": (["src/routes/+page.svelte", "src/routes/(app)/items/[slug]/+page.svelte", "src/routes/+layout.svelte"],
+                      {"src/routes/+page.svelte": "/", "src/routes/(app)/items/[slug]/+page.svelte": "/items/:slug"},
+                      {"src/routes/+layout.svelte"}),
+        "nuxt": (["pages/index.vue", "pages/posts/[id].vue", "layouts/default.vue", "app.vue"],
+                 {"pages/index.vue": "/", "pages/posts/[id].vue": "/posts/:id"}, {"layouts/default.vue", "app.vue"}),
+        "remix": (["app/root.tsx", "app/routes/_index.tsx", "app/routes/users.$id.tsx", "app/routes/_auth.login.tsx"],
+                  {"app/routes/_index.tsx": "/", "app/routes/users.$id.tsx": "/users/:id",
+                   "app/routes/_auth.login.tsx": "/login"}, {"app/root.tsx"}),
+        "tanstack": (["src/routes/__root.tsx", "src/routes/index.tsx", "src/routes/posts/$postId.tsx"],
+                     {"src/routes/index.tsx": "/", "src/routes/posts/$postId.tsx": "/posts/:postId"},
+                     {"src/routes/__root.tsx"}),
+        "next-app": (["app/layout.tsx", "app/(shop)/cart/page.tsx", "app/blog/[...slug]/page.tsx", "app/blog/layout.tsx"],
+                     {"app/(shop)/cart/page.tsx": "/cart", "app/blog/[...slug]/page.tsx": "/blog/*"}, {"app/layout.tsx"}),
+    }
+    for fw, (fs, want_pages, want_shell) in cases.items():
+        pages, layouts, shell = mod.derive_routes("", fw, fs, [])
+        check("routes: %s file-based routing derives its routes and shell" % fw,
+              pages == want_pages and shell == want_shell,
+              {"verdict": "", "reason": repr((pages, shell)), "tests": [], "always_run": [], "targets": []})
+    pages, _, _ = mod.derive_routes("ui", "map", ["ui/src/Users.tsx", "ui/src/Other.tsx"], ["src/Users.tsx=/admin/users"])
+    check("routes: a declared map is used where routing is not file-based", pages == {"ui/src/Users.tsx": "/admin/users"}, None)
+    sub = mod.parse_yaml_subset(IMPACT_CFG)
+    check("config: the subset parser reads nested db / contracts / routes",
+          sub["db"]["shared"] == ["users"] and sub["contracts"][0]["tests"] == ["apps/api/src/contract.test.ts"]
+          and sub["routes"][0] == {"app": "apps/web", "framework": "next-app", "e2e": ["e2e/**/*.spec.ts"]}, None)
+    try:
+        import yaml
+        check("config: the subset parser agrees with PyYAML on the nested schema", yaml.safe_load(IMPACT_CFG) == sub, None)
+    except ImportError:
+        pass
+    for bad, why in (({"routes": [{"app": "x", "framework": "next-app", "map": ["a=/b"]}]}, "map off framework map"),
+                     ({"routes": [{"app": "x", "framework": "gatsby"}]}, "unknown framework"),
+                     ({"contracts": [{"snapshot": "a.json", "backend": ["x/**"]}]}, "contract without consumers"),
+                     ({"diffCoverage": {"waivers": ["src/**|soon|2027-01-01"]}}, "waiver without an issue"),
+                     ({"db": {"migrations": ["m/**"], "shared": ["drop table x"]}}, "shared that is not a name")):
+        try:
+            mod.validate_config(bad)
+            check("config: refuses %s" % why, False)
+        except mod.SelectError:
+            check("config: refuses %s" % why, True)
+    check("config: a well-formed waiver parses",
+          mod.parse_waiver("apps/web/**|#123|2027-01-31") == ("apps/web/**", "#123", "2027-01-31"), None)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="select-tests-")
     try:
-        for name, files, fn in (("ts", TS, ts_cases), ("py", PY, py_cases), ("go", GO, go_cases)):
+        for name, files, fn in (("ts", TS, ts_cases), ("py", PY, py_cases), ("go", GO, go_cases),
+                                ("impact", IMPACT, impact_cases)):
             root = os.path.join(tmp, name)
             os.makedirs(root)
             write(root, files)
             git_init(root)
             fn(root)
         config_parser_cases()
+        impact_unit_cases()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("select-tests self-test: %d passed, %d failed" % (PASS, FAIL))
