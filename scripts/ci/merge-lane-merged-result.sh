@@ -86,13 +86,21 @@ lane_merged_result_plan() {
     echo covered
     return 0
   fi
-  [[ "$spent" =~ ^[0-9]+$ ]] || spent=0
-  [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=300
-  if [ $((spent + timeout + MERGED_RESULT_FETCH_ALLOWANCE + MERGED_RESULT_KILL_GRACE)) -gt "$MERGED_RESULT_CEILING" ]; then
+  if ! lane_merged_result_fits "$spent" "$timeout"; then
     echo hold:no-time
     return 0
   fi
   echo check
+}
+
+# lane_merged_result_fits <spent> <timeout> — 0 when one more check (its
+# timeout, the bounded fetch and the kill grace) still ends inside the run's
+# ceiling. The same rule for a single candidate and for every check of a batch.
+lane_merged_result_fits() {
+  local spent="${1:-0}" timeout="${2:-300}"
+  [[ "$spent" =~ ^[0-9]+$ ]] || spent=0
+  [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=300
+  [ $((spent + timeout + MERGED_RESULT_FETCH_ALLOWANCE + MERGED_RESULT_KILL_GRACE)) -le "$MERGED_RESULT_CEILING" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -166,7 +174,10 @@ lane_merged_result_vouch_max() {
 #   lane_merged_result_vouch <max> <mode> <rc> <ran-tip> <ran-tip-depth> \
 #                            <ran-tree> <new-tip> <new-tree>
 #
-# <rc> is the check's code for THIS candidate ('' when it did not run);
+# <rc> is the check's code for THIS candidate ('' when it did not run; `b`
+# for a batch member merged ahead of the batch's last, whose own intermediate
+# tip no check ran on — only the batch's end tree was checked, so only the
+# last member's merge can vouch);
 # <ran-tip-depth> is how the tip it ran on was vouched for in this run: 0 a
 # green base-health answer, k>0 the k-th vouched merge of a chain, '' neither.
 # Prints `vouch:<k>` (the new tip's depth) or `no:<reason>`. Every arm is
@@ -177,6 +188,7 @@ lane_merged_result_vouch() {
   [ "$mode" = enforce ] || { echo no:report-mode; return 0; }
   case "$rc" in
     '' | 3) echo no:not-checked; return 0 ;;
+    b) echo no:batch-member-not-last; return 0 ;;
     0) ;;
     *) echo no:check-not-green; return 0 ;;
   esac
@@ -240,6 +252,118 @@ lane_merged_result_passthrough() {
 }
 
 # ---------------------------------------------------------------------------
+# BATCHED CHECKING (`merged-result-batch-max`, #1820).
+#
+# THE CEILING IT LIFTS. One check per candidate: when the check costs ~400s, one
+# check uses the whole run (720s ceiling), and after the merge every other
+# candidate's base has moved, so each is `hold:merged-result-no-time`.
+# IntegrateIT, 2026-12-19, the first ~2h enforced: 15 merges in 1h48m against 49
+# in the 1h52m before.
+#
+# WHAT IT DOES. The pass's top N ready candidates are merged, in rank order,
+# onto the live tip in one throwaway tree, and the check runs ONCE on it. Green:
+# all N merge, in that order, through the same merge path as ever. Red: the
+# shortest red PREFIX is found by bisection — prefix k is members 1..k stacked
+# on the tip, so every set that merges is one whose exact stacked tree was
+# checked green, and the member that turns a green prefix red is the one that
+# breaks it: it gets `update:behind(merged-result-red)`, the members before it
+# merge, the members after it go back to the queue. A member that does not
+# apply on top of the stack is skipped from the batch, never failed.
+#
+# Every check of a batch obeys the same fit rule as a single check; a
+# bisection that does not fit is saved (`lane_merged_result_batch_resume`) and
+# the next run resumes it, if the tip and every member's head are unchanged.
+# Nothing is merged on a check that did not run on its exact tree.
+# ---------------------------------------------------------------------------
+MERGED_RESULT_BATCH_DEFAULT=4
+MERGED_RESULT_BATCH_CAP=16
+
+# lane_merged_result_batch_max <input> — how many candidates one check covers.
+# Empty or malformed is the default (4); 0 reads as 1 (one check per candidate,
+# exactly the behaviour before batching); capped at 16.
+lane_merged_result_batch_max() {
+  local n="${1:-}"
+  [[ "$n" =~ ^[0-9]+$ ]] || n="$MERGED_RESULT_BATCH_DEFAULT"
+  n=$((10#$n))
+  [ "$n" -ge 1 ] || n=1
+  [ "$n" -le "$MERGED_RESULT_BATCH_CAP" ] || n="$MERGED_RESULT_BATCH_CAP"
+  echo "$n"
+}
+
+# lane_merged_result_batch_step <n> <lo> <hi> — the bisection's next move.
+#
+# <n> members are stacked; <lo> is the longest prefix known green (0: the tip
+# alone, which base health already answers for); <hi> the shortest prefix known
+# red (0: none known yet). Prints one of:
+#   check:<k>    check prefix k (the whole stack first, then the midpoint)
+#   merge:<n>    the whole stack is green: every member merges
+#   culprit:<k>  prefix k-1 is green and prefix k red: member k breaks it
+lane_merged_result_batch_step() {
+  local n="${1:-0}" lo="${2:-0}" hi="${3:-0}"
+  if [ "$hi" -eq 0 ]; then
+    if [ "$lo" -ge "$n" ]; then echo "merge:$n"; else echo "check:$n"; fi
+    return 0
+  fi
+  if [ $((hi - lo)) -le 1 ]; then
+    echo "culprit:$hi"
+    return 0
+  fi
+  echo "check:$(((lo + hi) / 2))"
+}
+
+# lane_merged_result_batch_apply <lo> <hi> <k> <verdict> — the bisection after
+# prefix k answered <verdict> (`lane_merged_result_verdict` under enforce).
+# Prints `<lo> <hi>`, or `stop` for an answer that implicates nobody (unread,
+# conflict): then nothing in the batch is cleared by it.
+#
+# Out of time narrows like red does. A whole batch that times out says nothing
+# about which member is slow, but a smaller prefix may fit; and a single member
+# that still times out gets `update:behind(merged-result-timeout)`, the same as
+# it would have alone. Treating it as `stop` would re-run the same batch, and
+# time out the same way, on every run.
+lane_merged_result_batch_apply() {
+  local lo="$1" hi="$2" k="$3" v="$4"
+  case "$v" in
+    merge) echo "$k $hi" ;;
+    update:behind*) echo "$lo $k" ;;
+    *) echo stop ;;
+  esac
+}
+
+# The saved bisection (MERGED_RESULT_STATE_FILE), one line:
+#   v1 <tip> <lo> <hi> <hi-verdict> <num:sha>,<num:sha>,...
+#
+# lane_merged_result_batch_resume <line> <eligible> — may this run resume it?
+# <eligible> is the pass's merge candidates, `num:sha` comma-separated in rank
+# order. Resumable only when every saved member is still a candidate at the
+# same head, in the same relative order (the lane merges in rank order, and a
+# batch merges in stack order). The tip is compared after the fetch, by the
+# caller. Prints `<tip> <lo> <hi> <hi-verdict> <members>` or `none:<reason>`.
+# A resumed state only chooses WHAT to check next; whether anything merges is
+# still decided by a check on the exact stacked tree — this run's, or the green
+# answer an earlier run got on the identical tree (same tip, same heads).
+lane_merged_result_batch_resume() {
+  local line="${1:-}" eligible="${2:-}" v='' tip='' lo='' hi='' hv='' members='' m rest
+  read -r v tip lo hi hv members <<<"$line"
+  if [ "$v" != v1 ] || ! [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$lo" =~ ^[0-9]+$ ]] || ! [[ "$hi" =~ ^[0-9]+$ ]] \
+    || [ -z "$members" ] || [ "$hi" -le "$lo" ]; then
+    echo none:unreadable
+    return 0
+  fi
+  rest=",$eligible,"
+  for m in ${members//,/ }; do
+    case "$rest" in
+      *",$m,"*) rest=",${rest#*",$m,"}" ;;
+      *)
+        if [[ ",$eligible," == *",$m,"* ]]; then echo none:order-changed; else echo none:member-gone-or-moved; fi
+        return 0
+        ;;
+    esac
+  done
+  echo "$tip $lo $hi $hv $members"
+}
+
+# ---------------------------------------------------------------------------
 # THE MECHANICS — git and docker. Exercised against a real local repository by
 # the selftest, with `mrc_exec` replaced so no container is needed there.
 #
@@ -293,12 +417,10 @@ export -f mrc_git mrc_git_auth
 # is no longer <head-sha>) · 3 not behind (the head already contains the tip, so
 # the merged result IS the head its CI tested).
 mrc_prepare() {
-  local work="$1" remote="$2" base="$3" pr="$4" head="$5" repo got wt run merged objects
+  local work="$1" remote="$2" base="$3" pr="$4" head="$5" repo got wt merged
   repo="$work/repo" wt="$work/wt-$pr"
   MRC_TIP='' MRC_FORK='' MRC_RUN='' MRC_TREE=''
-  if [ ! -d "$repo/.git" ]; then
-    mkdir -p "$repo" && mrc_git -C "$repo" init -q && mrc_git -C "$repo" remote add origin "$remote" || return 201
-  fi
+  mrc_repo_init "$repo" "$remote" || return 201
   # Full history, deliberately: no `--filter=blob:none`. The command runs in a
   # container with no credentials, so a partial clone's lazy fetch would fail
   # there, and a partial-clone default already broke one consumer's CI once.
@@ -331,6 +453,19 @@ mrc_prepare() {
   # The tree the check runs on: what a vouch compares GitHub's merge against.
   MRC_TREE="$(mrc_git -C "$wt" rev-parse 'HEAD^{tree}')" || return 201
   mrc_git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
+  mrc_rundir "$work" "$merged"
+}
+
+# mrc_repo_init <repo> <remote> — the lane's own repository, once per run.
+mrc_repo_init() {
+  [ -d "$1/.git" ] && return 0
+  mkdir -p "$1" && mrc_git -C "$1" init -q && mrc_git -C "$1" remote add origin "$2"
+}
+
+# mrc_rundir <work> <commit> — the container's own repository, checked out at
+# <commit>, in a fresh $MRC_RUN. 0 built, 201 not.
+mrc_rundir() {
+  local work="$1" merged="$2" repo="$1/repo" run objects
 
   # The container's own repository: history borrowed, read-only, from the store.
   # A FRESH directory for every check, never reused: a directory a container
@@ -393,7 +528,14 @@ mrc_exec() {
   else
     as=(--user "$(id -u):$(id -g)")
   fi
-  name="merge-lane-mrc-${GITHUB_RUN_ID:-local}-$pr-$$"
+  # A batch's <pr> is `a,b,c`; a comma is not allowed in a container name.
+  name="merge-lane-mrc-${GITHUB_RUN_ID:-local}-${pr//,/-}-$$"
+  # A batch check also gets every member, in merge order (MRC_EXEC_PRS /
+  # MRC_EXEC_HEADS, set only by mrc_check_prefix); a single check gets neither.
+  local batch_facts=()
+  if [ -n "${MRC_EXEC_PRS:-}" ]; then
+    batch_facts=(-e "MERGED_RESULT_PRS=$MRC_EXEC_PRS" -e "MERGED_RESULT_HEADS=${MRC_EXEC_HEADS:-}")
+  fi
   # `merged-result-env-passthrough`: names only, already vetted by
   # `lane_merged_result_passthrough` at the lane's start. `-e NAME` takes the
   # value from docker's own environment, so no value ever reaches argv; a name
@@ -435,6 +577,7 @@ mrc_exec() {
     -e MERGED_RESULT_TIP="$MRC_TIP" \
     -e MERGED_RESULT_HEAD="$head" \
     -e MERGED_RESULT_PR="$pr" \
+    ${batch_facts[@]+"${batch_facts[@]}"} \
     -e MERGED_RESULT_TOOLS="$tools" \
     --entrypoint sh "$image" -c "$cmd" >"$work/out" 2>&1 || rc=$?
   # The CLI dying does not stop the container; this does.
@@ -476,4 +619,87 @@ mrc_check() {
   fi
   mrc_discard "${MRC_RUN:-}"
   echo "$rc $(($(date +%s) - t0)) ${MRC_TIP:--} ${MRC_FORK:--} ${MRC_TREE:--}"
+}
+
+# mrc_stack <work> <remote> <base> <num:sha>... — a batch's stacked tree.
+#
+# ONE fetch: the tip and every head. Then, in a worktree nothing else sees, each
+# head is merged in order onto the tip. A member whose head moved since the
+# walk, or that does not apply on top of the stack so far, is skipped from the
+# batch (MRC_B_SKIP, `num:reason`) and the next member stacks where it would
+# have. Sets MRC_TIP, MRC_B_IN (the stacked `num:sha`, in order), MRC_B_COMMIT
+# and MRC_B_TREE (prefix k's merge commit and tree, at index k-1).
+#
+# 0 built (MRC_B_IN may be empty) · 201 unread (the fetch or the tip).
+mrc_stack() {
+  local work="$1" remote="$2" base="$3" repo wt m num sha got refspecs=()
+  shift 3
+  repo="$work/repo" wt="$work/wt-batch"
+  MRC_TIP='' MRC_B_IN=() MRC_B_COMMIT=() MRC_B_TREE=() MRC_B_SKIP=()
+  mkdir -p "$work"
+  mrc_repo_init "$repo" "$remote" || return 201
+  for m in "$@"; do refspecs+=("+refs/pull/${m%%:*}/head:refs/lane/head-${m%%:*}"); done
+  if ! timeout "$MERGED_RESULT_FETCH_ALLOWANCE" bash -c 'mrc_git_auth "$@"' _ -C "$repo" fetch -q --no-tags origin \
+    "+refs/heads/$base:refs/lane/tip" ${refspecs[@]+"${refspecs[@]}"} 2>"$work/fetch.err"; then
+    echo "lane: merged-result batch: fetch failed: $(tr '\n' ' ' <"$work/fetch.err" | cut -c1-300)" >&2
+    return 201
+  fi
+  MRC_TIP="$(mrc_git -C "$repo" rev-parse refs/lane/tip 2>/dev/null)" || return 201
+  rm -rf "$wt"
+  mrc_git -C "$repo" worktree prune 2>/dev/null || true
+  mrc_git -C "$repo" worktree add -q --detach "$wt" "$MRC_TIP" 2>"$work/wt.err" || return 201
+  for m in "$@"; do
+    num="${m%%:*}" sha="${m#*:}"
+    got="$(mrc_git -C "$repo" rev-parse "refs/lane/head-$num" 2>/dev/null)" || got=''
+    if [ "$got" != "$sha" ]; then
+      MRC_B_SKIP+=("$num:head-moved")
+      continue
+    fi
+    if GIT_AUTHOR_NAME=merge-lane GIT_AUTHOR_EMAIL=merge-lane@invalid \
+      GIT_COMMITTER_NAME=merge-lane GIT_COMMITTER_EMAIL=merge-lane@invalid \
+      mrc_git -C "$wt" merge -q --no-ff --no-edit "$sha" >"$work/merge.out" 2>&1; then
+      MRC_B_IN+=("$m")
+      MRC_B_COMMIT+=("$(mrc_git -C "$wt" rev-parse HEAD)")
+      MRC_B_TREE+=("$(mrc_git -C "$wt" rev-parse 'HEAD^{tree}')")
+    else
+      mrc_git -C "$wt" merge --abort 2>/dev/null || mrc_git -C "$wt" reset -q --hard 2>/dev/null || true
+      MRC_B_SKIP+=("$num:conflict")
+    fi
+  done
+  mrc_git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
+  return 0
+}
+
+# mrc_check_prefix <work> <k> <timeout> <image> <command> — check prefix k of
+# the stack mrc_stack built (members 1..k on the tip), in a container.
+#
+# The facts: MERGED_RESULT_TIP the tip; MERGED_RESULT_BASE the merge base of the
+# tip and every head in the prefix (diffing against it covers everything any
+# member AND the commits they are behind touched); MERGED_RESULT_HEAD the
+# member's head for a prefix of one (exactly a single check's facts), else the
+# prefix's stacked merge commit; MERGED_RESULT_PR the numbers, comma-joined (one
+# token, so a `pr=` field in a summary line stays one field); MERGED_RESULT_PRS
+# and MERGED_RESULT_HEADS every member's number and head, space-separated in
+# merge order — what a check that compares "both sides" reads, because in a
+# batch every member is a side of its own.
+#
+# Prints `<rc> <seconds> <fork>`: mrc_exec's codes, 201 when unread.
+mrc_check_prefix() {
+  local work="$1" k="$2" timeout="$3" image="$4" cmd="$5" t0 rc=0 i nums=() heads=() head
+  t0="$(date +%s)"
+  : >"$work/out"
+  MRC_RUN='' MRC_FORK=''
+  for ((i = 0; i < k; i++)); do
+    nums+=("${MRC_B_IN[i]%%:*}")
+    heads+=("${MRC_B_IN[i]#*:}")
+  done
+  MRC_FORK="$(mrc_git -C "$work/repo" merge-base --octopus "$MRC_TIP" "${heads[@]}" 2>/dev/null)" || rc=201
+  if [ "$k" -eq 1 ]; then head="${heads[0]}"; else head="${MRC_B_COMMIT[k - 1]}"; fi
+  if [ "$rc" -eq 0 ]; then mrc_rundir "$work" "${MRC_B_COMMIT[k - 1]}" || rc=201; fi
+  if [ "$rc" -eq 0 ]; then
+    MRC_EXEC_PRS="${nums[*]}" MRC_EXEC_HEADS="${heads[*]}" \
+      mrc_exec "$work" "$timeout" "$image" "$cmd" "$(IFS=,; printf '%s' "${nums[*]}")" "$head" || rc=$?
+  fi
+  mrc_discard "${MRC_RUN:-}"
+  echo "$rc $(($(date +%s) - t0)) ${MRC_FORK:--}"
 }

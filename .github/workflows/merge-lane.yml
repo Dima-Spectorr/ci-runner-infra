@@ -559,6 +559,26 @@ on:
         required: false
         default: '0'
         type: string
+      merged-result-batch-max:
+        description: >-
+          How many ready candidates one `merged-result-check` run covers. The
+          pass's top N merges are stacked, in rank order, on the tip and checked
+          ONCE; green, all N merge in that order through the usual merge path.
+          Red, the shortest red prefix is bisected: the member that breaks it
+          gets `update:behind(merged-result-red)`, the ones before it merge, the
+          ones after it go back to the queue. A member that does not apply on the
+          stack is skipped from the batch. Every check obeys the same fit rule as
+          a single one; a bisection that does not fit is resumed by the next run
+          (state kept in the Actions cache), and nothing merges unchecked. The
+          check also gets MERGED_RESULT_PRS and MERGED_RESULT_HEADS (every member,
+          in merge order); MERGED_RESULT_HEAD is the stacked merge commit for more
+          than one member. 1 is one check per candidate, exactly as before.
+          Capped at 16. Merging all N in one pass also needs the base-health
+          rules to allow it (`merges-per-verdict` >= N on an armed base). See
+          docs/merge-lane.md, "Checking a batch".
+        required: false
+        default: '4'
+        type: string
       merged-result-env-passthrough:
         description: >-
           Opt-in. Names (whitespace or comma separated) of environment variables
@@ -894,6 +914,20 @@ jobs:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
 
+      # A MERGED-RESULT BISECTION THE LAST RUN HAD NO TIME TO FINISH
+      # (`merged-result-batch-max`). One line: the tip, the members and how far
+      # the bisection got. The newest saved state wins (restore-keys picks the
+      # most recent); the lane resumes it only for the same tip and the same
+      # heads, and it only chooses what to check, never what merges. Only with a
+      # merged-result check declared; otherwise no cache is read or written.
+      - name: Restore the merged-result bisection
+        if: ${{ inputs.merged-result-check != '' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .merge-lane-state
+          key: merge-lane-mrc-${{ inputs.base }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: merge-lane-mrc-${{ inputs.base }}-
+
       - name: Run the lane
         env:
           # The App token, not `github.token`. See the header.
@@ -919,6 +953,9 @@ jobs:
           MERGED_RESULT_MODE: ${{ inputs.merged-result-mode }}
           MERGED_RESULT_VOUCH_MAX: ${{ inputs.merged-result-vouch-max }}
           MERGED_RESULT_ENV_PASSTHROUGH: ${{ inputs.merged-result-env-passthrough }}
+          MERGED_RESULT_BATCH_MAX: ${{ inputs.merged-result-batch-max }}
+          # Restored and saved by the two cache steps around this one.
+          MERGED_RESULT_STATE_FILE: ${{ inputs.merged-result-check != '' && format('{0}/.merge-lane-state/merged-result-bisect', github.workspace) || '' }}
           # The job's own token (contents: read, actions: write): fetches the
           # tip and the head for the merged-result check. Handed to git through
           # the environment, never to the container, and removed from every
@@ -943,6 +980,17 @@ jobs:
           # merge, update and read stays on the App token above.
           LANE_RERUN_TOKEN: ${{ github.token }}
         run: bash scripts/ci/merge-lane.sh
+
+      # Saved only when this run left a bisection unfinished, or consumed one
+      # (an empty file then replaces it, so a finished bisection is not resumed).
+      # In the workspace because `hashFiles` reads nothing outside it; the lane
+      # removes a restored EMPTY file at its start, so an idle lane saves nothing.
+      - name: Save the merged-result bisection
+        if: ${{ always() && inputs.merged-result-check != '' && hashFiles('.merge-lane-state/merged-result-bisect') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .merge-lane-state
+          key: merge-lane-mrc-${{ inputs.base }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   # A FAILED PASS IS FOLLOWED BY ONE MORE, AS SOON AS THE APP'S QUOTA ANSWERS.
   #

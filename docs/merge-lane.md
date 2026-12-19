@@ -2315,6 +2315,86 @@ rate (`→ update:behind`) from real candidates before it lets the check change
 anything. The revert is one line: remove `merged-result-check`, or set the mode
 back to `report`.
 
+### Checking a batch
+
+**The ceiling it lifts.** One check per candidate caps the lane at one merge
+per run once the check is slow. Measured on IntegrateIT in the first ~2h
+enforced (2026-12-19 19:32–21:20Z): checks took 395–419s for the slowest
+package and 126–239s for the rest. One check used up the run (the 720s fit
+rule), and after that merge every other candidate's base had moved, so each was
+`hold:merged-result-no-time`. `main` took 15 merges in 1h48m, against 49 in the
+1h52m before enforcement, with 9 green pull requests waiting in a single pass.
+
+**What it does.** With `merged-result-batch-max: N` (default 4), the pass's
+top N merges are merged, in rank order, onto the live tip in one throwaway tree
+(the *stack*), and the check runs **once** on it:
+
+- **Green:** all N merge, in that order, through the usual merge path. Each
+  merge still does the fresh pre-merge read, `sha=`, the numbered-paths hold,
+  and the base-health and `merges-per-verdict` rules between merges. The next
+  member merges only onto the tip the previous member's merge made, directly on
+  the one it was cleared on. Any other tip (a push in between, a member that
+  did not land) ends the batch, and the rest are checked one by one, as before.
+- **Red:** the shortest red **prefix** is found by bisection (prefix *k* is
+  members 1..*k* stacked on the tip). The member that turns a green prefix red
+  gets `update:behind(merged-result-red)` and the usual comment, which names the
+  members stacked ahead of it. The members before it merge. The members after
+  it go back to the queue. Every set that merges is one whose exact stacked tree
+  was checked green.
+- **A member that does not apply on the stack** (or whose head moved since the
+  walk) is skipped from the batch for this pass and checked on its own. It does
+  not fail.
+- **Out of time** narrows like red. A smaller prefix may fit, and a single
+  member that still times out gets `update:behind(merged-result-timeout)`, the
+  same as it would alone. An unreadable answer implicates nobody: nothing is
+  cleared, and each candidate is checked on its own.
+
+**Time.** Every check of a batch obeys the single check's fit rule (timeout +
+two-minute fetch + 15s grace within 720s of the run). A bisection that does not
+fit is **deferred**: the green prefix found so far merges, nothing else merges,
+and the state (`v1 <tip> <lo> <hi> <verdict> <members>`) is kept in the Actions
+cache (`.merge-lane-state`, restored and saved around the lane step only when a
+check is declared). The next run resumes it only for the same tip and the same
+heads in the same order. Otherwise it starts a fresh batch. The state only
+chooses what to check next. With a ~400s check that is one check per run, so a
+red batch of 4 finds its culprit in three runs, while a green one merges four.
+
+**The facts.** A prefix of one gets exactly a single check's facts. A larger
+prefix gets `MERGED_RESULT_BASE` = the merge base of the tip and every head in
+it, `MERGED_RESULT_HEAD` = the prefix's stacked merge commit,
+`MERGED_RESULT_PR` = the numbers comma-joined (one token, so a
+`merged-result-summary: pr=…` field stays one field), and
+`MERGED_RESULT_PRS` / `MERGED_RESULT_HEADS` = every member's number and head,
+space-separated in merge order. **A check that compares "both sides"** (what
+the head changed against what the tip changed since the fork) must treat each
+member as a side of its own from `MERGED_RESULT_HEADS`. With `HEAD` set to the
+stacked commit, the head side contains the tip side, and a break between two
+members that the tip never touched would not be compared. A check that diffs
+`MERGED_RESULT_BASE` against the tree (such as `merged-result-scoped.sh`) needs
+no change.
+
+Each check logs one line in the single check's shape:
+
+```
+lane: merged-result batch [#a #b #c] on <tip> (fork <sha>): rc=<n> in <s>s → <verdict> (mode=<mode>)
+```
+
+followed by one outcome line: `all N cleared`, `#x breaks it (prefix k-1 green, prefix k …)`,
+or `bisection deferred`. In `report` mode the batch is checked once, logged, and
+everything merges as before.
+
+**Rules it keeps.** `merged-result-batch-max: 1` is the per-candidate check,
+unchanged. A batch runs only off a strict base, when the pass may act more than
+once (`max-actions`), and never on a silent tip. Merging all N in one pass on an
+armed base also needs `merges-per-verdict` ≥ N, or the vouch. Only the last
+cleared member's merge produces the exact tree that was checked, so only it can
+vouch (`merged-result-vouch-max`). The others log `no:batch-member-not-last`.
+
+**What it costs.** A batch check builds and checks a larger tree, so it may run
+longer than one member's check. Size N so that one check still fits the
+timeout. A red batch costs log2(N) more checks than a red single check, and
+gains N−1 merges per green check.
+
 ### A green check vouches for the tip it creates
 
 **The ceiling it lifts.** On an armed base the lane merges one pull request and
