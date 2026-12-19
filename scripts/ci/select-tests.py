@@ -1048,8 +1048,14 @@ def sql_name(q):
 def sql_statements(text):
     """Split on `;` outside quotes and comments. A dollar-quoted body is kept
     whole and marked, since what runs inside it is opaque here."""
+    return [(s, d) for s, d, _ in sql_statements_with_bodies(text)]
+
+
+def sql_statements_with_bodies(text):
+    """sql_statements, plus each statement's dollar-quoted bodies as written
+    (a function's source, read by sql_function_objects)."""
     stmts, cur, i, n = [], [], 0, len(text)
-    dollar = False
+    dollar, bodies = False, []
     while i < n:
         c = text[i]
         if text.startswith("--", i):
@@ -1083,6 +1089,7 @@ def sql_statements(text):
         if m:
             tag = m.group(0)
             j = text.find(tag, i + len(tag))
+            bodies.append(text[i + len(tag):] if j < 0 else text[i + len(tag):j])
             i = n if j < 0 else j + len(tag)
             cur.append(" $body$ ")
             dollar = True
@@ -1090,15 +1097,15 @@ def sql_statements(text):
         if c == ";":
             s = " ".join("".join(cur).split())
             if s:
-                stmts.append((s, dollar))
-            cur, dollar = [], False
+                stmts.append((s, dollar, bodies))
+            cur, dollar, bodies = [], False, []
             i += 1
             continue
         cur.append(c)
         i += 1
     s = " ".join("".join(cur).split())
     if s:
-        stmts.append((s, dollar))
+        stmts.append((s, dollar, bodies))
     return stmts
 
 
@@ -1130,13 +1137,84 @@ def _paren_idents(s):
     return names
 
 
+# A function or procedure body (#45747 in the first consumer: three migrations
+# that replaced one trigger function each ran a whole package, ~3,500 s of test
+# time where ~450 s reached the change). What can observe a changed body: code
+# that calls it by name, readers of the tables the body reads or writes, and -
+# for a trigger function - every writer and reader of the table its trigger is
+# on. A body that builds SQL at run time (EXECUTE) names no table: unresolved.
+_FN_DEF = re.compile(r"create\s+(?:or\s+replace\s+)?(?:function|procedure)\s+%s\s*\(" % _SQL_QNAME, re.I)
+_FN_TABLE = re.compile(r"\b(?:from|join|into|update|table)\s+(?:only\s+)?(?:if\s+(?:not\s+)?exists\s+)?%s(\s*\()?" % _SQL_QNAME, re.I)
+# Words a body puts where a table goes that are not one (a lock clause, a
+# set-returning call is filtered by its `(`); a bogus name only widens anyway.
+_FN_NOT_TABLES = {"skip", "nowait", "of", "set", "only", "lateral", "new", "old", "strict", "select", "values"}
+_FN_DYNAMIC = re.compile(r"\bexecute\b(?!\s+(?:function|procedure)\b)", re.I)
+TRIGGER_FN = "\0trigger-function"
+
+
+def sql_function_objects(stmt, bodies):
+    """-> (objects, unresolved-reason) for CREATE FUNCTION / PROCEDURE, or None
+    when stmt defines neither. A trigger function adds (TRIGGER_FN, name): the
+    table its trigger is on is found in the migrations (db_reach)."""
+    m = _FN_DEF.match(stmt)
+    if not m:
+        return None
+    name = sql_name(m.group(1))
+    body = "\n".join(bodies)
+    if not body.strip():
+        return set(), "a function body that is not dollar-quoted"
+    if _FN_DYNAMIC.search(body):
+        return set(), "a function that runs dynamic SQL (EXECUTE)"
+    objs = {(name, "*")}
+    for t in _FN_TABLE.finditer(body):
+        if t.group(2) or sql_name(t.group(1)) in _FN_NOT_TABLES:
+            continue
+        objs.add((sql_name(t.group(1)), "*"))
+    if re.search(r"\breturns\s+(?:event_)?trigger\b", stmt, re.I):
+        objs.add((TRIGGER_FN, name))
+    return objs, None
+
+
+_TRIGGER_DEF = re.compile(
+    r"create\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger\s+%s\s+.*?\bon\s+%s\b.*?"
+    r"\bexecute\s+(?:function|procedure)\s+%s" % (_SQL_IDENT, _SQL_QNAME, _SQL_QNAME), re.I)
+
+
+def trigger_tables(text, fn_name):
+    """Tables a migration attaches a trigger running fn_name to."""
+    return {sql_name(m.group(1)) for s, _ in sql_statements(text)
+            for m in [_TRIGGER_DEF.match(s)] if m and sql_name(m.group(2)) == fn_name}
+
+
 def sql_objects(text):
     """-> (objects, unresolved). An object is (table, column-or-'*'). A '*'
     column means the statement reaches every reader and writer of the table."""
     objs, unresolved = set(), []
-    for stmt, dollar in sql_statements(text):
+    for stmt, dollar, bodies in sql_statements_with_bodies(text):
         if SQL_IGNORED.match(stmt):
             continue
+        fn = sql_function_objects(stmt, bodies)
+        if fn is not None:
+            got, why = fn
+            if why:
+                unresolved.append("%s: %s" % (why, stmt[:100]))
+            else:
+                objs |= got
+            continue
+        m = _TRIGGER_DEF.match(stmt)
+        if m and not dollar:
+            objs.update({(sql_name(m.group(1)), "*"), (sql_name(m.group(2)), "*")})
+            continue
+        m = re.match(r"drop\s+trigger\s+(?:if\s+exists\s+)?%s\s+on\s+%s" % (_SQL_IDENT, _SQL_QNAME), stmt, re.I)
+        if m:
+            objs.add((sql_name(m.group(1)), "*"))
+            continue
+        m = re.match(r"drop\s+(?:function|procedure)\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$", stmt, re.I)
+        if m:
+            names = [re.match(r"\s*" + _SQL_QNAME, q) for q in _split_top(m.group(1))]
+            if all(names):
+                objs.update((sql_name(q.group(1)), "*") for q in names)
+                continue
         if dollar:
             unresolved.append(stmt[:120])
             continue
@@ -1390,6 +1468,18 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
         out["unresolved"] += ["%s: %s" % (c, s) for s in u]
         if not o and not u:
             out["unresolved"].append("%s: no statement read" % c)
+    # A trigger function's table: where the migrations attach it. Attached
+    # nowhere they show is unresolved, never "no table".
+    for key in sorted(o for o in objs if o[0] == TRIGGER_FN):
+        objs.discard(key)
+        found = set()
+        for mf in files:
+            if mf.endswith(".sql") and matches_any(mf, db["migrations"]):
+                found |= trigger_tables(read_text(root, mf), key[1])
+        if found:
+            objs.update((t, "*") for t in found)
+        else:
+            out["unresolved"].append("trigger function %s: no migration attaches it to a table" % key[1])
     shared = {t.split(".")[-1].lower() for t in db.get("shared") or []}
     tables = {t for t, _ in objs}
     out["shared"] = sorted(t for t in tables if t.lower() in shared)

@@ -492,6 +492,8 @@ IMPACT = {
     "package.json": '{"name": "fx", "private": true, "devDependencies": {"vitest": "1"}}\n',
     "packages/db/package.json": '{"name": "@fx/db", "devDependencies": {"vitest": "1"}}\n',
     "packages/db/migrations/0001_init.sql": "CREATE TABLE orders (id serial primary key, total int, note text);\n"
+                                            "CREATE TRIGGER orders_stamp BEFORE UPDATE ON orders FOR EACH ROW "
+                                            "EXECUTE FUNCTION stamp_orders();\n"
                                             "CREATE TABLE users (id serial primary key, email text);\n",
     "packages/db/src/schema.ts": "import { pgTable, serial, integer, text } from 'drizzle-orm/pg-core';\n"
                                  "export const orders = pgTable('orders', {\n  id: serial('id'),\n"
@@ -671,6 +673,26 @@ def impact_cases(root):
     rec = scenario(root, {"packages/db/migrations/0002_fn.sql":
                           "CREATE FUNCTION bump() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;\n"})
     check("db: an unresolvable statement widens to the owning package, never narrower",
+          rec["verdict"] == "targets" and whole(rec, "packages/db"), rec)
+
+    rec = scenario(root, {"packages/db/migrations/0002_fn.sql":
+                          "CREATE OR REPLACE FUNCTION stamp_orders() RETURNS trigger AS $$\n"
+                          "BEGIN NEW.note := 'x'; RETURN NEW; END $$ LANGUAGE plpgsql;\n"})
+    expect("db: a trigger function a migration attaches resolves to its table's code, not the whole package",
+           rec, "targets", must=[A + "orders-note.test.ts", A + "orders-total.test.ts", "packages/db/src/migrate.test.ts"],
+           must_not=[A + "users.test.ts"])
+    check("db: ... and runs no package whole", not rec["impact"]["db"]["whole_packages"], rec)
+
+    rec = scenario(root, {"packages/db/migrations/0002_fn.sql":
+                          "CREATE OR REPLACE FUNCTION order_total(i int) RETURNS int AS $f$\n"
+                          "  SELECT total FROM public.orders WHERE id = i\n$f$ LANGUAGE sql;\n"})
+    expect("db: a function reaches the readers of the tables its body reads", rec, "targets",
+           must=[A + "orders-note.test.ts"], must_not=[A + "users.test.ts"])
+
+    rec = scenario(root, {"packages/db/migrations/0002_fn.sql":
+                          "CREATE FUNCTION dyn(t text) RETURNS void AS $$ BEGIN EXECUTE 'delete from ' || t; END $$ "
+                          "LANGUAGE plpgsql;\n"})
+    check("db: a function running dynamic SQL names no table: the owning package whole",
           rec["verdict"] == "targets" and whole(rec, "packages/db"), rec)
 
     rec = scenario(root, {"packages/db/migrations/0002_age.sql": "ALTER TABLE users ADD COLUMN age int;\n"})
@@ -881,6 +903,19 @@ def impact_unit_cases():
     check("sql: column-level statements resolve to their columns", unres == [] and objs == {
         ("Orders", "note"), ("orders", "*"), ("orders", "created_at"), ("orders", "a"), ("orders", "b"),
         ("items", "*")}, {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
+    objs, unres = mod.sql_objects(
+        "CREATE OR REPLACE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN\n"
+        "  UPDATE s.audit SET n = n + 1; PERFORM 1 FROM a JOIN b ON true FOR UPDATE SKIP LOCKED;\n"
+        "  SELECT x FROM unnest(NEW.tags) x; RETURN NEW; END $$;\n"
+        "CREATE TRIGGER t BEFORE INSERT ON s.items FOR EACH ROW EXECUTE PROCEDURE s.f();\n"
+        "DROP TRIGGER IF EXISTS t0 ON other_t;\nDROP FUNCTION IF EXISTS s.g(int), h;\n")
+    check("sql: functions, triggers and their drops resolve to names and tables", unres == [] and objs == {
+        ("f", "*"), ("audit", "*"), ("a", "*"), ("b", "*"), (mod.TRIGGER_FN, "f"), ("items", "*"),
+        ("other_t", "*"), ("g", "*"), ("h", "*")},
+        {"verdict": "", "reason": repr((objs, unres)), "tests": [], "always_run": [], "targets": []})
+    objs, unres = mod.sql_objects("CREATE FUNCTION q() RETURNS int AS 'select 1' LANGUAGE sql;\n"
+                                  "CREATE FUNCTION d() RETURNS void AS $$ BEGIN EXECUTE 'x'; END $$ LANGUAGE plpgsql;\n")
+    check("sql: a quoted body or dynamic SQL stays unresolved", len(unres) == 2 and not objs, None)
     objs, unres = mod.sql_objects("CREATE VIEW v AS SELECT 1;\nALTER TYPE e ADD VALUE 'x';\nSELECT do_things();\n")
     check("sql: views, types and bare SELECTs are unresolved, never ignored", len(unres) == 3 and not objs, None)
     cases = {
