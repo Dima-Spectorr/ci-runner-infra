@@ -534,6 +534,24 @@ IMPACT = {
     ".github/no-db.yml": "version: 1\n",
     ".github/no-contract.yml": IMPACT_CFG.split("contracts:")[0] + "routes:" + IMPACT_CFG.split("routes:")[1],
     ".github/bad-db.yml": "version: 1\ndb:\n  migrations: ['sql/**']\n  colums: [x]\n",
+    # A declared-map app whose router imports every page (React Router JSX).
+    ".github/map.yml": "version: 1\nexclude: ['e2e-admin/**']\nroutes:\n  - app: apps/admin\n    framework: map\n"
+                       "    map: ['src/pages/Orders.tsx=/admin/orders', 'src/pages/Home.tsx=/admin']\n"
+                       "    shell: ['apps/admin/src/App.tsx', 'apps/admin/src/main.tsx']\n"
+                       "    e2e: ['e2e-admin/*.spec.ts']\n",
+    "apps/admin/package.json": '{"name": "@fx/admin", "devDependencies": {"vitest": "1"}}\n',
+    "apps/admin/src/main.tsx": "import { App } from './App';\nexport const root = App;\n",
+    "apps/admin/src/App.tsx": "import { lazy } from 'react';\n"
+                              "const Orders = lazy(() => import('./pages/Orders'));\n"
+                              "const Home = lazy(() => import('./pages/Home'));\nexport const App = [Orders, Home];\n",
+    "apps/admin/src/pages/Orders.tsx": "import { Badge } from '../components/Badge';\nexport default () => Badge;\n",
+    "apps/admin/src/pages/Orders.test.tsx": "import O from './Orders';\ntest('o', () => O);\n",
+    "apps/admin/src/pages/Home.tsx": "import { OrdersModal } from '../components/OrdersModal';\nexport default () => OrdersModal;\n",
+    "apps/admin/src/components/OrdersModal.tsx": "import Orders from '../pages/Orders';\nexport const OrdersModal = Orders;\n",
+    "apps/admin/src/pages/Home.test.tsx": "import H from './Home';\ntest('h', () => H);\n",
+    "apps/admin/src/components/Badge.tsx": "export const Badge = 1;\n",
+    "e2e-admin/orders.spec.ts": "test('orders list @route:/admin/orders', () => 1);\n",
+    "e2e-admin/home.spec.ts": "test('home @route:/admin @smoke', () => 1);\n",
 }
 
 
@@ -685,6 +703,20 @@ def impact_cases(root):
            must=[W + "orders/page.test.tsx"], must_not=[W + "users/page.test.tsx", A + "handler.test.ts",
                                                        A + "contract.test.ts", "e2e/orders.spec.ts"])
     e2e_is("routes: ... and that route's specs only", rec, "routes", routes=["/orders"], specs=["e2e/orders.spec.ts"])
+
+    # A declared map: the router imports every page, and reaching it through a
+    # page is that page's route - not the shell.
+    rec = scenario(root, {"apps/admin/src/pages/Orders.tsx": "export default () => 2;\n"}, config=".github/map.yml")
+    expect("routes (map): a one-page change runs that page's tests only", rec, "targets",
+           must=["apps/admin/src/pages/Orders.test.tsx"])
+    e2e_is("routes (map): ... and its routes' specs, though the router imports the page", rec, "routes",
+           routes=["/admin", "/admin/orders"], specs=["e2e-admin/home.spec.ts", "e2e-admin/orders.spec.ts"])
+    rec = scenario(root, {"apps/admin/src/components/Badge.tsx": "export const Badge = 2;\n"}, config=".github/map.yml")
+    e2e_is("routes (map): a component reaches every page rendering it, through a wrapper into another page",
+           rec, "routes", routes=["/admin", "/admin/orders"])
+    rec = scenario(root, {"apps/admin/src/App.tsx": IMPACT["apps/admin/src/App.tsx"] + "// tweak\n"},
+                   config=".github/map.yml")
+    e2e_is("routes (map): the router itself is the shell: @smoke", rec, "smoke")
 
     rec = scenario(root, {W + "components/Table.tsx": "export const Table = 2;\n"})
     e2e_is("routes: a shared component reaches the pages importing it", rec, "routes",

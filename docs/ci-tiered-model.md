@@ -141,7 +141,8 @@ hubs:                          # a change here is the full run
   - "apps/api/src/test-support/**"
 testGlobs:                     # replaces the defaults below when given
   - "**/*.test.ts"
-exclude:                       # added to the default excludes
+exclude:                       # added to the default excludes; never selected, but
+                               # `routes.e2e` still reads their @route: tags
   - "generated/**"
 goTags:                        # Go build tags for `go list` and `go test`
   - integration
@@ -211,7 +212,7 @@ routes:
     framework: next-app        # next-app | next-pages | sveltekit | nuxt | remix | tanstack | map
     e2e: ["e2e/**/*.spec.ts"]
     shell: ["apps/web/src/auth/**", "apps/web/src/styles/global.css"]
-    # map: ["src/pages/Users.tsx=/admin/users"]   # framework: map only
+    # map: ["src/pages/Users.tsx=/admin/users"]   # framework: map only; globs relative to `app`
 diffCoverage:                  # read by diff-coverage.py after T1's tests
   waivers: ["apps/web/src/legacy/**|#123|2027-01-31"]   # <glob>|<issue>|<expiry>
   # include / exclude / reports: optional globs (defaults: source files, minus

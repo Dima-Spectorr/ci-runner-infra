@@ -103,7 +103,7 @@ import subprocess
 import sys
 from collections import deque
 
-SELECTOR_VERSION = "1.3.0"
+SELECTOR_VERSION = "1.3.1"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -561,13 +561,17 @@ class Graph:
         if dep != importer:
             self.importers.setdefault(dep, set()).add((importer, weight))
 
-    def reach(self, starts, depth):
+    def reach(self, starts, depth, cut=None):
+        """Importers reachable from `starts` within `depth`. `cut` is a pair
+        (sources, targets): an edge from a source into a target is not walked."""
         best = {s: 0 for s in starts}
         dq = deque(starts)
         while dq:
             cur = dq.popleft()
             d = best[cur]
             for nxt, w in self.importers.get(cur, ()):
+                if cut and cur in cut[0] and nxt in cut[1]:
+                    continue
                 nd = d + w
                 if nd > depth or best.get(nxt, depth + 1) <= nd:
                     continue
@@ -1711,7 +1715,7 @@ def derive_routes(app, fw, app_files, route_map):
     return pages, layouts, shell
 
 
-def route_scope(root, files, entries, walk, starts, unknown, changed, is_test):
+def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, spec_pool=None):
     """-> {"mode", "routes", "specs", "grep", "reason"} for E2E.
 
     `walk` is the runtime import graph (no type-only edges). A start reaches the
@@ -1725,16 +1729,27 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test):
         app_files = [f for f in files if f.startswith(app + "/")]
         pages, layouts, shell = derive_routes(app, e["framework"], app_files, e.get("map") or [])
         shell |= {f for f in app_files if matches_any(f, e.get("shell") or [])}
-        e2e = {f for f in files if matches_any(f, e.get("e2e") or [])}
+        # Specs come from every tracked file: `exclude` keeps a file out of the
+        # test selection (browser specs run in their own job), never hides
+        # the `@route:` tags that say which route a spec covers.
+        e2e = {f for f in (spec_pool or files)
+               if matches_any(f, e.get("e2e") or []) and not matches_any(f, DEFAULT_EXCLUDE)}
         all_routes |= set(pages.values())
         per_app.append((app, pages, layouts, shell, e2e, e.get("smokeTag") or "@smoke"))
     e2e_all = set().union(*(x[4] for x in per_app)) if per_app else set()
     specs |= {c for c in changed if c in e2e_all}
     bound = len(walk.importers) + len(starts) + 2
+    # A declared map's router imports every page: the edge from a page or
+    # layout into the shell is that page's route, never the shell. Every other
+    # edge is walked - a wrapper, a barrel or another page that renders it.
+    route_files, shell_files = set(), set()
+    for _, pages, layouts, shell, _, _ in per_app:
+        route_files |= set(pages) | set(layouts)
+        shell_files |= shell
     for s in sorted(starts):
         if s in e2e_all or is_test(s):
             continue
-        one = walk.reach([s], bound)
+        one = walk.reach([s], bound, cut=(route_files, shell_files))
         for app, pages, layouts, shell, e2e, _ in per_app:
             inside = [n for n in one if n.startswith(app + "/") and not is_test(n) and n not in e2e]
             if not inside:
@@ -1867,7 +1882,8 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
 
     test_globs = config.get("testGlobs") or DEFAULT_TEST_GLOBS
     exclude = DEFAULT_EXCLUDE + (config.get("exclude") or [])
-    files = [f for f in list_files(root) if not matches_any(f, exclude)]
+    all_files = list_files(root)
+    files = [f for f in all_files if not matches_any(f, exclude)]
     fileset = set(files)
 
     def is_test(f):
@@ -2040,7 +2056,8 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
             if tops:
                 e2e_unknown.append("%s: HTTP reach unknown (entry point %s is in no app and no contract backend)"
                                    % (s, sorted(tops)[0]))
-        rec["e2e"] = route_scope(root, files, config["routes"], runtime, ui_roots, e2e_unknown, changed, is_test)
+        rec["e2e"] = route_scope(root, files, config["routes"], runtime, ui_roots, e2e_unknown, changed, is_test,
+                                  spec_pool=all_files)
 
     targets = {}
     for t in sorted(tests | always):
