@@ -88,6 +88,34 @@ on:
         required: false
         default: false
         type: boolean
+      narrowing:
+        description: >-
+          Opt-in (#1886). After the miss check, decide whether this repository's
+          T2 may narrow to the scoped closure (`scripts/ci/narrowing-state.py`:
+          `clean-days` with no `ci-selection-miss` issue over at least
+          `min-t3-runs` nightly runs; any new miss reverts it) and, when the
+          decision changes, open a pull request updating `narrowing-state-file`
+          as the merge App, so the merge lane merges it. Needs the `app-id` and
+          `app-private-key` secrets. Call this job on EVERY nightly, green or
+          red (`if: !cancelled()`), or a clean month is never seen.
+        required: false
+        default: false
+        type: boolean
+      narrowing-state-file:
+        description: Path of the committed T2 narrowing state that tiered-ci.yml reads from the base branch.
+        required: false
+        default: .github/ci-narrowing.json
+        type: string
+      clean-days:
+        description: Days with no selection miss before T2 narrows.
+        required: false
+        default: 30
+        type: number
+      min-t3-runs:
+        description: Completed nightly runs required inside those days; zero misses from a nightly that did not run prove nothing.
+        required: false
+        default: 20
+        type: number
       runs-on:
         description: >-
           Where the check runs. It is API calls only — no checkout of your
@@ -112,6 +140,14 @@ on:
         required: false
         default: ''
         type: string
+
+    secrets:
+      app-id:
+        description: App ID of the merge App (only with `narrowing`, to open the state pull request).
+        required: false
+      app-private-key:
+        description: Private key of the merge App (only with `narrowing`).
+        required: false
 
 permissions:
   contents: read
@@ -239,3 +275,73 @@ jobs:
           if [ -n "$SINCE" ]; then args+=(--since "$SINCE"); fi
           if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
           python3 .selection-miss/scripts/ci/selection-miss.py "${args[@]}"
+
+      # Staged narrowing (#1886). The decision is a pure function of the miss
+      # issues and the nightly's run count; the write is a pull request as the
+      # merge App (a GITHUB_TOKEN push would trigger no CI and never merge).
+      - name: Decide the T2 narrowing state
+        id: narrowing
+        if: inputs.narrowing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE_FILE: ${{ inputs.narrowing-state-file }}
+          T3_WORKFLOW: ${{ inputs.t3-workflow }}
+          CLEAN_DAYS: ${{ inputs.clean-days }}
+          MIN_T3_RUNS: ${{ inputs.min-t3-runs }}
+        run: |
+          set -euo pipefail
+          wf=$T3_WORKFLOW
+          if [ -z "$wf" ]; then
+            ref=${GITHUB_WORKFLOW_REF%%@*}
+            wf=${ref##*/}
+          fi
+          mkdir -p .narrowing
+          # The current state from the default branch; absent is `package`.
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GITHUB_REPOSITORY/contents/$STATE_FILE" >.narrowing/current.json 2>/dev/null || rm -f .narrowing/current.json
+          python3 .selection-miss/scripts/ci/narrowing-state.py --repo "$GITHUB_REPOSITORY" \
+            --t3-workflow "$wf" --state-file .narrowing/current.json \
+            --clean-days "$CLEAN_DAYS" --min-t3-runs "$MIN_T3_RUNS" \
+            --output .narrowing/new.json | tee .narrowing/decision.json
+          changed=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["changed"]).lower())' .narrowing/decision.json)
+          echo "changed=$changed" >>"$GITHUB_OUTPUT"
+          {
+            echo "### T2 narrowing"
+            echo
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("state **%s** (%s); evidence: %s" % (d["state"]["t2"], d["state"].get("reason",""), json.dumps(d["evidence"])))' .narrowing/decision.json
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Mint the merge App token
+        id: app
+        if: inputs.narrowing && steps.narrowing.outputs.changed == 'true' && !inputs.dry-run
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+
+      - name: Open the narrowing-state pull request
+        if: inputs.narrowing && steps.narrowing.outputs.changed == 'true' && !inputs.dry-run
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          STATE_FILE: ${{ inputs.narrowing-state-file }}
+        run: |
+          set -euo pipefail
+          repo=$GITHUB_REPOSITORY
+          t2=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["t2"])' .narrowing/new.json)
+          reason=$(python3 -c 'import json,re,sys; print(re.sub(r"[\x00-\x1f]", " ", json.load(open(sys.argv[1]))["reason"]))' .narrowing/new.json)
+          base=$(gh api "repos/$repo" --jq .default_branch)
+          branch="ci-narrowing/$t2-$(date -u +%Y%m%d)"
+          tip=$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha)
+          gh api -X POST "repos/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$tip" >/dev/null 2>&1 ||
+            gh api -X PATCH "repos/$repo/git/refs/heads/$branch" -f sha="$tip" -F force=true >/dev/null
+          old=$(gh api "repos/$repo/contents/$STATE_FILE?ref=$branch" --jq .sha 2>/dev/null || true)
+          args=(-X PUT "repos/$repo/contents/$STATE_FILE" -f branch="$branch"
+            -f message="chore(ci): T2 narrowing state -> $t2" -f content="$(base64 -w0 .narrowing/new.json)")
+          if [ -n "$old" ]; then args+=(-f sha="$old"); fi
+          gh api "${args[@]}" >/dev/null
+          # shellcheck disable=SC2016 # backticks are Markdown in the pull request body
+          if [ -z "$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --repo "$repo" --base "$base" --head "$branch" \
+              --title "chore(ci): T2 narrowing state -> $t2" \
+              --body "$(printf 'The nightly decided the T2 narrowing state (`scripts/ci/narrowing-state.py`, ci-runner-infra #1886).\n\n**%s** - %s\n\nEvidence: `%s`\n\n`package`: T2 runs the repository'"'"'s own package-level command. `closure`: T2 runs `select-tests --closure` with the same db / contract / route stops. tiered-ci.yml reads this file from the base branch.' "$t2" "$reason" "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["evidence"]))' .narrowing/decision.json)")"
+          fi

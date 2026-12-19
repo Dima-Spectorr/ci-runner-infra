@@ -407,6 +407,16 @@ mrc_exec() {
   for p in ${MRC_ALTS[@]+"${MRC_ALTS[@]}"}; do
     alt_mounts+=(-v "$p:$p:ro")
   done
+  # The scoped-set tools (#1886): the lane's own release of the selector and
+  # runner, copied into the container's directory so `merged-result-check` can
+  # run `sh "$MERGED_RESULT_TOOLS/merged-result-scoped.sh"`. A copy, never a
+  # mount of the lane's checkout.
+  local tools="$run/tools" here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  mkdir -p "$tools"
+  for p in select-tests.py lane-decision.sh run-selection.py merged-result-scoped.sh; do
+    [ -f "$here/$p" ] && cp "$here/$p" "$tools/$p"
+  done
   rc=0
   env -u GH_TOKEN -u MERGED_RESULT_READ_TOKEN -u LANE_RERUN_TOKEN \
     timeout --kill-after="$MERGED_RESULT_KILL_GRACE" "$timeout" docker run --rm --name "$name" \
@@ -423,6 +433,7 @@ mrc_exec() {
     -e MERGED_RESULT_TIP="$MRC_TIP" \
     -e MERGED_RESULT_HEAD="$head" \
     -e MERGED_RESULT_PR="$pr" \
+    -e MERGED_RESULT_TOOLS="$tools" \
     --entrypoint sh "$image" -c "$cmd" >"$work/out" 2>&1 || rc=$?
   # The CLI dying does not stop the container; this does.
   timeout 20 docker rm -f "$name" >/dev/null 2>&1 || true

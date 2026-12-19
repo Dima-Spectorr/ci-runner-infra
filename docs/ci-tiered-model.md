@@ -306,8 +306,8 @@ fail open to the whole package on any verdict but `targets`.
 | Job | Runs on | Does | Skipped when |
 |---|---|---|---|
 | `select` | `select-runs-on` (GitHub-hosted by default — no pool slot) | lane rule + `select-tests.py`; uploads `ci-selection.json` (artifact `ci-selection`, 30 days) | never |
-| `t1` | `runs-on` (pool) | `setup-command`, then lint of changed files (`t1-lint-command`), then the selected tests (`t1-command`, default `run-selection.py`) | verdict is `none` or `full` |
-| `t2` | `runs-on` (pool), one leg per `t2-matrix` entry | `setup-command`, then the repository's own command — **exactly what it runs today** | verdict `none`; T1 not green; a draft without `force-full` |
+| `t1` | `runs-on` (pool) | `setup-command`, then lint of changed files (`t1-lint-command`), then each reached contract's snapshot `command` (red when it leaves a diff), then the selected tests (`t1-command`, default `run-selection.py`, with coverage when `diffCoverage` is on), the changed-line coverage gate, and the browser specs the change reaches (`t1-e2e-command`) | verdict is `none` or `full` |
+| `t2` | `runs-on` (pool), one leg per `t2-matrix` entry | `setup-command`, then the repository's own command — **exactly what it runs today**; under a `closure` narrowing state, `t2-closure-command` over the closure record instead | verdict `none`; T1 not green; a draft without `force-full` |
 | `rollup` | `select-runs-on` | `scripts/ci/tiered-rollup.sh` — a skip is green only where the verdict expects it | never (`!cancelled()`) |
 
 - **T2 never starts on a red T1**, and a superseding push cancels a cheap T1
@@ -328,6 +328,23 @@ fail open to the whole package on any verdict but `targets`.
   pin fails the run, it never falls back to the default branch.
 - **No `concurrency:` in the callee** — a callee group cancels its caller. Keep
   the caller's `cancel-in-progress: true` keyed on the head ref.
+- **Impact inputs (#1886).** `t1-e2e-command` runs when the record's `e2e.mode`
+  is `routes` or `smoke`, with `CI_E2E_MODE`, `CI_E2E_GREP` (the `@route:` /
+  smoke tags to pass to `--grep`) and `CI_E2E_SPECS` set; unset, no browser
+  spec runs in T1. The outputs `e2e-mode` and `t2-mode` let a caller's own UI
+  job skip on `none` and run everything on `full`.
+- **Staged narrowing.** T2 starts package-level. `narrowing-state` (default
+  `.github/ci-narrowing.json`) is read from the **base** branch, never the pull
+  request, so a pull request cannot narrow its own T2. When it says
+  `{"t2": "closure"}` and the verdict is `targets`, `select` also writes
+  `ci-selection-t2.json` with `--closure` (the same db, contract and route
+  stops) and T2 runs `t2-closure-command` over it (`CI_SELECTION` points at
+  it; default `run-selection.py`). The state is written only by the nightly
+  ([`selection-miss.yml` with `narrowing: true`](ci-selection-record.md#4-the-caller-your-nightly)):
+  package → closure after `clean-days` (30) with no `ci-selection-miss` issue
+  and at least `min-t3-runs` (20) finished T3 runs; any miss after the switch
+  reverts it to package. The change arrives as a pull request opened by the
+  merge App, so it goes through the repository's own CI and review.
 
 ### The caller
 

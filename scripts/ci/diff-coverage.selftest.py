@@ -121,7 +121,7 @@ def cases(root, tmp):
             entries["src/button.tsx"] = button
             del entries["apps/web/src/legacy/old.ts"]
             del entries["apps/web/src/old/older.ts"]
-        lcov(os.path.join(d, "0", "lcov.info"), {k: v for k, v in entries.items() if k.startswith("src/")})
+        lcov(os.path.join(d, "0", "report", "lcov.info"), {k: v for k, v in entries.items() if k.startswith("src/")})
         with open(os.path.join(d, "0", "package"), "w", encoding="utf-8") as fh:
             fh.write("apps/web\n")
         lcov(os.path.join(d, "1", "lcov.info"), dict({os.path.join(root, k): v for k, v in good.items()}, **(extra or {})))
@@ -186,7 +186,9 @@ def cases(root, tmp):
         json.dump({"verdict": "targets", "targets": [
             {"tool": "vitest", "package": "apps/web", "files": ["src/a.test.ts"]},
             {"tool": "go", "package": "svc", "files": ["./pkg"]},
-            {"tool": "pytest", "package": ".", "files": ["tests/test_a.py"]}]}, fh)
+            {"tool": "pytest", "package": ".", "files": ["tests/test_a.py"]},
+            {"tool": "jest", "package": "apps/j", "files": ["a.test.js"]},
+            {"tool": "node-test", "package": "apps/n", "files": ["a.test.js"]}]}, fh)
     p = subprocess.run([sys.executable, RUNSEL, sel, "--dry-run", "--coverage", os.path.join(tmp, "c")],
                        capture_output=True, text=True, check=False)
     lines = p.stdout.splitlines()
@@ -195,6 +197,18 @@ def cases(root, tmp):
     check("run-selection: go gets -coverprofile ahead of its package paths",
           "-coverprofile=" in lines[1] and lines[1].index("-coverprofile=") < lines[1].index("./pkg"), lines)
     check("run-selection: pytest writes lcov", "--cov-report=lcov:" in lines[2], lines)
+    check("run-selection: jest writes lcov with the package threshold off",
+          "--coverageReporters=lcov" in lines[3] and "--coverageThreshold={}" in lines[3], lines)
+    check("run-selection: node --test gets its lcov reporter ahead of the files",
+          "--test-reporter=lcov" in lines[4] and lines[4].index("--test-reporter=lcov") < lines[4].index("a.test.js"), lines)
+    check("run-selection: reports go to <n>/report, which a runner may clean, beside <n>/package",
+          os.path.join("c", "0", "report") in lines[0], lines)
+    with open(sel, "w", encoding="utf-8") as fh:
+        json.dump({"verdict": "targets", "targets": [{"tool": "node-test", "package": "apps/n", "files": []}]}, fh)
+    p2 = subprocess.run([sys.executable, RUNSEL, sel, "--dry-run", "--coverage", os.path.join(tmp, "c")],
+                        capture_output=True, text=True, check=False)
+    check("run-selection: a whole node-test package cannot be measured, so --coverage refuses it",
+          p2.returncode != 0 and "needs files" in (p2.stdout + p2.stderr), p2.stdout + p2.stderr)
     p = subprocess.run([sys.executable, RUNSEL, sel, "--dry-run"], capture_output=True, text=True, check=False)
     check("run-selection: without --coverage nothing changes", "coverage" not in p.stdout, p.stdout)
 

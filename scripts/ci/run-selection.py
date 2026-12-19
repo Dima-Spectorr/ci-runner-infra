@@ -33,6 +33,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -41,6 +42,7 @@ def coverage_args(tool, out_dir):
     d = os.path.abspath(out_dir)
     if tool == "vitest":
         return ["--coverage.enabled=true", "--coverage.reporter=lcov", "--coverage.reportsDirectory=" + d,
+                "--coverage.allowExternal=true",
                 "--coverage.thresholds.lines=0", "--coverage.thresholds.functions=0",
                 "--coverage.thresholds.branches=0", "--coverage.thresholds.statements=0"]
     if tool == "jest":
@@ -80,8 +82,10 @@ def commands(rec, coverage=None):
                 "run-selection: target %r in package %r has no known runner; "
                 "pass t1-command to run it" % (tool, pkg))
         if coverage:
+            # <n>/package names the package; the runner writes into
+            # <n>/report, which vitest and jest clean before they start.
             d = os.path.join(coverage, str(n))
-            extra = coverage_args(tool, d)
+            extra = coverage_args(tool, os.path.join(d, "report"))
             if tool == "node-test" and not files:
                 raise SystemExit("run-selection: --coverage needs files for node-test target %r "
                                  "(npm test runs the package's own command)" % pkg)
@@ -109,6 +113,9 @@ def main(argv):
         print("run-selection: verdict %s — nothing to run here" % rec.get("verdict"))
         return 0
     failed = []
+    if a.coverage and not a.dry_run:
+        # A report left by an earlier run must never count for this one.
+        shutil.rmtree(a.coverage, ignore_errors=True)
     for pkg, cmd, cov_dir in commands(rec, a.coverage):
         if cov_dir and not a.dry_run:
             os.makedirs(cov_dir, exist_ok=True)

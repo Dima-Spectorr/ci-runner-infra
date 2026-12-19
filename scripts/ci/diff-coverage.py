@@ -77,12 +77,20 @@ def git(root, *args):
 
 def added_lines(root, base):
     mb = git(root, "merge-base", base, "HEAD").strip()
-    out = git(root, "diff", "--no-renames", "-U0", mb, "HEAD")
+    out = git(root, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff",
+              "--src-prefix=a/", "--dst-prefix=b/", "-U0", mb, "HEAD")
     files, cur = {}, None
     for line in out.splitlines():
         if line.startswith("+++ "):
-            path = line[4:]
-            cur = path[2:] if path.startswith("b/") else None
+            path = line[4:].rstrip("\t")
+            if path.startswith('"') and path.endswith('"'):
+                path = path[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+            if path == "/dev/null":
+                cur = None
+            elif path.startswith("b/"):
+                cur = path[2:]
+            else:
+                raise CovError("cannot read the diff header %r" % line)
             continue
         m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
         if m and cur:
@@ -131,7 +139,34 @@ def read_goprofile(text, pkg, root, tracked):
     return cov
 
 
+_RESOLVED = {}
+_GO_MODULES = {}
+
+
+def go_modules(root, tracked):
+    if root not in _GO_MODULES:
+        mods = {}
+        for t in tracked:
+            if t == "go.mod" or t.endswith("/go.mod"):
+                try:
+                    with open(os.path.join(root, t), encoding="utf-8") as fh:
+                        m = re.search(r"^module\s+(\S+)", fh.read(), re.M)
+                except OSError:
+                    m = None
+                if m:
+                    mods[m.group(1)] = os.path.dirname(t)
+        _GO_MODULES[root] = mods
+    return _GO_MODULES[root]
+
+
 def resolve(path, pkg, root, tracked):
+    key = (path, pkg, root)
+    if key not in _RESOLVED:
+        _RESOLVED[key] = _resolve(path, pkg, root, tracked)
+    return _RESOLVED[key]
+
+
+def _resolve(path, pkg, root, tracked):
     """A report's path -> a tracked repository-relative file, or None."""
     p = path.replace("\\", "/")
     if os.path.isabs(path):
@@ -139,7 +174,13 @@ def resolve(path, pkg, root, tracked):
             p = os.path.relpath(path, root).replace(os.sep, "/")
         except ValueError:
             p = path.replace("\\", "/")
-    for cand in (p, (pkg + "/" + p) if pkg not in ("", ".") else p):
+    # The package's own file first: a relative path in a package's report
+    # names that package's file, never a root file with the same tail.
+    cands = ([pkg + "/" + p] if pkg not in ("", ".") and not os.path.isabs(path) else []) + [p]
+    for mod, d in go_modules(root, tracked).items():
+        if p.startswith(mod + "/"):
+            cands.insert(0, (d + "/" if d else "") + p[len(mod) + 1:])
+    for cand in cands:
         cand = os.path.normpath(cand).replace(os.sep, "/")
         if cand in tracked:
             return cand
@@ -153,11 +194,21 @@ def read_reports(cov_dir, root, tracked, extra_globs, mod):
     if not os.path.isdir(cov_dir):
         raise CovError("coverage directory %s does not exist: the selected tests wrote no coverage" % cov_dir)
     cov, n = {}, 0
-    for d, _, names in os.walk(cov_dir):
-        pkg = "."
+    pkgs = {}
+    for d, _, names in sorted(os.walk(cov_dir)):
+        # The package is named by the nearest `package` file at or above the
+        # report: run-selection.py writes it beside the runner's report dir.
         if "package" in names:
             with open(os.path.join(d, "package"), encoding="utf-8") as fh:
-                pkg = fh.read().strip() or "."
+                pkgs[d] = fh.read().strip() or "."
+        up, pkg = d, "."
+        while True:
+            if up in pkgs:
+                pkg = pkgs[up]
+                break
+            if os.path.normpath(up) == os.path.normpath(cov_dir):
+                break
+            up = os.path.dirname(up)
         for nm in names:
             full = os.path.join(d, nm)
             rel = os.path.relpath(full, cov_dir).replace(os.sep, "/")

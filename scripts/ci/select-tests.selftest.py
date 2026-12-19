@@ -609,6 +609,12 @@ def impact_cases(root):
     check("db: a table declared shared runs its owning package whole and every reader of the table",
           rec["verdict"] == "targets" and whole(rec, "packages/db") and A + "users.test.ts" in selected(rec), rec)
 
+    rec = scenario(root, {"apps/api/src/orders-all.ts": "export const all = (p) => p.orders.findMany();\n",
+                          "apps/api/src/orders-all.test.ts": "import { all } from './orders-all';\ntest('a', () => all);\n",
+                          "packages/db/migrations/0002_note.sql": "ALTER TABLE orders ALTER COLUMN note TYPE text;\n"})
+    expect("db: an ORM whole-row read (findMany without select) counts as reading the column", rec, "targets",
+           must=[A + "orders-all.test.ts"], must_not=[A + "orders-total.test.ts"])
+
     rec = scenario(root, {"sql/0009.sql": "DO $$ BEGIN PERFORM 1; END $$;\n"})
     check("db: unresolvable with no owning package is full, never none",
           rec["verdict"] == "full" and "db:" in rec["reason"], rec)

@@ -94,6 +94,38 @@ on:
         required: false
         default: ''
         type: string
+      t1-e2e-command:
+        description: >-
+          Runs the browser specs the change reaches (#1886), in T1 after the
+          selected tests, when the repository declares `routes` in its
+          ci-select.yml. It reads CI_E2E_MODE (`routes` or `smoke`), CI_E2E_GREP
+          (a regular expression over spec titles, for `--grep`) and CI_E2E_SPECS
+          (a file listing changed spec files, one per line, possibly empty).
+          Not called when the scope is `none` (backend only behind an unchanged
+          contract) or `full` (T2 and the nightly run the suite). Empty runs no
+          browser test in T1.
+        required: false
+        default: ''
+        type: string
+      t2-closure-command:
+        description: >-
+          T2 once the repository's narrowing state (`narrowing-state` file, read
+          from the BASE branch) says `closure`: it reads the closure selection
+          from CI_SELECTION and replaces t2-command / t2-matrix. Empty runs
+          scripts/ci/run-selection.py on it. Package-level T2 is used until the
+          nightly has recorded 30 clean days (docs/ci-tiered-model.md).
+        required: false
+        default: ''
+        type: string
+      narrowing-state:
+        description: >-
+          Path of the committed T2 narrowing state (`{"t2": "package" | "closure"}`),
+          written by selection-miss.yml `narrowing: true` and read from the
+          pull request's BASE branch, so no pull request narrows its own T2.
+          Absent or unreadable is `package`.
+        required: false
+        default: .github/ci-narrowing.json
+        type: string
       force-full:
         description: >-
           Skip the selection and run T2 (wire it to a workflow_dispatch
@@ -158,6 +190,15 @@ on:
       t1:
         description: T1's job result - success, failure, cancelled or skipped.
         value: ${{ jobs.rollup.outputs.t1 }}
+      t2-mode:
+        description: >-
+          `package` (the repository's own T2) or `closure` (the scoped closure;
+          the record is ci-selection-t2.json in the ci-selection artifact). With
+          t2-external, the caller's T2 reads it.
+        value: ${{ jobs.select.outputs.t2-mode }}
+      e2e-mode:
+        description: The route scope of the change - none, routes, smoke, full, or empty when no routes are declared.
+        value: ${{ jobs.select.outputs.e2e-mode }}
       run-t2:
         description: >-
           true when T2 should run - selection succeeded, the verdict is full or
@@ -181,6 +222,8 @@ jobs:
       callee-sha: ${{ steps.callee.outputs.sha }}
       t2-matrix: ${{ steps.matrix.outputs.matrix }}
       draft: ${{ steps.select.outputs.draft }}
+      t2-mode: ${{ steps.select.outputs.t2-mode }}
+      e2e-mode: ${{ steps.select.outputs.e2e-mode }}
     steps:
       - name: Resolve the callee's own commit
         id: callee
@@ -277,6 +320,7 @@ jobs:
           DRAFT: ${{ github.event.pull_request.draft == true }}
           FORCE_FULL: ${{ inputs.force-full }}
           CONFIG: ${{ inputs.config }}
+          NARROWING_STATE: ${{ inputs.narrowing-state }}
           LANE_CODE_INPUTS: ${{ inputs.lane-code-inputs }}
           # Never download a toolchain mid-selection: a pool subnet cannot reach
           # the Go proxy, and a Go older than go.mod then fails at once (full)
@@ -306,6 +350,28 @@ jobs:
             fi
           fi
           verdict=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$rec")
+          # Staged narrowing (#1886): T2 walks the scoped closure only once the
+          # nightly recorded the repository's clean month, read from the BASE
+          # branch. Anything unreadable, or a closure that is not `targets`, is
+          # the package-level T2.
+          t2_mode=package
+          if [ "$verdict" = targets ] && [ -n "$BASE_REF" ]; then
+            state=$(git show "origin/$BASE_REF:$NARROWING_STATE" 2>/dev/null | python3 -c 'import json,sys
+          try:
+              print(json.load(sys.stdin).get("t2", ""))
+          except Exception:
+              print("")' || true)
+            if [ "$state" = closure ]; then
+              python3 "$impl/select-tests.py" --root . --config "$CONFIG" --closure \
+                --base "origin/$BASE_REF" --lane-decision "$impl/lane-decision.sh" \
+                --output "$RUNNER_TEMP/ci-selection-t2.json" >/dev/null
+              t2v=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$RUNNER_TEMP/ci-selection-t2.json")
+              if [ "$t2v" = targets ]; then t2_mode=closure; fi
+            fi
+          fi
+          echo "t2-mode=$t2_mode" >>"$GITHUB_OUTPUT"
+          e2e_mode=$(python3 -c 'import json,sys; e=json.load(open(sys.argv[1])).get("e2e"); print(e["mode"] if isinstance(e, dict) and e.get("mode") in ("none","routes","smoke","full") else "")' "$rec")
+          echo "e2e-mode=$e2e_mode" >>"$GITHUB_OUTPUT"
           # The reason quotes file names from the pull request: strip control
           # characters before it reaches a workflow command or the summary.
           reason=$(python3 -c 'import json,re,sys; print(re.sub(r"[\x00-\x1f\x7f]", " ", json.load(open(sys.argv[1]))["reason"]))' "$rec")
@@ -319,6 +385,19 @@ jobs:
             echo "$reason"
             echo
             python3 -c 'import json,re,sys; r=json.load(open(sys.argv[1])); [print("- %s in %s: %d file(s)%s" % (t["tool"], re.sub(r"[\x00-\x1f\x7f]", " ", t["package"]), len(t.get("files") or []), "" if t.get("files") else " (whole package)")) for t in r.get("targets", [])]' "$rec"
+            python3 -c 'import json,re,sys
+          r = json.load(open(sys.argv[1]))
+          c = lambda x: re.sub(r"[\x00-\x1f\x7f`]", " ", str(x))
+          i = r.get("impact") or {}
+          if i.get("db"):
+              d = i["db"]
+              print("- db: %d object(s), %d referencing file(s)%s" % (len(d["objects"]), len(d["references"]), ", unresolved: " + c(d["unresolved"][0]) if d["unresolved"] else ""))
+          for k in i.get("contracts") or []:
+              print("- contract %s: %s" % (c(k["name"]), c(k["reason"])))
+          e = r.get("e2e")
+          if e:
+              print("- E2E: %s - %s" % (e["mode"], c(e["reason"])))' "$rec"
+            echo "- T2: $t2_mode"
           } >>"$GITHUB_STEP_SUMMARY"
 
       # The per-run selection record (#1799): what was selected, what was
@@ -328,7 +407,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ci-selection
-          path: ${{ runner.temp }}/ci-selection.json
+          path: |
+            ${{ runner.temp }}/ci-selection.json
+            ${{ runner.temp }}/ci-selection-t2.json
           retention-days: 30
           if-no-files-found: error
 
@@ -338,8 +419,19 @@ jobs:
           T2_COMMAND: ${{ inputs.t2-command }}
           T2_MATRIX: ${{ inputs.t2-matrix }}
           T2_EXTERNAL: ${{ inputs.t2-external }}
+          T2_MODE: ${{ steps.select.outputs.t2-mode }}
+          T2_CLOSURE_COMMAND: ${{ inputs.t2-closure-command }}
         run: |
           set -euo pipefail
+          if [ "$T2_MODE" = closure ] && [ "$T2_EXTERNAL" != true ]; then
+            # The narrowed T2: the closure selection, with the same stops.
+            c=$T2_CLOSURE_COMMAND
+            # shellcheck disable=SC2016 # expanded by the T2 leg, not here
+            if [ -z "$c" ]; then c='python3 .tiered-ci-impl/scripts/ci/run-selection.py "$CI_SELECTION"'; fi
+            m=$(jq -cn --arg c "$c" '[{name: "closure", command: $c}]')
+            echo "matrix=$m" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$T2_EXTERNAL" = true ]; then
             if [ -n "$T2_MATRIX$T2_COMMAND" ]; then
               echo "::error title=tiered-ci::t2-external is set, so this workflow runs no T2 - drop t2-command / t2-matrix rather than leave a T2 that never runs"
@@ -419,18 +511,132 @@ jobs:
             echo "no lintable file changed"
           fi
 
+      # The contract stop compares COMMITTED snapshots (#1886). Every contract
+      # the change reached is regenerated here with its declared command, and
+      # a snapshot that differs from the committed one fails: a pull request
+      # cannot change an API's output without committing the new contract.
+      - name: Regenerate the reached contract snapshots
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          sel="$RUNNER_TEMP/selection/ci-selection.json"
+          python3 - "$sel" "$CONFIG" >"$RUNNER_TEMP/contracts.tsv" <<'PY'
+          import importlib.util, json, sys
+          spec = importlib.util.spec_from_file_location("st", ".tiered-ci-impl/scripts/ci/select-tests.py")
+          st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)
+          rec = json.load(open(sys.argv[1]))
+          cfg, _ = st.load_config(sys.argv[2])
+          reached = {k["snapshot"] for k in (rec.get("impact") or {}).get("contracts") or []}
+          for k in cfg.get("contracts") or []:
+              if k["snapshot"] in reached and k.get("command"):
+                  print("%s\t%s" % (k["snapshot"], k["command"].replace("\t", " ")))
+          PY
+          if [ ! -s "$RUNNER_TEMP/contracts.tsv" ]; then
+            echo "no reached contract declares a command"
+            exit 0
+          fi
+          bad=0
+          while IFS=$'\t' read -r snap cmd; do
+            echo "::group::regenerate $snap"
+            bash -euo pipefail -c "$cmd"
+            echo "::endgroup::"
+            if ! git diff --quiet -- "$snap" || [ -n "$(git ls-files --others --exclude-standard -- "$snap")" ]; then
+              echo "::error file=$snap,title=contract snapshot::regenerating $snap changes it - commit the regenerated snapshot so the contract stop compares the real API"
+              git --no-pager diff --stat -- "$snap" || true
+              bad=1
+            fi
+          done <"$RUNNER_TEMP/contracts.tsv"
+          exit "$bad"
+
       - name: Run the selected tests
+        id: tests
         env:
           T1_COMMAND: ${{ inputs.t1-command }}
+          CONFIG: ${{ inputs.config }}
         run: |
           set -euo pipefail
           CI_SELECTION="$RUNNER_TEMP/selection/ci-selection.json"
           export CI_SELECTION
+          # Changed-line coverage (#1886): with diffCoverage declared, every
+          # runner writes its coverage under CI_COVERAGE_DIR. A custom
+          # t1-command must write lcov (or a Go coverprofile) there itself.
+          dc=$(python3 -c 'import importlib.util,sys
+          s=importlib.util.spec_from_file_location("st",".tiered-ci-impl/scripts/ci/select-tests.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
+          c,_=m.load_config(sys.argv[1]); d=c.get("diffCoverage")
+          print("on" if d is not None and d.get("enabled", True) else "off")' "$CONFIG")
+          echo "diff-coverage=$dc" >>"$GITHUB_OUTPUT"
+          CI_COVERAGE_DIR="$RUNNER_TEMP/coverage"
+          export CI_COVERAGE_DIR
+          rm -rf "$CI_COVERAGE_DIR"
           if [ -n "$T1_COMMAND" ]; then
             bash -euo pipefail -c "$T1_COMMAND"
+          elif [ "$dc" = on ]; then
+            python3 .tiered-ci-impl/scripts/ci/run-selection.py "$CI_SELECTION" --coverage "$CI_COVERAGE_DIR"
           else
             python3 .tiered-ci-impl/scripts/ci/run-selection.py "$CI_SELECTION"
           fi
+
+      - name: Changed-line coverage
+        if: steps.tests.outputs.diff-coverage == 'on'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          sel="$RUNNER_TEMP/selection/ci-selection.json"
+          rc=0
+          python3 .tiered-ci-impl/scripts/ci/diff-coverage.py --selection "$sel" --base "origin/$BASE_REF" \
+            --coverage-dir "$RUNNER_TEMP/coverage" --config "$CONFIG" --output "$sel" || rc=$?
+          {
+            echo "### Changed-line coverage"
+            python3 -c 'import json,re,sys
+          d = json.load(open(sys.argv[1])).get("diff_coverage") or {}
+          print("status **%s**, %s of %s changed executable line(s) ran" % (d.get("status"), d.get("covered_lines", "-"), d.get("checked_lines", "-")))
+          for e in d.get("uncovered", []):
+              print("- %s lines %s (%s)" % (re.sub(r"[\x00-\x1f`]", " ", e["file"]), ",".join(e["lines"]), e["why"]))' "$sel"
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      # The record now carries diff_coverage: the nightly miss check reads it.
+      - name: Re-upload the selection record with its coverage
+        if: ${{ !cancelled() && steps.tests.outputs.diff-coverage == 'on' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-selection
+          path: ${{ runner.temp }}/selection/
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+      # Route-scoped E2E (#1886, claude-config reference/e2e-ci-policy.md §5).
+      - name: Run the browser specs the change reaches
+        if: inputs.t1-e2e-command != ''
+        env:
+          T1_E2E_COMMAND: ${{ inputs.t1-e2e-command }}
+        run: |
+          set -euo pipefail
+          sel="$RUNNER_TEMP/selection/ci-selection.json"
+          CI_E2E_SPECS="$RUNNER_TEMP/e2e-specs.txt"
+          mode=$(python3 - "$sel" "$CI_E2E_SPECS" <<'PY'
+          import json, sys
+          e = json.load(open(sys.argv[1])).get("e2e")
+          open(sys.argv[2], "w").write("".join(s + "\n" for s in (e or {}).get("specs") or []))
+          print((e or {}).get("mode") or "undeclared")
+          PY
+          )
+          case "$mode" in
+            routes | smoke) ;;
+            *)
+              echo "E2E scope '$mode': nothing to run in T1"
+              exit 0
+              ;;
+          esac
+          CI_E2E_MODE=$mode
+          CI_E2E_GREP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["e2e"].get("grep") or "")' "$sel")
+          export CI_E2E_MODE CI_E2E_GREP CI_E2E_SPECS
+          echo "E2E scope $CI_E2E_MODE: grep '$CI_E2E_GREP', $(wc -l <"$CI_E2E_SPECS") changed spec file(s)"
+          bash -euo pipefail -c "$T1_E2E_COMMAND"
 
   t2:
     name: T2 full-affected (${{ matrix.name }})
@@ -476,10 +682,33 @@ jobs:
           SETUP_COMMAND: ${{ inputs.setup-command }}
         run: bash -euo pipefail -c "$SETUP_COMMAND"
 
+      - name: Check out the runner (closure T2)
+        if: needs.select.outputs.t2-mode == 'closure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.implementation-repository }}
+          ref: ${{ needs.select.outputs.callee-sha }}
+          path: .tiered-ci-impl
+          persist-credentials: false
+
+      - name: Fetch the closure selection (closure T2)
+        if: needs.select.outputs.t2-mode == 'closure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-selection
+          path: ${{ runner.temp }}/selection
+
       - name: Run
         env:
           T2_LEG: ${{ matrix.command }}
-        run: bash -euo pipefail -c "$T2_LEG"
+          T2_MODE: ${{ needs.select.outputs.t2-mode }}
+        run: |
+          set -euo pipefail
+          if [ "$T2_MODE" = closure ]; then
+            CI_SELECTION="$RUNNER_TEMP/selection/ci-selection-t2.json"
+            export CI_SELECTION
+          fi
+          bash -euo pipefail -c "$T2_LEG"
 
   rollup:
     name: Roll-up

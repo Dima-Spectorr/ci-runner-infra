@@ -2216,6 +2216,23 @@ point), `MERGED_RESULT_TIP`, `MERGED_RESULT_HEAD` and `MERGED_RESULT_PR` set.
 Diffing against `MERGED_RESULT_BASE` covers everything the candidate **and** the
 commits it is behind touched, which is the union a pairwise break lives in.
 
+**Re-running the scoped set (#1886).** A repository on tiered CI can point the
+command at the selection itself, so the merged result re-runs exactly the
+tests T1 would pick for that union:
+
+```yaml
+      merged-result-check: |
+        pnpm install --frozen-lockfile --prefer-offline &&
+        sh "$MERGED_RESULT_TOOLS/merged-result-scoped.sh"
+```
+
+`MERGED_RESULT_TOOLS` is a read-only copy of this release's `select-tests.py`,
+`lane-decision.sh`, `run-selection.py` and `merged-result-scoped.sh`. The
+script selects against `MERGED_RESULT_BASE`, adds `--closure` when
+`.github/ci-narrowing.json` on the tip says `closure`, exits 0 on `none`, runs
+the targets, and exits 1 on `full`, which in enforce mode updates the branch so
+its own full CI runs.
+
 | result | enforce | report |
 |---|---|---|
 | green | merge | merge |

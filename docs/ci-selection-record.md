@@ -183,6 +183,15 @@ jobs:
 - Do not declare a workflow-level `concurrency` group named
   `selection-miss` in the caller. A caller holding the group its callee asks
   for fails the job in one second, with no log.
+- **Staged narrowing (#1886).** Set `narrowing: true` to let this job decide
+  the repository's T2 narrowing state (`narrowing-state-file`, default
+  `.github/ci-narrowing.json`; `clean-days` 30, `min-t3-runs` 20). It must then
+  run on every nightly, green or red: use `if: ${{ !cancelled() }}`, or a clean
+  month is never seen. Pass the merge App's `app-id` and `app-private-key`
+  secrets; the job's permissions stay as above. The state changes through a
+  pull request the App opens with its own token, because a `GITHUB_TOKEN`
+  push starts no CI. `tiered-ci.yml`
+  reads the file from the base branch ([staged narrowing](ci-tiered-model.md#the-reusable-workflow--tiered-ciyml)).
 
 ## 5. Closing the loop
 

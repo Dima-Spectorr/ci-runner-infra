@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# =============================================================================
+# narrowing-state.py — may this repository's T2 narrow to the scoped closure?
+# (#1886, claude-config reference/ci-incremental.md § Impact selection)
+#
+# USAGE
+#   python3 narrowing-state.py --repo OWNER/NAME --t3-workflow FILE
+#                              [--state-file .github/ci-narrowing.json]
+#                              [--clean-days 30] [--min-t3-runs 20]
+#                              [--today YYYY-MM-DD] [--output FILE]
+#   GH_TOKEN (issues: read, actions: read) in the environment.
+#
+#   Prints {"changed": bool, "state": {...}, "evidence": {...}} and writes the
+#   new state to --output when it changed. Exit 0 whatever it decides; 1 only
+#   when the API could not be read (the state then stays as it is).
+#
+# THE STATE (committed in the consumer, read by tiered-ci.yml from the BASE
+# branch, so no pull request can narrow its own T2):
+#
+#   {"t2": "package" | "closure", "since": "YYYY-MM-DD", "decided": ..., "reason": ...}
+#
+#   package  T2 / the merge queue run what the repository ran before (its own
+#            package-level command). The default, and the state with no file.
+#   closure  T2 runs `select-tests --closure` with the same stops (db, contract,
+#            route), not the whole package.
+#
+# THE RULE
+#   * package -> closure: `clean-days` (30) whole days since `since` AND since
+#     the newest `ci-selection-miss` issue (selection-miss.py files one per T3
+#     failure a pull request's recorded selection skipped), and the nightly
+#     T3 workflow completed at least `min-t3-runs` times in that window - zero
+#     misses from a nightly that did not run proves nothing.
+#   * closure -> package: any `ci-selection-miss` issue opened after `since`.
+#     `since` becomes that day, so the 30 days start again.
+#   * A miss is counted from the T1 records, whose selection is NARROWER than
+#     the closure: every closure miss is a T1 miss, so this over-counts, which
+#     is the safe direction.
+#
+# GENERIC: no repository, customer or cloud literal.
+# =============================================================================
+import datetime
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+STATES = ("package", "closure")
+
+
+def decide(current, last_miss, t3_runs, today, clean_days=30, min_runs=20):
+    """Pure. current: the state dict or None. last_miss: 'YYYY-MM-DD' or None.
+    -> (new_state, changed, evidence)."""
+    cur = dict(current or {})
+    t2 = cur.get("t2") if cur.get("t2") in STATES else "package"
+    since = cur.get("since") or today
+    anchor = max(since, last_miss) if last_miss else since
+    clean = (datetime.date.fromisoformat(today) - datetime.date.fromisoformat(anchor)).days
+    ev = {"since": since, "last_miss": last_miss, "clean_days": clean, "t3_runs": t3_runs,
+          "need_clean_days": clean_days, "need_t3_runs": min_runs}
+    if current is None or cur.get("t2") not in STATES:
+        return ({"t2": "package", "since": today, "decided": today,
+                 "reason": "measuring starts: T2 stays package-level until %d clean days" % clean_days},
+                True, ev)
+    if t2 == "closure" and last_miss and last_miss > since:
+        return ({"t2": "package", "since": last_miss, "decided": today,
+                 "reason": "a T3 selection miss was filed on %s: back to package-level T2 until it is "
+                           "explained and %d clean days pass" % (last_miss, clean_days)}, True, ev)
+    if t2 == "package" and clean >= clean_days and t3_runs >= min_runs:
+        return ({"t2": "closure", "since": anchor, "decided": today,
+                 "reason": "%d days with no T3 selection miss over %d nightly runs" % (clean, t3_runs)},
+                True, ev)
+    return cur, False, ev
+
+
+def api(path, token):
+    base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    req = urllib.request.Request(base + path, headers={
+        "Accept": "application/vnd.github+json", "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def newest_miss(repo, token):
+    items = api("/repos/%s/issues?labels=ci-selection-miss&state=all&sort=created&direction=desc&per_page=20"
+                % repo, token)
+    dates = [i["created_at"][:10] for i in items if "pull_request" not in i]
+    return max(dates) if dates else None
+
+
+def t3_runs(repo, workflow, token, start):
+    q = urllib.parse.quote(">=" + start)
+    n, page = 0, 1
+    while page <= 10:
+        data = api("/repos/%s/actions/workflows/%s/runs?status=completed&created=%s&per_page=100&page=%d"
+                   % (repo, urllib.parse.quote(workflow), q, page), token)
+        runs = data.get("workflow_runs") or []
+        n += sum(1 for r in runs if r.get("conclusion") in ("success", "failure"))
+        if len(runs) < 100:
+            break
+        page += 1
+    return n
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--t3-workflow", required=True)
+    ap.add_argument("--state-file", default=".github/ci-narrowing.json")
+    ap.add_argument("--clean-days", type=int, default=30)
+    ap.add_argument("--min-t3-runs", type=int, default=20)
+    ap.add_argument("--today", default=None)
+    ap.add_argument("--output", default=None)
+    a = ap.parse_args(argv)
+    today = a.today or datetime.date.today().isoformat()
+    current = None
+    if os.path.isfile(a.state_file):
+        try:
+            with open(a.state_file, encoding="utf-8") as fh:
+                current = json.load(fh)
+        except ValueError:
+            current = {"t2": "invalid"}   # rewritten as package: unreadable is never closure
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    try:
+        last = newest_miss(a.repo, token)
+        since = (current or {}).get("since") or today
+        start = max(since, last) if last else since
+        runs = t3_runs(a.repo, a.t3_workflow, token, start)
+    except Exception as exc:
+        print("::error title=ci-narrowing::cannot read misses or nightly runs: %s: %s" % (type(exc).__name__, exc))
+        return 1
+    state, changed, ev = decide(current, last, runs, today, a.clean_days, a.min_t3_runs)
+    out = {"changed": changed, "state": state, "evidence": ev}
+    print(json.dumps(out, indent=2, sort_keys=True))
+    if changed and a.output:
+        with open(a.output, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

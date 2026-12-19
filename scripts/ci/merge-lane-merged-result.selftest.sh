@@ -206,6 +206,9 @@ grep -q 'stub2.txt does not implement b' "$TMP/work/out" && ok || bad "the check
 FACTS='printf "%s %s %s %s\n" "$MERGED_RESULT_BASE" "$MERGED_RESULT_TIP" "$MERGED_RESULT_HEAD" "$MERGED_RESULT_PR"'
 run 2 "$PR_B" "$FACTS" >/dev/null
 eq "$BASE0 $TIP_AB $PR_B 2" "$(cat "$TMP/work/out")" "the command gets fork point, tip, head and number"
+run 2 "$PR_B" 'ls "$MERGED_RESULT_TOOLS" | tr "\n" " "' >/dev/null
+eq "lane-decision.sh merged-result-scoped.sh run-selection.py select-tests.py " "$(cat "$TMP/work/out")" \
+  "the lane's scoped-set tools reach the container (#1886)"
 run 2 "$PR_B" 'env | grep -c TOKEN || true' >/dev/null
 eq 0 "$(cat "$TMP/work/out")" "no token of any kind reaches the container's environment"
 # MERGED_RESULT_BASE is what a filter like turbo's `...[base]` diffs against:
@@ -296,8 +299,9 @@ run_block="$(code "$MOD" | sed -n '/^  env -u GH_TOKEN -u MERGED_RESULT_READ_TOK
 [ -n "$run_block" ] && ok || bad "the docker run block was not found — every check below would be vacuous"
 run_args="$(printf '%s\n' "$run_block" | tail -n +2)"
 envs="$(printf '%s\n' "$run_args" | grep -o -- '-e [A-Z_]*' | sort -u | tr '\n' ' ')"
-eq "-e CI -e HOME -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP " "$envs" \
+eq "-e CI -e HOME -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP -e MERGED_RESULT_TOOLS " "$envs" \
   "the container is handed the MERGED_RESULT_* facts, CI and HOME, and nothing else"
+grep -qF -- 'local tools="$run/tools"' <<<"$MOD_CODE" && ok || bad "the scoped-set tools are copied inside the container's own directory, never a mount of the lane checkout"
 for bad_flag in 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network host' '--pid=' '--pid ' '-v /' '--ipc' '--userns'; do
   if grep -qF -- "$bad_flag" <<<"$run_args"; then bad "the container must not get '$bad_flag'"; else ok; fi
 done

@@ -1328,7 +1328,11 @@ def model_objects(text, line_nos):
 
 WILDCARD_READ_RE = re.compile(
     r"select\s+\*|\.\*\s+from|returning\s+\*|\.select\(\s*\)|\.returning\(\s*\)|"
-    r"insert\s+into\s+[\w.\"]+\s+(?:values|select)\b", re.I)
+    r"insert\s+into\s+[\w.\"]+\s+(?:values|select)\b|"
+    # whole-row ORM reads: Prisma find* without `select`, Drizzle relational
+    # queries, SQLAlchemy select(Model) / query(Model) / get(Model, ...)
+    r"\.find(?:Many|First|Unique)(?:OrThrow)?\(\s*(?:\)|\{(?![^}]*\bselect\b))|"
+    r"\bquery\.\w+\.find|(?-i:\b(?:select|query|get)\(\s*[A-Z]\w*\s*[,)])", re.I)
 
 
 def db_reach(root, files, changed_db, config, base_rev, res, is_test):
@@ -1770,6 +1774,22 @@ def self_digest():
         return None
 
 
+def whole_package_tool(root, files, res, pkg):
+    """The runner of a package run whole: its package.json's, else pytest for
+    a Python project directory, else go for a module. Anything else is an
+    error (`full`), never a target nothing can run."""
+    if res is not None and pkg in res.pkg_dirs:
+        tool = ts_tool(res, pkg)
+        if tool != "unknown":
+            return tool
+    prefix = (pkg + "/") if pkg else ""
+    if any(f.startswith(prefix) and f.endswith(".py") for f in files):
+        return "pytest"
+    if (prefix + "go.mod") in files:
+        return "go"
+    raise SelectError("whole package %r has no runner this selector knows" % (pkg or "."))
+
+
 def base_record(changed, depth, closure=False):
     return {
         "schema": SCHEMA,
@@ -2023,7 +2043,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         rel = t[len(pkg) + 1:] if pkg else t
         targets.setdefault(key, set()).add(rel)
     for pkg in sorted(whole_pkgs):
-        key = (ts_tool(res, pkg), pkg)
+        key = (whole_package_tool(root, files, res, pkg), pkg)
         targets[key] = set()   # empty = whole package; overrides a file list
     out_targets = [{"tool": k[0], "package": k[1] or ".", "files": sorted(v)}
                    for k, v in sorted(targets.items())]
