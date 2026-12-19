@@ -63,6 +63,28 @@ MERGED_RESULT_MODE="$(lane_merged_result_mode "${MERGED_RESULT_MODE:-}")"
 # The vouch (`merged-result-vouch-max`): 0, the default, is off and changes
 # nothing. See `lane_merged_result_vouch`.
 MERGED_RESULT_VOUCH_MAX="$(lane_merged_result_vouch_max "${MERGED_RESULT_VOUCH_MAX:-}")"
+# Batched checking (`merged-result-batch-max`): one check covers up to N
+# candidates, bisected on red. 1, the default (opt-in), is one check per
+# candidate, as before. See
+# `lane_merged_result_batch`. The state file carries a bisection the run had no
+# time to finish to the next run (the callee restores and saves it).
+MERGED_RESULT_BATCH_MAX="$(lane_merged_result_batch_max "${MERGED_RESULT_BATCH_MAX:-}")"
+MERGED_RESULT_STATE_FILE="${MERGED_RESULT_STATE_FILE:-}"
+if [ -n "$MERGED_RESULT_STATE_FILE" ]; then
+  mkdir -p "$(dirname "$MERGED_RESULT_STATE_FILE")" 2>/dev/null || MERGED_RESULT_STATE_FILE=''
+  # An empty restored state is the one a finished bisection left: nothing to
+  # resume, and removing it means an idle lane saves nothing back.
+  if [ -n "$MERGED_RESULT_STATE_FILE" ] && [ -f "$MERGED_RESULT_STATE_FILE" ] && [ ! -s "$MERGED_RESULT_STATE_FILE" ]; then
+    rm -f "$MERGED_RESULT_STATE_FILE"
+  fi
+fi
+# Consumed at the start, whatever this run does: the file is rewritten only by
+# a bisection this run leaves unfinished. So a state is resumed at most once.
+MERGED_RESULT_STATE_SAVED=''
+if [ -n "$MERGED_RESULT_STATE_FILE" ] && [ -s "$MERGED_RESULT_STATE_FILE" ]; then
+  MERGED_RESULT_STATE_SAVED="$(head -n1 "$MERGED_RESULT_STATE_FILE")"
+  : >"$MERGED_RESULT_STATE_FILE"
+fi
 # The full tier at merge time (`full-check` / `full-workflow`, #1839). Empty,
 # the default, turns it off entirely: no read, no dispatch, nothing behaves
 # differently. See `lane_full_gate`.
@@ -335,6 +357,27 @@ declare -A LANE_MRC_HELD=()
 # head on a tip that moved only by the lane's own merges is not worth another
 # timeout's worth of the lock.
 declare -A LANE_MRC_DONE=()
+# THE BATCH (`merged-result-batch-max`), for this pass. The members a green batch
+# check cleared, `<num>:<sha>` in the order they must merge; the tip the next of
+# them must find ('' while a cleared merge is in flight, so a member whose merge
+# did not land breaks the chain); the tip that merge was cleared on; the member
+# in flight; and per member the facts a vouch reads, `<rc> <ran-tip> <tree>`.
+LANE_MRC_BATCH_QUEUE=()
+LANE_MRC_BATCH_TIP=''
+LANE_MRC_BATCH_PREV=''
+LANE_MRC_BATCH_PENDING=''
+declare -A LANE_MRC_BATCH_FACTS=()
+# Which prefixes of the cleared queue a check in THIS run answered green on
+# their own stacked tree (`<k> <k>...`), the position of the next member, and
+# the end of the segment already promised (#1820 review, finding 2): a member
+# between two such ends merges only if the pass can still reach the next end.
+# The merges the pass may make in a row, from the action allowance and the
+# base-health share (`lane_merged_result_share_room`, read at the top of the pass).
+LANE_MRC_BATCH_ENDS=''
+LANE_MRC_BATCH_POS=0
+LANE_MRC_BATCH_SEG_END=0
+LANE_MRC_BATCH_ROOM=0
+LANE_MRC_SHARE_ROOM=1
 
 # `-` for an unknown field, never the empty string: every row is split on tabs
 # further down, tab is IFS whitespace, and an empty field would collapse and
@@ -655,6 +698,9 @@ if [ -n "$NUMBERED_PATHS" ]; then
 fi
 if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ]; then
   echo "lane: merged-result check ON (mode=$MERGED_RESULT_MODE, timeout=${MERGED_RESULT_TIMEOUT}s, image=${MERGED_RESULT_IMAGE:-UNSET}) — runs only for a candidate whose base moved since its CI, and only on a base that does not require up-to-date branches"
+  if [ "$MERGED_RESULT_BATCH_MAX" -gt 1 ]; then
+    echo "lane: merged-result batch ON — one check covers up to $MERGED_RESULT_BATCH_MAX candidates stacked on the tip, bisected on red; ${MERGED_RESULT_STATE_FILE:+a bisection that does not fit is resumed next run}${MERGED_RESULT_STATE_FILE:-no state file, so a bisection that does not fit starts over next run}"
+  fi
   if [ "${#MERGED_RESULT_ENV_PASS[@]}" -gt 0 ]; then
     echo "lane: merged-result container is also handed (by name): ${MERGED_RESULT_ENV_PASS[*]}"
   fi
@@ -3181,6 +3227,10 @@ one_pass() {
     LANE_TIP_UNVOUCHED="$LANE_BASE_VERDICT"
     echo "::notice::lane: $LANE_HALT_REASON. The queue is read anyway: only a merge '$FULL_CHECK' already tested on ${base_sha:0:8} — a head that contains it, or a green batch built on it — lands before it answers."
   fi
+  # How many merges in a row base health lets this pass make, read NOW: the
+  # first merge clears `LANE_VERDICT_SHARE`. A merged-result batch is never
+  # wider than this, so it never clears more than the pass may merge.
+  LANE_MRC_SHARE_ROOM="$(lane_merged_result_share_room "${LANE_BASE_ARMED:-}" "$LANE_BASE_VERDICT" "${LANE_VERDICT_SHARE:-}" "${MERGES_PER_VERDICT:-1}")"
 
   # Paginated: past a hundred open pull requests on one base, an unpaginated
   # read would make every candidate after the first page permanently invisible
@@ -3901,6 +3951,29 @@ lane_walk() {
   local batch
   batch="$(lane_batch_size "$LANE_STRICT" "$MAX_ACTIONS" "$acted" "$LANE_BASE_RED")"
 
+  # THE MERGED-RESULT BATCH (`merged-result-batch-max`). The merges this pass
+  # may act on, from the top of the ranking down to the first action that is not
+  # a merge (where the loop below ends the batch anyway), are checked together
+  # before the first of them is taken. Only on a base that does not require
+  # up-to-date branches, only when the pass may act more than once, and never
+  # on a silent tip (there only one tested merge lands). Nothing merges here.
+  # Never wider than the merges the pass may make in a row: the action
+  # allowance, and on an armed base the base-health share (#1820 review).
+  LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP='' LANE_MRC_BATCH_PENDING=''
+  LANE_MRC_BATCH_ROOM="$batch"
+  [ "${LANE_MRC_SHARE_ROOM:-1}" -ge "$LANE_MRC_BATCH_ROOM" ] || LANE_MRC_BATCH_ROOM="${LANE_MRC_SHARE_ROOM:-1}"
+  if [ -n "${MERGED_RESULT_CHECK//[[:space:]]/}" ] && [ "$MERGED_RESULT_BATCH_MAX" -gt 1 ] && [ "$LANE_STRICT" = 0 ] \
+    && [ "$LANE_MRC_BATCH_ROOM" -gt 1 ] && [ -z "${LANE_TIP_UNVOUCHED:-}" ]; then
+    local mrc_members=() b_num b_sha b_verdict
+    while IFS=$'\t' read -r _ b_num b_sha b_verdict _; do
+      [ -n "$b_num" ] || continue
+      [ "${b_verdict%%:*}" = merge ] || break
+      [ "${#mrc_members[@]}" -lt "$LANE_MRC_BATCH_ROOM" ] || break
+      mrc_members+=("$b_num:$b_sha")
+    done <<<"$ranked"
+    lane_merged_result_batch ${mrc_members[@]+"${mrc_members[@]}"}
+  fi
+
   PASS_ACTED=0
   # What the pass reached, and why it stopped: every `merge` in the ranking that
   # is in neither gets one line after the loop (`lane_log_unacted`).
@@ -4466,8 +4539,12 @@ lane_numbered_guard() {
 # ---------------------------------------------------------------------------
 mrc_marker() { printf '<!-- merge-lane:merged-result:%s -->' "$1"; }
 
-lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file>
-  local num="$1" sha="$2" verdict="$3" tip="$4" out="$5" bodies tail
+lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file> [<ahead>]
+  local num="$1" sha="$2" verdict="$3" tip="$4" out="$5" ahead="${6:-}" bodies tail where
+  where="the current tip \`${tip:0:12}\`"
+  # A batch member: the tree that went red also held the members stacked
+  # before it, which were green without it and merge ahead of it.
+  [ -z "$ahead" ] || where="$where together with $ahead (stacked ahead of it in one batch check, green without it, and merging first)"
   bodies="$(gh api "repos/$R/issues/$num/comments?per_page=100" --paginate --jq '.[].body' 2>/dev/null)" || bodies=''
   if printf '%s\n' "$bodies" | grep -cF -- "$(mrc_marker "$sha")" >/dev/null; then return 0; fi
   # The output is the pull request's own code talking. Inside a `~~~~` fence a
@@ -4475,7 +4552,7 @@ lane_comment_merged_result_once() { # <num> <sha> <verdict> <tip> <out-file>
   tail="$(tail -n 30 "$out" 2>/dev/null | grep -v '^[[:space:]]*~~~' | cut -c1-300)"
   if ! gh api "repos/$R/issues/$num/comments" -f body="$(printf '%s\n\n%s\n\n%s\n%s\n%s\n\n%s\n' \
     "The merge lane did not merge this pull request: \`$verdict\`." \
-    "Its own CI was green, but against an older \`$LANE_BASE\`. Built on top of the current tip \`${tip:0:12}\`, the repository's merged-result check did not pass, so the branch was updated instead and its CI now re-runs on the new base. If that run is red, the failure is between this change and something merged after it went green. The last lines of the check:" \
+    "Its own CI was green, but against an older \`$LANE_BASE\`. Built on top of $where, the repository's merged-result check did not pass, so the branch was updated instead and its CI now re-runs on the new base. If that run is red, the failure is between this change and something merged after it went green. The last lines of the check:" \
     '~~~~text' "$tail" '~~~~' \
     "$(mrc_marker "$sha")")" --silent 2>&1; then
     echo "::warning::could not comment #$num's merged-result verdict — it is in the run log above" >&2
@@ -4493,6 +4570,49 @@ lane_merged_result_guard() {
     echo "lane: #$num NOT merged — the merged-result check already answered '${LANE_MRC_DONE[$num:$sha]}' for ${sha:0:8} in this run; not checked again until the head moves or the next run"
     LANE_MRC_HELD[$num]="${LANE_MRC_DONE[$num:$sha]}"
     return 2
+  fi
+  # CLEARED BY THIS PASS'S BATCH CHECK — only as the queue's next member, and
+  # only on the exact tip the batch was stacked on or the lane's own merge of
+  # the member before it. Anything else ends the batch, and this candidate and
+  # every member after it is checked on its own below, as before.
+  # A candidate that is not a member (skipped from the stack) does not touch the
+  # queue: if it does not merge, the tip is unchanged and the batch goes on; if
+  # it does, the next member finds a tip it was not checked on.
+  if [ "${#LANE_MRC_BATCH_QUEUE[@]}" -gt 0 ] && [[ " ${LANE_MRC_BATCH_QUEUE[*]} " == *" $num:$sha "* ]]; then
+    local live=''
+    live="$(LANE_SNAP='' gh api "repos/$R/commits/$LANE_BASE" --jq '.sha' 2>/dev/null)" || live=''
+    # NEVER STOP THE BASE ON AN UNCHECKED TREE (#1820 review, finding 2). Only
+    # the member that ends a prefix a check in this run answered green leaves
+    # the base on a checked tree. So the first member of each stretch up to
+    # such an end goes only if this pass can still merge the whole stretch —
+    # its action allowance, its base-health share, its deadline; otherwise the
+    # cleared prefix shrinks to the last checked end, which is where the base
+    # already is. The members inside a promised stretch are not asked again.
+    local seg='' pos=$((${LANE_MRC_BATCH_POS:-0} + 1))
+    if [ "${LANE_MRC_BATCH_QUEUE[0]}" = "$num:$sha" ] && [ -n "$LANE_MRC_BATCH_TIP" ] && [ "$live" = "$LANE_MRC_BATCH_TIP" ]; then
+      if [ "$pos" -le "${LANE_MRC_BATCH_SEG_END:-0}" ]; then
+        seg="go:$LANE_MRC_BATCH_SEG_END"
+      else
+        seg="$(lane_merged_result_batch_segment "$pos" "${LANE_MRC_BATCH_ENDS:-}" \
+          $((${LANE_MRC_BATCH_ROOM:-0} - ${PASS_ACTED:-0})) $((${PASS_BUDGET:-600} - ($(date -u +%s) - LANE_STARTED))))"
+      fi
+      if [ "${seg%%:*}" != go ]; then
+        echo "lane: merged-result batch shrunk to its last checked prefix ($((pos - 1)) merged) — #$num starts a stretch this pass cannot finish (${seg#stop:}); #$num and the rest are checked on their own"
+        LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP=''
+      fi
+    fi
+    if [ "${seg%%:*}" = go ]; then
+      LANE_MRC_BATCH_SEG_END="${seg#go:}" LANE_MRC_BATCH_POS="$pos"
+      LANE_MRC_BATCH_QUEUE=("${LANE_MRC_BATCH_QUEUE[@]:1}")
+      LANE_MRC_LAST="$num $sha ${LANE_MRC_BATCH_FACTS[$num:$sha]:-b - -}"
+      LANE_MRC_BATCH_PENDING="$num:$sha" LANE_MRC_BATCH_PREV="$live" LANE_MRC_BATCH_TIP=''
+      echo "lane: merged-result #$num ${sha:0:8}: cleared by this pass's batch check, merging onto ${live:0:8}"
+      return 0
+    fi
+    # A refused merge inside a promised stretch lands here too: its tip never
+    # advanced, so nothing after it merges on the batch's verdict.
+    [ -n "$seg" ] || echo "lane: merged-result batch ended at #$num — $LANE_BASE is ${live:0:8}, the batch expected ${LANE_MRC_BATCH_TIP:-the merge of the member before it} with #${LANE_MRC_BATCH_QUEUE[0]%%:*} next; #$num and the rest are checked on their own"
+    LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP=''
   fi
   if tip_date="$(gh api "repos/$R/commits/$LANE_BASE" --jq '.commit.committer.date' 2>/dev/null)" && [ -n "$tip_date" ]; then
     tip_epoch="$(date -u -d "$tip_date" +%s 2>/dev/null)" || tip_epoch=''
@@ -4538,15 +4658,7 @@ lane_merged_result_guard() {
   # One line per check, always in the same shape, so the cost and the catch
   # rate can be read straight off the lane's logs.
   echo "lane: merged-result #$num ${sha:0:8} on ${MRC_TIP:0:8} (fork ${MRC_FORK:0:8}): rc=$rc in ${secs}s → $would (mode=$MERGED_RESULT_MODE)"
-  # The output is the pull request's code talking: between stop-commands it
-  # cannot issue a workflow command (a mask, a fake notice, an endgroup).
-  local stop
-  stop="mrc-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')${RANDOM}"
-  echo "::group::merged-result #$num output (last 60 lines)"
-  echo "::stop-commands::$stop"
-  tail -n 60 "$work/out" 2>/dev/null || true
-  echo "::$stop::"
-  echo "::endgroup::"
+  lane_merged_result_out "#$num" "$work/out"
   if [ "$MERGED_RESULT_MODE" = "report" ]; then
     [ "$would" = merge ] || echo "::notice::lane: merged-result #$num would be '$would' under enforce; report mode merges as before"
     return 0
@@ -4563,17 +4675,200 @@ lane_merged_result_guard() {
       ;;
   esac
   # update:behind(...), the strict base's answer, for this one candidate.
+  lane_merged_result_update "$num" "$sha" "$verdict" "$MRC_TIP" "$work/out"
+  return 2
+}
+
+# lane_merged_result_update <num> <sha> <verdict> <tip> <out> [<ahead>] — the
+# answer to a red (or out-of-time) merged result: the strict base's update,
+# for this one candidate, and one comment per head. <ahead> names the batch
+# members that were stacked before it and merge ahead of it.
+lane_merged_result_update() {
+  local num="$1" sha="$2" verdict="$3" tip="$4" out="$5" ahead="${6:-}" update_err
   LANE_MRC_HELD[$num]="$verdict"
   LANE_MRC_DONE[$num:$sha]="$verdict"
-  local update_err
   if update_err="$(gh api -X PUT "repos/$R/pulls/$num/update-branch" \
     -f expected_head_sha="$sha" --silent 2>&1)"; then
-    echo "::notice::lane: #$num NOT merged — $verdict on ${MRC_TIP:0:8}; updated onto $LANE_BASE, its own CI now re-runs on the new base"
-    lane_comment_merged_result_once "$num" "$sha" "$verdict" "$MRC_TIP" "$work/out"
+    echo "::notice::lane: #$num NOT merged — $verdict on ${tip:0:8}${ahead:+ with $ahead stacked ahead of it}; updated onto $LANE_BASE, its own CI now re-runs on the new base"
+    lane_comment_merged_result_once "$num" "$sha" "$verdict" "$tip" "$out" "$ahead"
   else
     echo "::warning::lane: #$num NOT merged — $verdict, and updating the branch was refused: $(printf '%s' "$update_err" | tr '\n' ' ' | cut -c1-300). Held for this pass."
   fi
-  return 2
+}
+
+# lane_merged_result_out <label> <out> — the check's output in the log, as a
+# group. The output is the pull request's code talking: between stop-commands
+# it cannot issue a workflow command (a mask, a fake notice, an endgroup).
+lane_merged_result_out() {
+  local stop
+  stop="mrc-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')${RANDOM}"
+  echo "::group::merged-result $1 output (last 60 lines)"
+  echo "::stop-commands::$stop"
+  tail -n 60 "$2" 2>/dev/null || true
+  echo "::$stop::"
+  echo "::endgroup::"
+}
+
+# ---------------------------------------------------------------------------
+# lane_merged_result_batch <num:sha>... — the pass's merge candidates, in rank
+# order. Checks up to MERGED_RESULT_BATCH_MAX of them with ONE check on their
+# stacked tree, bisects a red one, and leaves the members it cleared in
+# LANE_MRC_BATCH_QUEUE for `lane_merged_result_guard` to let through, in order.
+# It merges nothing itself: every merge still goes through `lane_take_action`,
+# with its fresh read, its `sha=` and the base-health rules between merges.
+#
+# Fewer than two members is a no-op, so batch size 1 is today's per-candidate
+# check exactly. See `merge-lane-merged-result.sh`, "BATCHED CHECKING".
+# ---------------------------------------------------------------------------
+lane_merged_result_batch() {
+  local m members=() eligible state='' resume='' saved_tip='' lo=0 hi=0 hv='-' n step k res rc secs fork would
+  local spent work label i next deferred='' line hi_seen=1 greens=''
+  LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP='' LANE_MRC_BATCH_PENDING=''
+  LANE_MRC_BATCH_FACTS=() LANE_MRC_BATCH_ENDS='' LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0
+  for m in "$@"; do
+    [ -z "${LANE_MRC_DONE[$m]:-}" ] || continue
+    members+=("$m")
+  done
+  eligible="$(IFS=,; printf '%s' "${members[*]}")"
+  if [ -n "${MERGED_RESULT_STATE_SAVED:-}" ]; then
+    state="$MERGED_RESULT_STATE_SAVED"
+    # One pass resumes it at most once; rewritten below only while unfinished.
+    MERGED_RESULT_STATE_SAVED=''
+    resume="$(lane_merged_result_batch_resume "$state" "$eligible")"
+    case "$resume" in
+      none:*)
+        echo "lane: merged-result batch: the saved bisection is not resumed — ${resume#none:}"
+        resume=''
+        ;;
+      *)
+        # The saved state is a HINT, never a proof (#1820 review): anyone who
+        # can write the Actions cache can shape it. Its green prefix is
+        # dropped (lo=0) and its red prefix only picks the next probe; the
+        # culprit is named only after THIS run's own check went red on it.
+        read -r saved_tip _ hi hv line <<<"$resume"
+        lo=0 hi_seen=''
+        read -ra members <<<"${line//,/ }"
+        ;;
+    esac
+  fi
+  [ -n "$resume" ] || members=("${members[@]:0:$MERGED_RESULT_BATCH_MAX}")
+  [ "${#members[@]}" -ge 2 ] || return 0
+  label="[$(printf '#%s ' "${members[@]%%:*}" | sed 's/ $//')]"
+  spent=$(($(date -u +%s) - LANE_STARTED))
+  if ! lane_merged_result_fits "$spent" "$MERGED_RESULT_TIMEOUT"; then
+    echo "lane: merged-result batch $label not started — ${spent}s of the run spent and a check may take ${MERGED_RESULT_TIMEOUT}s; each is held for the next pass, never merged unchecked"
+    [ -z "$resume" ] || printf '%s\n' "$state" >"$MERGED_RESULT_STATE_FILE"
+    return 0
+  fi
+  work="$LANE_TMP/mrc"
+  if ! mrc_stack "$work" "${GITHUB_SERVER_URL:-https://github.com}/$R.git" "$LANE_BASE" "${members[@]}"; then
+    echo "::warning::lane: merged-result batch $label could not be stacked (the fetch or the tip was unreadable) — each candidate is checked on its own"
+    return 0
+  fi
+  for m in ${MRC_B_SKIP[@]+"${MRC_B_SKIP[@]}"}; do
+    echo "lane: merged-result batch: #${m%%:*} skipped from the batch for this pass — ${m#*:} on top of the stack; checked on its own"
+  done
+  n="${#MRC_B_IN[@]}"
+  # A resumed bisection holds only for the identical stack on the identical tip.
+  if [ -n "$resume" ] && { [ "$MRC_TIP" != "$saved_tip" ] || [ "${MRC_B_IN[*]}" != "${members[*]}" ]; }; then
+    echo "lane: merged-result batch: the saved bisection is not resumed — $LANE_BASE or the stack changed since it was saved"
+    resume='' lo=0 hi=0 hv='-'
+  elif [ -n "$resume" ]; then
+    echo "lane: merged-result batch $label on ${MRC_TIP:0:8}: resuming the bisection — prefix $lo green, prefix $hi red"
+  fi
+  [ "$n" -ge 1 ] || return 0
+  label="[$(printf '#%s ' "${MRC_B_IN[@]%%:*}" | sed 's/ $//')]"
+  while :; do
+    step="$(lane_merged_result_batch_step "$n" "$lo" "$hi")"
+    # A red prefix taken from the saved hint is re-checked before it blames.
+    if [ "${step%%:*}" = culprit ] && [ -z "$hi_seen" ]; then step="check:${step#culprit:}"; fi
+    case "$step" in merge:* | culprit:*) break ;; esac
+    k="${step#check:}"
+    spent=$(($(date -u +%s) - LANE_STARTED))
+    if ! lane_merged_result_fits "$spent" "$MERGED_RESULT_TIMEOUT"; then
+      deferred=1
+      break
+    fi
+    res="$(mrc_check_prefix "$work" "$k" "$MERGED_RESULT_TIMEOUT" "$MERGED_RESULT_IMAGE" "$MERGED_RESULT_CHECK")"
+    read -r rc secs fork <<<"$res"
+    would="$(lane_merged_result_verdict "$rc" enforce)"
+    # One line per check, in a fixed shape, as the single check's.
+    echo "lane: merged-result batch [$(printf '#%s ' "${MRC_B_IN[@]:0:$k}" | sed 's/:[0-9a-f]*//g; s/ $//')] on ${MRC_TIP:0:8} (fork ${fork:0:8}): rc=$rc in ${secs}s → $would (mode=$MERGED_RESULT_MODE)"
+    lane_merged_result_out "batch of $k" "$work/out"
+    if [ "$MERGED_RESULT_MODE" = report ]; then
+      [ "$would" = merge ] || echo "::notice::lane: merged-result batch $label would be '$would' under enforce and bisected; report mode merges as before"
+      lo="$n" hi=0 greens="$n"
+      break
+    fi
+    next="$(lane_merged_result_batch_apply "$lo" "$hi" "$k" "$would")"
+    if [ "$next" = stop ]; then
+      echo "::warning::lane: merged-result batch $label answered '$would', which implicates no member — nothing is cleared by it, and each candidate is checked on its own"
+      return 0
+    fi
+    # A prefix this run's own check answered green on its own stacked tree:
+    # the base may stop on it (`lane_merged_result_batch_segment`).
+    [ "$would" != merge ] || greens="$greens $k"
+    if [ "$would" != merge ]; then
+      hv="$would" hi_seen=1
+      cp "$work/out" "$work/out.red" 2>/dev/null || true
+    fi
+    read -r lo hi <<<"$next"
+  done
+  step="$(lane_merged_result_batch_step "$n" "$lo" "$hi")"
+  # The cleared prefix: members 1..lo, whose stacked tree was checked green on
+  # MRC_TIP. Only the last of them merges onto that exact tree, so only it may
+  # vouch (`b` for the others, see `lane_merged_result_vouch`).
+  for ((i = 0; i < lo; i++)); do
+    LANE_MRC_BATCH_QUEUE+=("${MRC_B_IN[i]}")
+    LANE_MRC_BATCH_FACTS[${MRC_B_IN[i]}]='b - -'
+  done
+  # The checked ends inside the cleared prefix (lo is always one of them).
+  for k in $greens; do
+    [ "$k" -gt "$lo" ] || LANE_MRC_BATCH_ENDS="$LANE_MRC_BATCH_ENDS $k"
+  done
+  LANE_MRC_BATCH_ENDS="${LANE_MRC_BATCH_ENDS# }"
+  # shellcheck disable=SC2153 # MRC_B_TREE is set by mrc_stack, in the module
+  if [ "$lo" -gt 0 ]; then
+    LANE_MRC_BATCH_FACTS[${MRC_B_IN[lo - 1]}]="0 $MRC_TIP ${MRC_B_TREE[lo - 1]}"
+    LANE_MRC_BATCH_TIP="$MRC_TIP"
+  fi
+  case "$step" in
+    culprit:*)
+      k="${step#culprit:}"
+      m="${MRC_B_IN[k - 1]}"
+      local ahead=''
+      [ "$lo" -eq 0 ] || ahead="$(printf '#%s ' "${MRC_B_IN[@]:0:$lo}" | sed 's/:[0-9a-f]*//g; s/ $//')"
+      echo "lane: merged-result batch $label: #${m%%:*} breaks it (prefix $((k - 1)) green, prefix $k ${hv}) — ${lo} member(s) cleared, $((n - k)) back to the queue"
+      lane_merged_result_update "${m%%:*}" "${m#*:}" "$hv" "$MRC_TIP" "$work/out.red" "$ahead"
+      ;;
+    merge:*)
+      echo "lane: merged-result batch $label: all $n cleared on ${MRC_TIP:0:8}"
+      ;;
+  esac
+  if [ -n "$deferred" ]; then
+    echo "::notice::lane: merged-result batch $label: bisection deferred — ${spent}s of the run spent and a check may take ${MERGED_RESULT_TIMEOUT}s (prefix $lo green, prefix $hi red of $n). ${lo} member(s) cleared; the rest are never merged unchecked${MERGED_RESULT_STATE_FILE:+, and the next run resumes the bisection}"
+    if [ -n "$MERGED_RESULT_STATE_FILE" ] && [ "$hi" -gt 0 ]; then
+      printf 'v1 %s %s %s %s %s\n' "$MRC_TIP" "$lo" "$hi" "$hv" "$(IFS=,; printf '%s' "${MRC_B_IN[*]}")" >"$MERGED_RESULT_STATE_FILE"
+    fi
+  fi
+  return 0
+}
+
+# lane_merged_result_batch_advance — a cleared batch member's merge landed.
+# The next member's tip is the new one only when its first parent is the tip
+# this member was cleared on, i.e. nothing else landed in between.
+lane_merged_result_batch_advance() {
+  local read_out='' new='' parent=''
+  LANE_MRC_BATCH_PENDING=''
+  if read_out="$(LANE_SNAP='' gh api "repos/$R/commits/$LANE_BASE" --jq '.sha + " " + (.parents[0].sha // "")' 2>/dev/null)"; then
+    read -r new parent <<<"$read_out"
+  fi
+  if [ -n "$new" ] && [ -n "$LANE_MRC_BATCH_PREV" ] && [ "$parent" = "$LANE_MRC_BATCH_PREV" ]; then
+    LANE_MRC_BATCH_TIP="$new"
+  elif [ "${#LANE_MRC_BATCH_QUEUE[@]}" -gt 0 ]; then
+    echo "lane: merged-result batch ended — $LANE_BASE is ${new:-unread} (parent ${parent:-unread}), not a merge directly onto ${LANE_MRC_BATCH_PREV:0:8}; the rest of the batch is checked on its own"
+    LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP=''
+  fi
 }
 
 # lane_merged_result_vouch_after_merge <num> <sha> — called once a merge landed,
@@ -4702,6 +4997,13 @@ lane_take_action() {
         # merge itself rather than on the action count, because an `update` or a
         # `drop` comment moves no base and must not cost the window.
         LANE_MERGED_THIS_RUN=1
+        # A batch member landed: the next member may merge only onto the tip
+        # THIS merge made, directly on the one it was cleared on. Anything
+        # else (a push in between, an unreadable tip) ends the batch.
+        # `:-` first: this arm is also lifted into harnesses that never set it.
+        if [ -n "${LANE_MRC_BATCH_PENDING:-}" ] && [ "$LANE_MRC_BATCH_PENDING" = "$action_num:$action_sha" ]; then
+          lane_merged_result_batch_advance
+        fi
         # Did a green merged-result check vouch for the tip this merge made?
         # `:-0` first: this arm is also lifted into harnesses that never set it.
         if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ]; then

@@ -286,6 +286,237 @@ eq 201 "$rc" "no image: refused, not run on the host"
 rc=0
 PATH="$TMP/empty-path" mrc_exec "$TMP/w3" 5 img 'true' 9 "$PR_B" || rc=$?
 eq 201 "$rc" "no docker: refused, not run on the host"
+
+# --- 2b. batches (`merged-result-batch-max`) ----------------------------------
+# The pure bisection, every arm.
+eq 1 "$(lane_merged_result_batch_max '')" "batch max: empty is the default 1 (opt-in)"
+eq 1 "$(lane_merged_result_batch_max 'four')" "batch max: malformed is the default 1"
+eq 1 "$(lane_merged_result_batch_max 0)" "batch max: 0 reads as 1 (one check per candidate)"
+eq 8 "$(lane_merged_result_batch_max 08)" "batch max: a leading zero is decimal"
+eq 16 "$(lane_merged_result_batch_max 99)" "batch max: capped at 16"
+eq check:4 "$(lane_merged_result_batch_step 4 0 0)" "batch: the whole stack is checked first"
+eq merge:4 "$(lane_merged_result_batch_step 4 4 0)" "batch: a green stack merges whole"
+eq check:2 "$(lane_merged_result_batch_step 4 0 4)" "batch: a red stack of 4 checks prefix 2"
+eq check:3 "$(lane_merged_result_batch_step 4 2 4)" "batch: prefix 2 green, 4 red: prefix 3"
+eq culprit:3 "$(lane_merged_result_batch_step 4 2 3)" "batch: prefix 2 green, 3 red: member 3 breaks it"
+eq culprit:1 "$(lane_merged_result_batch_step 4 0 1)" "batch: prefix 1 red: member 1 breaks it on the tip alone"
+eq '2 4' "$(lane_merged_result_batch_apply 0 4 2 merge)" "batch: green moves lo"
+eq '0 2' "$(lane_merged_result_batch_apply 0 4 2 'update:behind(merged-result-red)')" "batch: red moves hi"
+eq '0 2' "$(lane_merged_result_batch_apply 0 4 2 'update:behind(merged-result-timeout)')" "batch: out of time narrows like red"
+eq stop "$(lane_merged_result_batch_apply 0 4 2 'hold:merged-result-unread')" "batch: unread implicates nobody"
+lane_merged_result_fits 285 300 && ok || bad "fits: 285+300+120+15 fits 720 exactly"
+lane_merged_result_fits 286 300 && bad "fits: one second over does not fit" || ok
+T40="$(printf 'a%.0s' $(seq 40))"
+eq "$T40 0 3 x 1:a,2:b" "$(lane_merged_result_batch_resume "v1 $T40 0 3 x 1:a,2:b" '1:a,5:e,2:b')" "resume: members still candidates, same order"
+eq none:order-changed "$(lane_merged_result_batch_resume "v1 $T40 0 3 x 1:a,2:b" '2:b,1:a')" "resume: refused when the order changed"
+eq none:member-gone-or-moved "$(lane_merged_result_batch_resume "v1 $T40 0 3 x 1:a,2:b" '1:a,2:c')" "resume: refused when a head moved"
+eq none:unreadable "$(lane_merged_result_batch_resume "v2 $T40 0 3 x 1:a" '1:a')" "resume: an unknown version is unreadable"
+eq none:unreadable "$(lane_merged_result_batch_resume "v1 $T40 3 3 x 1:a" '1:a')" "resume: hi must be above lo"
+eq none:unreadable "$(lane_merged_result_batch_resume '' '1:a')" "resume: empty is unreadable"
+eq 99 "$(lane_merged_result_share_room '' unanswered '' 3)" "share room: an unarmed base sets no limit"
+eq 3 "$(lane_merged_result_share_room 1 healthy '' 3)" "share room: a green tip carries merges-per-verdict"
+eq 2 "$(lane_merged_result_share_room 1 unanswered "2/3 on $T40" 3)" "share room: a shared answer carries what is left of it"
+eq 1 "$(lane_merged_result_share_room 1 unanswered '' 3)" "share room: a tip vouched any other way promises one"
+eq 1 "$(lane_merged_result_share_room 1 unanswered 'x/3 on y' 3)" "share room: an unreadable share is one"
+eq go:2 "$(lane_merged_result_batch_segment 2 '2' 0 0)" "segment: the member that ends a checked prefix always goes"
+eq go:4 "$(lane_merged_result_batch_segment 1 '4' 4 600)" "segment: a stretch the pass can finish goes"
+eq stop:room-3-for-4 "$(lane_merged_result_batch_segment 1 '4' 3 600)" "segment: not enough merges left for the stretch"
+eq stop:time-90s-for-3-more "$(lane_merged_result_batch_segment 1 '4' 4 90)" "segment: not enough time left for the stretch"
+eq go:2 "$(lane_merged_result_batch_segment 2 '1 2 4' 1 0)" "segment: the nearest checked end counts"
+eq stop:no-checked-end "$(lane_merged_result_batch_segment 3 '2' 9 600)" "segment: past every checked end nothing goes"
+
+# The mechanics, on the same repository: main is D, E is unrelated to all.
+g checkout -qb e "$BASE0"
+printf 'e\n' >"$SRC/e.txt"
+g add -A && g commit -qm 'E: unrelated'
+PR_E="$(g rev-parse HEAD)"
+g push -q -f "$REMOTE" "$PR_D:refs/heads/main" "$PR_E:refs/pull/5/head"
+BW="$TMP/bwork"
+mrc_stack "$BW" "$REMOTE" main "1:$PR_A" "3:$PR_C" "2:$PR_B" "5:$PR_E" 2>/dev/null
+eq "1:$PR_A 2:$PR_B 5:$PR_E" "${MRC_B_IN[*]}" "stack: a member that conflicts on the stack is skipped, the rest stack in order"
+eq "3:conflict" "${MRC_B_SKIP[*]}" "stack: the skipped member and why"
+eq "$PR_D" "$MRC_TIP" "stack: on the live tip"
+eq 3 "${#MRC_B_TREE[@]}" "stack: one tree per prefix"
+bcheck() { local r; r="$(mrc_check_prefix "$BW" "$1" 30 img "${2:-$CHECK}" 2>/dev/null)"; printf '%s' "${r%% *}"; }
+eq 1 "$(bcheck 3)" "batch: A+B+E together is red"
+eq 0 "$(bcheck 1)" "batch: prefix A is green"
+eq 1 "$(bcheck 2)" "batch: prefix A+B is red — B breaks it"
+BFACTS='printf "%s|%s|%s|%s|%s|%s\n" "$MERGED_RESULT_BASE" "$MERGED_RESULT_TIP" "$MERGED_RESULT_HEAD" "$MERGED_RESULT_PR" "$MERGED_RESULT_PRS" "$MERGED_RESULT_HEADS"'
+bcheck 2 "$BFACTS" >/dev/null
+eq "$BASE0|$PR_D|${MRC_B_COMMIT[1]}|1,2|1 2|$PR_A $PR_B" "$(cat "$BW/out")" "batch facts: octopus fork, tip, stacked commit, every member"
+bcheck 1 "$BFACTS" >/dev/null
+eq "$BASE0|$PR_D|$PR_A|1|1|$PR_A" "$(cat "$BW/out")" "batch facts: a prefix of one is a single check's facts"
+grep -q -- '-e MERGED_RESULT_PRS=1 2' "$FAKE_DOCKER_LOG" && ok || bad "a batch check hands MERGED_RESULT_PRS to the container"
+grep -qE -- '--name merge-lane-mrc-[^ ]+-1-2-[0-9]+' "$FAKE_DOCKER_LOG" && ok || bad "a batch's container name has no comma"
+eq 0 "$(find "$BW" -maxdepth 1 -name 'run.*' | wc -l | tr -d ' ')" "batch: every container directory is discarded"
+mrc_stack "$BW" "$REMOTE" main "1:$PR_A" "5:$PR_B" 2>/dev/null
+eq "1:$PR_A" "${MRC_B_IN[*]}" "stack: a head that is not the walk's is skipped"
+eq "5:head-moved" "${MRC_B_SKIP[*]}" "stack: ...as head-moved"
+rc=0
+mrc_stack "$TMP/bwork2" "$TMP/nope.git" main "1:$PR_A" 2>/dev/null || rc=$?
+eq 201 "$rc" "stack: an unreadable remote is unread"
+
+# The driver's side, lifted from the real file and run on the same repository:
+# the batch, its bisection, the time-fit deferral and its resumption, and the
+# guard that lets the cleared members through in order. `gh` is a recorder.
+bsim() {
+  eval "$(sed -n '/^lane_merged_result_batch() {$/,/^}$/p' "$DRIVER")"
+  eval "$(sed -n '/^lane_merged_result_update() {$/,/^}$/p' "$DRIVER")"
+  eval "$(sed -n '/^lane_merged_result_out() {$/,/^}$/p' "$DRIVER")"
+  eval "$(sed -n '/^lane_merged_result_guard() {$/,/^}$/p' "$DRIVER")"
+  eval "$(sed -n '/^lane_merged_result_batch_advance() {$/,/^}$/p' "$DRIVER")"
+  lane_comment_merged_result_once() { echo "comment #$1 $3 ahead=[${6:-}]" >>"$GH_LOG"; }
+  gh() { echo "gh $*" >>"$GH_LOG"; [ -z "${GH_OUT:-}" ] || printf '%s\n' "$GH_OUT"; }
+  LANE_STRICT=0 R=remote LANE_BASE=main GITHUB_SERVER_URL="$TMP" LANE_TMP="$(mktemp -d "$TMP/lt.XXXXXX")"
+  LANE_STARTED="$(date -u +%s)" MERGED_RESULT_CHECK="$CHECK" MERGED_RESULT_IMAGE=img MERGED_RESULT_TIMEOUT=30
+  MERGED_RESULT_MODE=enforce MERGED_RESULT_BATCH_MAX=4 MERGED_RESULT_STATE_FILE='' MERGED_RESULT_STATE_SAVED=''
+  LANE_MRC_BATCH_ROOM=4 LANE_MRC_BATCH_ENDS='' LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0 PASS_ACTED=0 PASS_BUDGET=600
+  declare -gA LANE_MRC_DONE=() LANE_MRC_HELD=() LANE_MRC_BATCH_FACTS=()
+  GH_LOG="$(mktemp "$TMP/gh.XXXXXX")" BLOG="$(mktemp "$TMP/blog.XXXXXX")"
+}
+bfail() { echo "  $*" >&2; exit 1; }
+
+batch_bisects_to_the_breaking_member() { (
+  bsim
+  lane_merged_result_batch "1:$PR_A" "3:$PR_C" "2:$PR_B" "5:$PR_E" >"$BLOG" 2>&1
+  grep -q "^lane: merged-result batch \[#1 #2 #5\] on ${PR_D:0:8} (fork ${BASE0:0:8}): rc=1 in [0-9]*s → update:behind(merged-result-red) (mode=enforce)$" "$BLOG" \
+    || bfail "the whole stack is checked once, in the fixed shape: $(cat "$BLOG")"
+  grep -q '^lane: merged-result batch: #3 skipped from the batch for this pass — conflict' "$BLOG" || bfail "the conflict is skipped, logged"
+  grep -q '^lane: merged-result batch \[#1\] .*rc=0 ' "$BLOG" || bfail "prefix 1 is checked"
+  grep -q '^lane: merged-result batch \[#1 #2\] .*rc=1 ' "$BLOG" || bfail "prefix 2 is checked"
+  [ "$(grep -c '^lane: merged-result batch \[.* rc=' "$BLOG")" = 3 ] || bfail "three checks for a stack of three"
+  [ "${LANE_MRC_BATCH_QUEUE[*]}" = "1:$PR_A" ] || bfail "only the green prefix is cleared: ${LANE_MRC_BATCH_QUEUE[*]}"
+  [ "$LANE_MRC_BATCH_TIP" = "$PR_D" ] || bfail "the first member merges onto the stacked tip"
+  grep -q "^gh api -X PUT repos/remote/pulls/2/update-branch -f expected_head_sha=$PR_B" "$GH_LOG" || bfail "the breaking member is updated"
+  grep -q '^comment #2 update:behind(merged-result-red) ahead=\[#1\]' "$GH_LOG" || bfail "its comment names what was stacked ahead"
+  grep -q 'pulls/5/\|pulls/1/' "$GH_LOG" && bfail "nobody else is touched"
+  [ "${LANE_MRC_DONE[2:$PR_B]}" = 'update:behind(merged-result-red)' ] || bfail "the breaking head is not checked again this run"
+  [ "${LANE_MRC_BATCH_FACTS[1:$PR_A]%% *}" = 0 ] || bfail "the last cleared member carries the green facts"
+  exit 0
+) }
+batch_green_clears_all_in_order() { (
+  bsim
+  lane_merged_result_batch "1:$PR_A" "5:$PR_E" >"$BLOG" 2>&1
+  [ "$(grep -c '^lane: merged-result batch \[.* rc=' "$BLOG")" = 1 ] || bfail "one check for a green batch: $(cat "$BLOG")"
+  [ "${LANE_MRC_BATCH_QUEUE[*]}" = "1:$PR_A 5:$PR_E" ] || bfail "both cleared, in order"
+  [ "${LANE_MRC_BATCH_FACTS[1:$PR_A]}" = 'b - -' ] || bfail "an intermediate member cannot vouch"
+  read -r frc ftip _ <<<"${LANE_MRC_BATCH_FACTS[5:$PR_E]}"
+  [ "$frc $ftip" = "0 $PR_D" ] || bfail "the last member vouches from the stacked tip"
+  [ -s "$GH_LOG" ] && bfail "a green batch writes nothing: $(cat "$GH_LOG")"
+  # The guard: in order, each onto the tip the member before it made.
+  GH_OUT="$PR_D"
+  lane_merged_result_guard 1 "$PR_A" >>"$BLOG" || bfail "the first member is let through"
+  [ "$LANE_MRC_LAST" = "1 $PR_A b - -" ] || bfail "its vouch facts: $LANE_MRC_LAST"
+  [ -z "$LANE_MRC_BATCH_TIP" ] || bfail "no tip is expected while its merge is in flight"
+  GH_OUT="newtip1 $PR_D"
+  lane_merged_result_batch_advance >>"$BLOG"
+  [ "$LANE_MRC_BATCH_TIP" = newtip1 ] || bfail "a merge directly onto the cleared tip advances the batch"
+  GH_OUT=newtip1
+  lane_merged_result_guard 5 "$PR_E" >>"$BLOG" || bfail "the second member is let through onto the first's merge"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "the queue is drained"
+  exit 0
+) }
+batch_ends_on_a_foreign_tip_or_order() { (
+  bsim
+  MERGED_RESULT_CHECK=''   # past the batch, the guard's own path is `off` here
+  LANE_MRC_BATCH_QUEUE=("1:a1" "2:b2") LANE_MRC_BATCH_TIP=t0
+  GH_OUT=t0
+  lane_merged_result_guard 3 c3 >>"$BLOG"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 2 ] || bfail "a candidate that is not a member leaves the batch alone"
+  lane_merged_result_guard 2 b2 >>"$BLOG"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "a member out of order ends the batch"
+  grep -q '^lane: merged-result batch ended at #2' "$BLOG" || bfail "and says so"
+  LANE_MRC_BATCH_QUEUE=("1:a1" "2:b2") LANE_MRC_BATCH_TIP=t0 GH_OUT=tX
+  lane_merged_result_guard 1 a1 >>"$BLOG"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "a tip the batch was not checked on ends it"
+  LANE_MRC_BATCH_QUEUE=("2:b2") LANE_MRC_BATCH_PENDING="1:a1" LANE_MRC_BATCH_PREV=t0 GH_OUT="t9 t8"
+  lane_merged_result_batch_advance >>"$BLOG"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "a merge that did not land directly on the cleared tip ends it"
+  exit 0
+) }
+batch_defers_then_resumes() { (
+  bsim
+  MERGED_RESULT_STATE_FILE="$TMP/state-$RANDOM"
+  # The first check fits; after it (6s) the second does not.
+  MERGED_RESULT_CHECK="sleep 6; $CHECK"
+  MERGED_RESULT_CEILING=$((30 + MERGED_RESULT_FETCH_ALLOWANCE + MERGED_RESULT_KILL_GRACE + 5))
+  lane_merged_result_batch "1:$PR_A" "2:$PR_B" "5:$PR_E" >"$BLOG" 2>&1
+  [ "$(grep -c '^lane: merged-result batch \[.* rc=' "$BLOG")" = 1 ] || bfail "only one check fits: $(cat "$BLOG")"
+  grep -q 'bisection deferred' "$BLOG" || bfail "the deferral is announced"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "nothing is cleared on a red batch with no time to bisect"
+  [ -s "$GH_LOG" ] && bfail "nobody is updated before the culprit is known"
+  [ "$(cat "$MERGED_RESULT_STATE_FILE")" = "v1 $PR_D 0 3 update:behind(merged-result-red) 1:$PR_A,2:$PR_B,5:$PR_E" ] \
+    || bfail "the state is saved: $(cat "$MERGED_RESULT_STATE_FILE")"
+  # The next run: the same tip and heads, time enough.
+  MERGED_RESULT_STATE_SAVED="$(cat "$MERGED_RESULT_STATE_FILE")"
+  : >"$MERGED_RESULT_STATE_FILE"
+  MERGED_RESULT_CEILING=720 MERGED_RESULT_CHECK="$CHECK" LANE_STARTED="$(date -u +%s)"
+  lane_merged_result_batch "1:$PR_A" "2:$PR_B" "5:$PR_E" >"$BLOG" 2>&1
+  grep -q 'resuming the bisection — prefix 0 green, prefix 3 red' "$BLOG" || bfail "resumed: $(cat "$BLOG")"
+  grep -q '^lane: merged-result batch \[#1 #2 #5\] on .* (fork ' "$BLOG" && bfail "the whole stack is not checked again"
+  [ "${LANE_MRC_BATCH_QUEUE[*]}" = "1:$PR_A" ] || bfail "the resumed bisection clears the green prefix"
+  grep -q 'pulls/2/update-branch' "$GH_LOG" || bfail "and updates the breaking member"
+  [ -s "$MERGED_RESULT_STATE_FILE" ] && bfail "a finished bisection leaves no state"
+  exit 0
+) }
+# FINDING 2 (#1820 review): a member that does not end a checked prefix starts
+# merging only when the pass can still reach the next checked end; otherwise
+# the cleared prefix shrinks to the last checked end, where the base already is.
+batch_budget_stops_mid_prefix() { (
+  bsim
+  lane_merged_result_batch "1:$PR_A" "5:$PR_E" >"$BLOG" 2>&1
+  [ "$LANE_MRC_BATCH_ENDS" = 2 ] || bfail "a green whole stack is one checked end: '$LANE_MRC_BATCH_ENDS'"
+  MERGED_RESULT_CHECK=''   # past the batch, the guard's own path is `off` here
+  # The action allowance / base-health share cannot carry both: nothing merges.
+  LANE_MRC_BATCH_ROOM=1 PASS_ACTED=0 PASS_BUDGET=600 GH_OUT="$PR_D"
+  lane_merged_result_guard 1 "$PR_A" >"$BLOG" 2>&1
+  grep -q 'shrunk to its last checked prefix (0 merged) — #1 .*(room-1-for-2)' "$BLOG" || bfail "room: $(cat "$BLOG")"
+  grep -q 'cleared by this pass' "$BLOG" && bfail "the first member of an unfinishable stretch is not cleared"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "the queue is emptied"
+  # The deadline cannot carry the second merge: nothing merges either.
+  LANE_MRC_BATCH_QUEUE=("1:$PR_A" "5:$PR_E") LANE_MRC_BATCH_TIP="$PR_D" LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0
+  LANE_MRC_BATCH_ROOM=4 PASS_BUDGET=$(($(date -u +%s) - LANE_STARTED + 20))
+  lane_merged_result_guard 1 "$PR_A" >"$BLOG" 2>&1
+  grep -q 'shrunk .*(time-' "$BLOG" || bfail "time: $(cat "$BLOG")"
+  # Room and time for the stretch: the first goes, and the second is already
+  # promised, so a spent allowance or deadline does not strand it.
+  LANE_MRC_BATCH_QUEUE=("1:$PR_A" "5:$PR_E") LANE_MRC_BATCH_TIP="$PR_D" LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0
+  LANE_MRC_BATCH_ROOM=2 PASS_BUDGET=600
+  lane_merged_result_guard 1 "$PR_A" >"$BLOG" 2>&1 || bfail "a stretch the pass can finish starts: $(cat "$BLOG")"
+  GH_OUT="newtip1 $PR_D"
+  lane_merged_result_batch_advance >>"$BLOG"
+  PASS_ACTED=2 PASS_BUDGET=1 GH_OUT=newtip1
+  lane_merged_result_guard 5 "$PR_E" >>"$BLOG" 2>&1
+  grep -q '^lane: merged-result #5 .*cleared by this pass' "$BLOG" || bfail "the promised end goes: $(cat "$BLOG")"
+  # Two checked ends, 1 and 3, and room for two: the first end merges, the
+  # stretch to 3 needs two more and gets one, so the base stays on prefix 1.
+  LANE_MRC_BATCH_QUEUE=("1:a1" "2:b2" "3:c3") LANE_MRC_BATCH_TIP=t0 LANE_MRC_BATCH_ENDS='1 3'
+  LANE_MRC_BATCH_POS=0 LANE_MRC_BATCH_SEG_END=0 LANE_MRC_BATCH_ROOM=2 PASS_ACTED=0 PASS_BUDGET=600 GH_OUT=t0
+  lane_merged_result_guard 1 a1 >"$BLOG" 2>&1
+  GH_OUT="t1 t0"
+  lane_merged_result_batch_advance >>"$BLOG"
+  PASS_ACTED=1 GH_OUT=t1
+  lane_merged_result_guard 2 b2 >>"$BLOG" 2>&1
+  grep -q '^lane: merged-result #1 .*cleared by this pass' "$BLOG" || bfail "a checked end of one merges: $(cat "$BLOG")"
+  grep -q 'shrunk to its last checked prefix (1 merged) — #2 .*(room-1-for-2)' "$BLOG" || bfail "the stretch to 3 is cut: $(cat "$BLOG")"
+  grep -q 'batch ended at' "$BLOG" && bfail "a shrink is not reported as a foreign tip"
+  exit 0
+) }
+batch_of_one_is_todays_check() { (
+  bsim
+  : >"$FAKE_DOCKER_LOG"
+  lane_merged_result_batch "1:$PR_A" >"$BLOG" 2>&1
+  MERGED_RESULT_BATCH_MAX=1
+  lane_merged_result_batch "1:$PR_A" "5:$PR_E" >>"$BLOG" 2>&1
+  [ -s "$BLOG" ] && bfail "a batch of one, or a max of 1, does nothing: $(cat "$BLOG")"
+  [ -s "$FAKE_DOCKER_LOG" ] && bfail "and runs no container"
+  [ "${#LANE_MRC_BATCH_QUEUE[@]}" = 0 ] || bfail "and clears nobody"
+  exit 0
+) }
+for prop in batch_bisects_to_the_breaking_member batch_green_clears_all_in_order batch_ends_on_a_foreign_tip_or_order \
+  batch_defers_then_resumes batch_budget_stops_mid_prefix batch_of_one_is_todays_check; do
+  if out="$($prop 2>&1)"; then ok; else bad "$prop: $out"; fi
+done
 unset GH_TOKEN MERGED_RESULT_READ_TOKEN
 
 # --- 3. wiring, on the text ------------------------------------------------------
@@ -611,6 +842,26 @@ read -r o1 o2 <<<"$order"
 if [ -n "${o2:-}" ] && [ "$o1" -lt "$o2" ]; then ok; else bad "the vouch is asked for after the merge landed (got lines '$order')"; fi
 grep -qF 'if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ]; then' <<<"$DRIVER_CODE" && ok || bad "the merge arm gates the vouch on the input"
 grep -q '^### A green check vouches for the tip it creates' "$DOC" && ok || bad "docs/merge-lane.md documents the vouch"
+
+# Batches: the vouch refuses an intermediate member; the callee declares the
+# input (default 1, opt-in), passes it and the state file, and keeps the state in the
+# Actions cache only when a check is declared; the driver checks the batch
+# before the action loop, and only off a strict base.
+eq no:batch-member-not-last "$( (source "$MOD"; lane_merged_result_vouch 2 enforce b t0 0 tr t1 tr) )" "a batch member ahead of the last cannot vouch"
+grep -q '^      merged-result-batch-max:' "$CALLEE" && ok || bad "callee declares merged-result-batch-max"
+batch_input="$(sed -n '/^      merged-result-batch-max:/,/^        type: string/p' "$CALLEE")"
+grep -q "default: '1'" <<<"$batch_input" && ok || bad "merged-result-batch-max defaults to 1 (opt-in)"
+grep -qF 'MERGED_RESULT_BATCH_MAX: ${{ inputs.merged-result-batch-max }}' "$CALLEE" && ok || bad "callee passes MERGED_RESULT_BATCH_MAX"
+grep -qF "MERGED_RESULT_STATE_FILE: \${{ inputs.merged-result-check != '' &&" "$CALLEE" && ok || bad "callee passes the state file only with a check declared"
+[ "$(grep -c "uses: actions/cache/\(restore\|save\)@[0-9a-f]\{40\} # v" "$CALLEE")" = 2 ] && ok || bad "the bisection state is restored and saved by pinned cache actions"
+[ "$(grep -c "if: .*inputs.merged-result-check != ''" "$CALLEE")" -ge 2 ] && ok || bad "the cache steps run only with a check declared"
+grep -qF "hashFiles('.merge-lane-state/merged-result-bisect') != ''" "$CALLEE" && ok || bad "the state is saved only when a file was left"
+grep -qF '    lane_merged_result_batch ${mrc_members[@]+"${mrc_members[@]}"}' <<<"$DRIVER_CODE" && ok || bad "the driver checks the batch"
+grep -qF '[ "$MERGED_RESULT_BATCH_MAX" -gt 1 ] && [ "$LANE_STRICT" = 0 ]' <<<"$DRIVER_CODE" && ok || bad "the batch runs only with a max above 1, off a strict base"
+order="$(code "$DRIVER" | grep -n -e '^    lane_merged_result_batch \${mrc_members' -e '^  PASS_ACTED=0$' | cut -d: -f1 | tr '\n' ' ')"
+read -r o1 o2 <<<"$order"
+if [ -n "${o2:-}" ] && [ "$o1" -lt "$o2" ]; then ok; else bad "the batch is checked before the first action (got lines '$order')"; fi
+grep -q '^### Checking a batch' "$DOC" && ok || bad "docs/merge-lane.md documents batches"
 
 if [ "$FAIL" -gt 0 ]; then
   echo "merge-lane-merged-result: $FAIL failed, $PASS passed"
