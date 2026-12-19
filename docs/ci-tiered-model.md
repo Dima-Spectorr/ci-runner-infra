@@ -264,7 +264,9 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
   covers its file. A file no selected test loaded counts every changed code
   line; a type-only TypeScript module counts none. An unreadable or missing
   report is `error`, never a pass. A `full` verdict runs no T1, so it is
-  `not-run`.
+  `not-run`; so is a custom `t1-command` that hands its selection to T2
+  unrun and writes `$CI_COVERAGE_DIR/deferred` saying why (an empty one is
+  `error`).
 - **What `tiered-ci.yml` does with them** — runs the `e2e` scope through
   `t1-e2e-command`, regenerates each in-play contract with its `command`, and
   enforces `diffCoverage` — is in [The reusable workflow](#the-reusable-workflow--tiered-ciyml).
