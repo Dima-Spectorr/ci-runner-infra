@@ -26,6 +26,10 @@ holds `ci-selection.json`, which is the selector's output unchanged:
 | `unmapped` | string[] | changed files no adapter could place (left to T2) |
 | `skipped_reason` | string | what T1 left to T2, in words |
 | `depth` | int | import hops used |
+| `closure` | bool | the unbounded walk (`--closure`) |
+| `impact` | object | what the db and contract adapters resolved (#1886), as listed in [ci-tiered-model.md § Impact selection](ci-tiered-model.md#impact-selection--db-contracts-routes-diffcoverage-1886): `db.objects` (`{table, column}`, `*` = the whole table), `db.references`, `db.unresolved`, `db.shared`, `db.whole_packages`, `contracts[].status` (`equal`, `ops`, `all`), `operations`, `consumers` |
+| `e2e` | object \| null | route scope: `mode` (`none`, `routes`, `smoke`, `full`), `routes`, `specs`, `grep`; `null` when the repository declares no `routes` |
+| `diff_coverage` | object | added by T1 when `diffCoverage` is declared: `status`, `uncovered`, `waived`, `expired_waivers` (same section) |
 
 What each verdict means for the run:
 
@@ -179,6 +183,15 @@ jobs:
 - Do not declare a workflow-level `concurrency` group named
   `selection-miss` in the caller. A caller holding the group its callee asks
   for fails the job in one second, with no log.
+- **Staged narrowing (#1886).** Set `narrowing: true` to let this job decide
+  the repository's T2 narrowing state (`narrowing-state-file`, default
+  `.github/ci-narrowing.json`; `clean-days` 30, `min-t3-runs` 20). It must then
+  run on every nightly, green or red: use `if: ${{ !cancelled() }}`, or a clean
+  month is never seen. Pass the merge App's `app-id` and `app-private-key`
+  secrets; the job's permissions stay as above. The state changes through a
+  pull request the App opens with its own token, because a `GITHUB_TOKEN`
+  push starts no CI. `tiered-ci.yml`
+  reads the file from the base branch ([staged narrowing](ci-tiered-model.md#the-reusable-workflow--tiered-ciyml)).
 
 ## 5. Closing the loop
 

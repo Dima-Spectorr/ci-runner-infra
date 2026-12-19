@@ -206,6 +206,9 @@ grep -q 'stub2.txt does not implement b' "$TMP/work/out" && ok || bad "the check
 FACTS='printf "%s %s %s %s\n" "$MERGED_RESULT_BASE" "$MERGED_RESULT_TIP" "$MERGED_RESULT_HEAD" "$MERGED_RESULT_PR"'
 run 2 "$PR_B" "$FACTS" >/dev/null
 eq "$BASE0 $TIP_AB $PR_B 2" "$(cat "$TMP/work/out")" "the command gets fork point, tip, head and number"
+run 2 "$PR_B" 'ls "$MERGED_RESULT_TOOLS" | tr "\n" " "' >/dev/null
+eq "lane-decision.sh merged-result-scoped.sh run-selection.py select-tests.py " "$(cat "$TMP/work/out")" \
+  "the lane's scoped-set tools reach the container (#1886)"
 run 2 "$PR_B" 'env | grep -c TOKEN || true' >/dev/null
 eq 0 "$(cat "$TMP/work/out")" "no token of any kind reaches the container's environment"
 # MERGED_RESULT_BASE is what a filter like turbo's `...[base]` diffs against:
@@ -296,14 +299,15 @@ run_block="$(code "$MOD" | sed -n '/^  env -u GH_TOKEN -u MERGED_RESULT_READ_TOK
 [ -n "$run_block" ] && ok || bad "the docker run block was not found — every check below would be vacuous"
 run_args="$(printf '%s\n' "$run_block" | tail -n +2)"
 envs="$(printf '%s\n' "$run_args" | grep -o -- '-e [A-Z_]*' | sort -u | tr '\n' ' ')"
-eq "-e CI -e HOME -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP " "$envs" \
+eq "-e CI -e HOME -e MERGED_RESULT_BASE -e MERGED_RESULT_HEAD -e MERGED_RESULT_PR -e MERGED_RESULT_TIP -e MERGED_RESULT_TOOLS " "$envs" \
   "the container is handed the MERGED_RESULT_* facts, CI and HOME, and nothing else"
+grep -qF -- 'local tools="$run/tools"' <<<"$MOD_CODE" && ok || bad "the scoped-set tools are copied inside the container's own directory, never a mount of the lane checkout"
 for bad_flag in 'TOKEN' '--env-file' 'docker.sock' '--privileged' '--network host' '--pid=' '--pid ' '-v /' '--ipc' '--userns'; do
   if grep -qF -- "$bad_flag" <<<"$run_args"; then bad "the container must not get '$bad_flag'"; else ok; fi
 done
 mounts="$(printf '%s\n' "$run_args" | grep -o -- '-v "[^"]*"' | tr '\n' ' ')"
-eq '-v "$run:$run" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
-  "mounted: the container's own directory, and the lane's object store READ-ONLY; never the lane's repository"
+eq '-v "$run:$run" -v "$tools:$tools:ro" -v "$work/repo/.git/objects:$work/repo/.git/objects:ro" ' "$mounts" \
+  "mounted: the container's own directory, the lane's tools and object store READ-ONLY; never the lane's repository"
 grep -qF -- '>"$work/out"' <<<"$run_args" && ok || bad "the output is written by the host, outside every mount"
 grep -qF -- '${alt_mounts[@]+"${alt_mounts[@]}"}' <<<"$run_args" && ok || bad "the git seed's alternates reach the container"
 grep -qF -- 'alt_mounts+=(-v "$p:$p:ro")' <<<"$MOD_CODE" && ok || bad "the git seed's alternates are mounted read-only, never read-write"

@@ -508,9 +508,11 @@ on:
           re-runs. Runs inside a container of `merged-result-image`, never in
           the lane's own process, and gets MERGED_RESULT_BASE (the fork point:
           diff against it for everything the candidate and the commits it is
-          behind touched), MERGED_RESULT_TIP, MERGED_RESULT_HEAD and
-          MERGED_RESULT_PR. Keep it to compile-level checks of what changed;
-          it runs inside the lane's lock. Empty (the default) turns it off and
+          behind touched), MERGED_RESULT_TIP, MERGED_RESULT_HEAD,
+          MERGED_RESULT_PR and MERGED_RESULT_TOOLS (a read-only copy of this
+          release's selector; `sh "$MERGED_RESULT_TOOLS/merged-result-scoped.sh"`
+          re-runs the tiered-CI scoped test set). Keep it to compile-level
+          checks or that scoped set; it runs inside the lane's lock. Empty (the default) turns it off and
           makes no extra read. See docs/merge-lane.md, "The merged-result check".
         required: false
         default: ''

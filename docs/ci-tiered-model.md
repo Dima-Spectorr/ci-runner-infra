@@ -109,6 +109,8 @@ of `--base` and `HEAD`, or a list), prints one JSON document:
 2. **The lane rule is evaluated first, verbatim.** `full`-lane paths (lockfiles,
    CI definitions, toolchain, Dockerfiles, migrations, `tsconfig*.json`,
    `turbo.json`) are `full`; a `none` diff is `none`; an empty diff is `full`.
+   The one exception is a path `db` declares: the db adapter answers for it
+   (below), and anything it cannot resolve is the owning package or `full`.
    `lane-decision.sh` must sit beside the selector (or be passed with
    `--lane-decision`).
 3. **A file no adapter can place widens, never vanishes.** A fixture or
@@ -163,10 +165,9 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   (`//go:build integration`). Without the tag `go list` does not see the
   package, so a change there is `full`. With it, the package is selected and
   T1 runs `go test -tags <tags>`. Names only: letters, digits, `_` and `.`.
-- **UI suites (Playwright and similar) are not selected.** A browser test
-  reaches the app over HTTP, not by import, so no graph links them. They stay
-  in T2, which runs after every green T1. To run one in T1 as well, name it in
-  `alwaysRun`.
+- **UI suites (Playwright and similar) are selected by route, not by import**
+  — only when the repository declares `routes` (below). Without it they stay
+  in T2, as before.
 - **Unknown keys are an error (`full`)**, because the likeliest unknown key is a
   typo of a widening one (`alwaysrun:`), and ignoring it would narrow silently.
 - The file is parsed with PyYAML when it is importable, otherwise with a strict
@@ -181,6 +182,84 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   selector and T1 run the pull request's own code; under
   `pull_request_target` that code would run with the base repository's token
   and secrets.
+
+### Impact selection — `db`, `contracts`, `routes`, `diffCoverage` (#1886)
+
+The import graph sees one edge kind. These four keys add the edges it cannot
+see, so a pull request runs every check its change reaches across DB, API and
+UI, and nothing else (claude-config `reference/ci-incremental.md` § Impact
+selection). Each is per framework, never per repository, and each **widens**
+on anything it cannot prove.
+
+```yaml
+db:
+  migrations: ["packages/db/migrations/**/*.sql"]   # raw SQL, parsed per statement
+  models: ["packages/db/src/schema/**"]             # Drizzle *Table(), Prisma model, SQLAlchemy
+  migrationTests: ["packages/db/**/migrate*.test.ts"]
+  securityTests: ["**/*-rls*.test.ts", "**/*tenant*.test.ts"]
+  shared: [audit_log]          # read by another repo, report or ETL
+  owner: packages/db           # the package run whole on anything unresolved
+contracts:
+  - name: api
+    snapshot: apps/api/openapi.json   # committed; OpenAPI is compared per operation
+    command: pnpm --filter @x/api openapi:emit   # T1 regenerates and diffs it
+    backend: ["apps/api/src/**", "packages/domain/**"]
+    consumers: ["apps/web/**"]
+    tests: ["apps/api/src/contract.test.ts"]
+routes:
+  - app: apps/web
+    framework: next-app        # next-app | next-pages | sveltekit | nuxt | remix | tanstack | map
+    e2e: ["e2e/**/*.spec.ts"]
+    shell: ["apps/web/src/auth/**", "apps/web/src/styles/global.css"]
+    # map: ["src/pages/Users.tsx=/admin/users"]   # framework: map only
+diffCoverage:                  # read by diff-coverage.py after T1's tests
+  waivers: ["apps/web/src/legacy/**|#123|2027-01-31"]   # <glob>|<issue>|<expiry>
+  # include / exclude / reports: optional globs (defaults: source files, minus
+  # tests, generated code, configs, declaration files, migrations)
+```
+
+| Key | The change | Selected | Widens to |
+|---|---|---|---|
+| `db` | a migration or model file | the files naming each touched **table and column**, case-insensitively (SQL text; the ORM identifier and field of every declared model, camelCase included; `SELECT *`, `.select()` and a column-less `INSERT` count as naming every column; `ADD COLUMN … NOT NULL` without a default, `SET NOT NULL` and `DROP DEFAULT` reach every writer; a foreign key reaches the referenced table), walked like any changed file; every `migrationTests`; the `securityTests` naming a touched table | `owner` (else the migration's package) whole for a dynamic statement (`DO`, a function body, a view, a type, `GRANT … ON ALL TABLES`), a deleted migration, a model line outside any table, or a `shared` table — plus every `securityTests` when anything is unresolved — and `full` when no package owns it |
+| `contracts` | anything whose runtime import closure reaches `backend` (a Go file by its path), or the snapshot | the `tests`; when the snapshot differs from the merge base, the consumer files naming a changed operation (its operationId, its whole path, or the literal prefix before its first `{param}`) | every consumer, and `@smoke`, when the snapshot is new, missing, not OpenAPI JSON/YAML (SDL, proto), changed outside the operations (security schemes, servers, base path), or holds a changed operation with no operationId and a path that starts with a parameter |
+| `routes` | a UI file (`.vue`, `.svelte`, `.mdx` and stylesheets included, even where the lane rule reads them as documents), or a consumer of a changed operation | the routes whose page or layout module reaches it (file-based routing; `map` only where routing is not), and the specs tagged `@route:<path>` with that exact path | `@smoke` (every app's `smokeTag`) on every route: the shell (root layout, `_app`, `root.tsx`, `__root.tsx`, `+layout` at the root, `app.vue`, `layouts/`, plus `shell`), a UI file no route reaches, a route without a spec, a changed code file whose closure has an entry point in no app and no contract `backend` (an undeclared service or script), or a Go change outside every `backend` |
+
+- **A migration leaves the `full` lane only when `db` declares it.** The
+  declared paths skip the lane rule and the db adapter answers for them;
+  undeclared, a schema path is `full` exactly as before. `lane-decision.sh`
+  itself is unchanged.
+- **The contract stop compares the COMMITTED snapshot** at the merge base and
+  on the head. A pull request that changes an operation's output without
+  committing the new snapshot is caught by the contract `tests` (always
+  selected when the backend is reached) and, when `command` is declared, by
+  T1 regenerating the snapshot and failing on any difference. The stop sees
+  shape, not values: behaviour tests must assert values.
+- **The record** gains `impact.db` (`objects`, `references`, `unresolved`,
+  `shared`, `whole_packages`), `impact.contracts[]` (`status`
+  `equal|ops|all`, `operations`, `consumers`) and `e2e` (`mode`
+  `none|routes|smoke|full`, `routes`, `specs`, `grep`) — `null` when `routes`
+  is not declared. E2E specs are never unit-test targets.
+- **`--closure` keeps the same stops**, so a narrowed T2 never crosses an
+  unchanged contract either.
+- **`e2e` is `full` on every `full` verdict, selector errors included**; it is
+  `null` only when the configuration was read and declares no `routes`.
+- **Changed-line coverage — `diff-coverage.py`.** With `diffCoverage`
+  declared, T1 runs the selection with `run-selection.py --coverage DIR` (each
+  runner writes lcov, Go a coverprofile, with the package's own thresholds
+  zeroed: a selection covers a slice by design), then `diff-coverage.py
+  --selection … --base … --coverage-dir DIR` adds `diff_coverage` to the
+  record: `status` (`pass`, `fail`, `error`, `off`, `not-run`), `uncovered`
+  (`{file, lines, why}` per file), `waived`, `expired_waivers`,
+  `checked_lines`, `covered_lines`. A changed line of real code that no
+  selected test executed fails T1 — a selection miss (widen) or a missing
+  test (the PR is not ready) — unless a waiver whose date has not passed
+  covers its file. A file no selected test loaded counts every changed code
+  line; a type-only TypeScript module counts none. An unreadable or missing
+  report is `error`, never a pass. A `full` verdict runs no T1, so it is
+  `not-run`.
+- **What `tiered-ci.yml` does with them** — runs the `e2e` scope through
+  `t1-e2e-command`, regenerates each in-play contract with its `command`, and
+  enforces `diffCoverage` — is in [The reusable workflow](#the-reusable-workflow--tiered-ciyml).
 
 ---
 
@@ -227,8 +306,8 @@ fail open to the whole package on any verdict but `targets`.
 | Job | Runs on | Does | Skipped when |
 |---|---|---|---|
 | `select` | `select-runs-on` (GitHub-hosted by default — no pool slot) | lane rule + `select-tests.py`; uploads `ci-selection.json` (artifact `ci-selection`, 30 days) | never |
-| `t1` | `runs-on` (pool) | `setup-command`, then lint of changed files (`t1-lint-command`), then the selected tests (`t1-command`, default `run-selection.py`) | verdict is `none` or `full` |
-| `t2` | `runs-on` (pool), one leg per `t2-matrix` entry | `setup-command`, then the repository's own command — **exactly what it runs today** | verdict `none`; T1 not green; a draft without `force-full` |
+| `t1` | `runs-on` (pool) | `setup-command`, then lint of changed files (`t1-lint-command`), then each reached contract's snapshot `command` (red when it leaves a diff), then the selected tests (`t1-command`, default `run-selection.py`, with coverage when `diffCoverage` is on), the changed-line coverage gate, and the browser specs the change reaches (`t1-e2e-command`) | verdict is `none` or `full` |
+| `t2` | `runs-on` (pool), one leg per `t2-matrix` entry | `setup-command`, then the repository's own command — **exactly what it runs today**; under a `closure` narrowing state, `t2-closure-command` over the closure record instead | verdict `none`; T1 not green; a draft without `force-full` |
 | `rollup` | `select-runs-on` | `scripts/ci/tiered-rollup.sh` — a skip is green only where the verdict expects it | never (`!cancelled()`) |
 
 - **T2 never starts on a red T1**, and a superseding push cancels a cheap T1
@@ -240,15 +319,33 @@ fail open to the whole package on any verdict but `targets`.
   `full`: there is no base to narrow against, so the run is T2.
 - **`force-full`** skips the selection and runs T2 — wire it to the
   repository's existing `workflow_dispatch` `force_full_ci` input.
-- `select` checks out `fetch-depth: 0` + `filter: blob:none`: only this
-  repository's selector reads the tree, through the filesystem. `t1` and `t2`
-  run the caller's commands and keep a full clone, because a partial clone's
-  lazy blob fetch failed on a pool for scripts that read blobs through git (#1800).
+- Every job keeps a full clone (`fetch-depth: 0`, no `filter: blob:none`). A
+  partial clone's lazy blob fetch failed on a pool for scripts that read blobs
+  through git (#1800), and `select` does that too: the impact adapters read the
+  base side of changed migrations, models and contract snapshots (#1886).
 - The scripts come from the commit the caller's `uses:` line pinned, resolved
   by the same step every reusable workflow here uses (#1555); an unresolvable
   pin fails the run, it never falls back to the default branch.
 - **No `concurrency:` in the callee** — a callee group cancels its caller. Keep
   the caller's `cancel-in-progress: true` keyed on the head ref.
+- **Impact inputs (#1886).** `t1-e2e-command` runs when the record's `e2e.mode`
+  is `routes` or `smoke`, with `CI_E2E_MODE`, `CI_E2E_GREP` (the `@route:` /
+  smoke tags to pass to `--grep`) and `CI_E2E_SPECS` set; unset, no browser
+  spec runs in T1. The outputs `e2e-mode` and `t2-mode` let a caller's own UI
+  job skip on `none` and run everything on `full`.
+- **Staged narrowing.** T2 starts package-level. `narrowing-state` (default
+  `.github/ci-narrowing.json`) is read from the **base** branch, never the pull
+  request, so a pull request cannot narrow its own T2. When it says
+  `{"t2": "closure"}` and the verdict is `targets`, `select` also writes
+  `ci-selection-t2.json` with `--closure` (the same db, contract and route
+  stops) and T2 runs `t2-closure-command` over it (`CI_SELECTION` points at
+  it; default `run-selection.py`). The state is written only by the nightly
+  ([`selection-miss.yml` with `narrowing: true`](ci-selection-record.md#4-the-caller-your-nightly)):
+  package → closure after `clean-days` (30) with no miss (a new
+  `ci-selection-miss` issue or a repeat-miss comment on one), none still open,
+  and at least `min-t3-runs` (20) finished T3 runs; any miss after the switch
+  reverts it to package. The change arrives as a pull request opened by the
+  merge App, so it goes through the repository's own CI and review.
 
 ### The caller
 
@@ -391,6 +488,7 @@ lane rule:
 ```
 
 The checkout needs the commit graph for the merge base:
-`fetch-depth: 0`. Add `filter: blob:none` only if every step in that job has
-run green on it
+`fetch-depth: 0`. Keep a full clone when `ci-select.yml` declares `db` or
+`contracts`: those adapters read base-side blobs through git (#1886). Otherwise
+add `filter: blob:none` only if every step in that job has run green on it
 ([#1800](https://github.com/Dima-Spectorr/ci-runner-infra/issues/1800)).
