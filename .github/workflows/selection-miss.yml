@@ -310,8 +310,11 @@ jobs:
           fi
           # One fixed branch carries the state change, so a decision that a
           # later nightly reverses never leaves a stale pull request to merge.
+          # Only a same-repository pull request a bot opened: a fork's branch can
+          # carry the same name, and the App must never retitle or close it.
           pending=$(gh pr list --repo "$GITHUB_REPOSITORY" --head ci-narrowing/state --state open \
-            --json number --jq '.[0].number // empty')
+            --json number,isCrossRepository,author \
+            --jq '[.[] | select(.isCrossRepository == false and .author.is_bot == true)][0].number // empty')
           echo "pending=$pending" >>"$GITHUB_OUTPUT"
           python3 .selection-miss/scripts/ci/narrowing-state.py --repo "$GITHUB_REPOSITORY" \
             --t3-workflow "$wf" --state-file .narrowing/current.json \
