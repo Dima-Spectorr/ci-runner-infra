@@ -4679,7 +4679,7 @@ lane_merged_result_out() {
 # ---------------------------------------------------------------------------
 lane_merged_result_batch() {
   local m members=() eligible state='' resume='' saved_tip='' lo=0 hi=0 hv='-' n step k res rc secs fork would
-  local spent work label i next deferred='' line
+  local spent work label i next deferred='' line hi_seen=1
   LANE_MRC_BATCH_QUEUE=() LANE_MRC_BATCH_TIP='' LANE_MRC_BATCH_PENDING=''
   LANE_MRC_BATCH_FACTS=()
   for m in "$@"; do
@@ -4698,7 +4698,12 @@ lane_merged_result_batch() {
         resume=''
         ;;
       *)
-        read -r saved_tip lo hi hv line <<<"$resume"
+        # The saved state is a HINT, never a proof (#1820 review): anyone who
+        # can write the Actions cache can shape it. Its green prefix is
+        # dropped (lo=0) and its red prefix only picks the next probe; the
+        # culprit is named only after THIS run's own check went red on it.
+        read -r saved_tip _ hi hv line <<<"$resume"
+        lo=0 hi_seen=''
         read -ra members <<<"${line//,/ }"
         ;;
     esac
@@ -4732,6 +4737,8 @@ lane_merged_result_batch() {
   label="[$(printf '#%s ' "${MRC_B_IN[@]%%:*}" | sed 's/ $//')]"
   while :; do
     step="$(lane_merged_result_batch_step "$n" "$lo" "$hi")"
+    # A red prefix taken from the saved hint is re-checked before it blames.
+    if [ "${step%%:*}" = culprit ] && [ -z "$hi_seen" ]; then step="check:${step#culprit:}"; fi
     case "$step" in merge:* | culprit:*) break ;; esac
     k="${step#check:}"
     spent=$(($(date -u +%s) - LANE_STARTED))
@@ -4756,7 +4763,7 @@ lane_merged_result_batch() {
       return 0
     fi
     if [ "$would" != merge ]; then
-      hv="$would"
+      hv="$would" hi_seen=1
       cp "$work/out" "$work/out.red" 2>/dev/null || true
     fi
     read -r lo hi <<<"$next"

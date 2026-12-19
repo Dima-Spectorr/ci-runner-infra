@@ -324,7 +324,8 @@ lane_merged_result_batch_step() {
 lane_merged_result_batch_apply() {
   local lo="$1" hi="$2" k="$3" v="$4"
   case "$v" in
-    merge) echo "$k $hi" ;;
+    # Green at or past the known red prefix: that red was a stale hint.
+    merge) if [ "$hi" -gt 0 ] && [ "$k" -ge "$hi" ]; then echo "$k 0"; else echo "$k $hi"; fi ;;
     update:behind*) echo "$lo $k" ;;
     *) echo stop ;;
   esac
