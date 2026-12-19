@@ -34,6 +34,13 @@
 #   that has not declared `diffCoverage` gets `off`, exit 0, and nothing else
 #   changes.
 #
+# DEFERRED
+#   A custom t1-command that hands the selection to T2 without running it
+#   (a selection over its own ceiling) writes <coverage-dir>/deferred holding
+#   why. That is `not-run` with the reason, exit 0, like a `full` verdict:
+#   nothing ran, so there is nothing to measure. An EMPTY `deferred` is
+#   `error` - a skip must say why.
+#
 # GENERIC: no repository, customer or cloud literal.
 # =============================================================================
 import datetime
@@ -367,6 +374,12 @@ def main(argv):
             res = {"status": "off"}
         elif rec.get("verdict") != "targets":
             res = {"status": "not-run", "reason": "verdict %s: T1 ran no selection" % rec.get("verdict")}
+        elif os.path.isfile(os.path.join(a.coverage_dir, "deferred")):
+            with open(os.path.join(a.coverage_dir, "deferred"), encoding="utf-8", errors="replace") as fh:
+                why = " ".join(fh.read().split())[:500]
+            if not why:
+                raise CovError("%s/deferred is empty: a T1 command that ran nothing must say why" % a.coverage_dir)
+            res = {"status": "not-run", "reason": "the T1 command deferred the selection: " + why}
         else:
             today = a.today or datetime.date.today().isoformat()
             tracked = set(git(root, "ls-files").splitlines())

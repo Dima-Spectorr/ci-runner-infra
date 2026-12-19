@@ -216,6 +216,19 @@ def cases(root, tmp):
     rc, res, out = run(root, os.path.join(tmp, "absent"), verdict="full")
     check("not-run: a full verdict ran no T1 selection to measure", rc == 0 and res["status"] == "not-run", res)
 
+    deferred = os.path.join(tmp, "deferred")
+    os.makedirs(deferred)
+    with open(os.path.join(deferred, "deferred"), "w", encoding="utf-8") as fh:
+        fh.write("520 test files selected, over T1's ceiling of 400\n")
+    rc, res, out = run(root, deferred)
+    check("not-run: a T1 command that deferred the selection says why, and is no error",
+          rc == 0 and res["status"] == "not-run" and "ceiling of 400" in res.get("reason", ""), res)
+    with open(os.path.join(deferred, "deferred"), "w", encoding="utf-8") as fh:
+        fh.write("  \n")
+    rc, res, out = run(root, deferred)
+    check("error: a `deferred` file with no reason is an error, never a skip",
+          rc == 1 and res["status"] == "error", res)
+
     # run-selection.py --coverage: the flags each runner needs, before the paths.
     sel = os.path.join(tmp, "rs.json")
     with open(sel, "w", encoding="utf-8") as fh:
