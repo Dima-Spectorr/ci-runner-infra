@@ -5,6 +5,7 @@
 #
 # USAGE
 #   python3 run-selection.py <ci-selection.json> [--root DIR] [--dry-run]
+#                            [--coverage DIR]
 #
 # One invocation per target, from the target's package directory:
 #
@@ -22,6 +23,12 @@
 # Every target runs even after one fails, so the first red run reports every
 # red target at once; the exit status is 1 if any failed. A verdict other than
 # `targets` runs nothing and exits 0 — the workflow does not call T1 then.
+#
+# --coverage DIR (changed-line coverage, #1886): each target also writes its
+# coverage to DIR/<n>/ (lcov; a coverprofile for go) beside a `package` file
+# naming its package, for diff-coverage.py. Thresholds a package declares are
+# zeroed for this run: a selection covers a slice of the package by design,
+# and the changed-line gate is the threshold that matters here.
 # =============================================================================
 import json
 import os
@@ -30,9 +37,27 @@ import subprocess
 import sys
 
 
-def commands(rec):
+def coverage_args(tool, out_dir):
+    d = os.path.abspath(out_dir)
+    if tool == "vitest":
+        return ["--coverage.enabled=true", "--coverage.reporter=lcov", "--coverage.reportsDirectory=" + d,
+                "--coverage.thresholds.lines=0", "--coverage.thresholds.functions=0",
+                "--coverage.thresholds.branches=0", "--coverage.thresholds.statements=0"]
+    if tool == "jest":
+        return ["--coverage", "--coverageReporters=lcov", "--coverageDirectory=" + d, "--coverageThreshold={}"]
+    if tool == "node-test":
+        return ["--experimental-test-coverage", "--test-reporter=spec", "--test-reporter-destination=stdout",
+                "--test-reporter=lcov", "--test-reporter-destination=" + os.path.join(d, "lcov.info")]
+    if tool == "pytest":
+        return ["--cov", "--cov-report=lcov:" + os.path.join(d, "lcov.info"), "--cov-fail-under=0"]
+    if tool == "go":
+        return ["-coverpkg=./...", "-coverprofile=" + os.path.join(d, "cover.out")]
+    return []
+
+
+def commands(rec, coverage=None):
     out = []
-    for t in rec.get("targets", []):
+    for n, t in enumerate(rec.get("targets", [])):
         tool, pkg, files = t.get("tool"), t.get("package") or ".", t.get("files") or []
         # The selector refuses these; a hand-edited record must not get past
         # here with an option dressed as a path (#1806).
@@ -54,7 +79,18 @@ def commands(rec):
             raise SystemExit(
                 "run-selection: target %r in package %r has no known runner; "
                 "pass t1-command to run it" % (tool, pkg))
-        out.append((pkg, cmd))
+        if coverage:
+            d = os.path.join(coverage, str(n))
+            extra = coverage_args(tool, d)
+            if tool == "node-test" and not files:
+                raise SystemExit("run-selection: --coverage needs files for node-test target %r "
+                                 "(npm test runs the package's own command)" % pkg)
+            # Options before the paths: `go test` and `node --test` read flags
+            # only ahead of their positional arguments.
+            cmd = cmd[:2] + extra + cmd[2:] if tool in ("go", "node-test") else cmd + extra
+            out.append((pkg, cmd, d))
+        else:
+            out.append((pkg, cmd, None))
     return out
 
 
@@ -64,6 +100,8 @@ def main(argv):
     ap.add_argument("selection")
     ap.add_argument("--root", default=".")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--coverage", default=None,
+                    help="write each target's coverage under this directory (diff-coverage.py)")
     a = ap.parse_args(argv)
     with open(a.selection, encoding="utf-8") as fh:
         rec = json.load(fh)
@@ -71,7 +109,11 @@ def main(argv):
         print("run-selection: verdict %s — nothing to run here" % rec.get("verdict"))
         return 0
     failed = []
-    for pkg, cmd in commands(rec):
+    for pkg, cmd, cov_dir in commands(rec, a.coverage):
+        if cov_dir and not a.dry_run:
+            os.makedirs(cov_dir, exist_ok=True)
+            with open(os.path.join(cov_dir, "package"), "w", encoding="utf-8") as fh:
+                fh.write(pkg + "\n")
         line = "(cd %s && %s)" % (shlex.quote(pkg), " ".join(shlex.quote(c) for c in cmd))
         print(line, flush=True)
         if a.dry_run:

@@ -483,7 +483,8 @@ IMPACT = {
     "packages/db/src/schema.ts": "import { pgTable, serial, integer, text } from 'drizzle-orm/pg-core';\n"
                                  "export const orders = pgTable('orders', {\n  id: serial('id'),\n"
                                  "  total: integer('total'),\n  note: text('note'),\n});\n"
-                                 "export const users = pgTable('users', {\n  id: serial('id'),\n  email: text('email'),\n});\n",
+                                 "export const users = pgTable('users', {\n  id: serial('id'),\n  email: text('email'),\n});\n"
+                                 "export const orderItems = pgTable('order_items', {\n  id: serial('id'),\n});\n",
     "packages/db/src/migrate.test.ts": "test('migrations apply', () => 1);\n",
     "packages/shared/package.json": '{"name": "@fx/shared", "devDependencies": {"vitest": "1"}}\n',
     "packages/shared/src/fmt.ts": "export const fmt = (n: number) => String(n);\n",
@@ -520,6 +521,15 @@ IMPACT = {
     "e2e/users.spec.ts": "test('users list @route:/users', () => 1);\n",
     "e2e/smoke.spec.ts": "test('boots @smoke', () => 1);\n",
     "tools/report.ts": "import { fmt } from '@fx/shared';\nconsole.log(fmt(1));\n",
+    "apps/web/app/docs/page.mdx": "# Docs\n",
+    "apps/web/app/stray.css": ".x { color: red; }\n",
+    "e2e/docs.spec.ts": "test('docs @route:/docs', () => 1);\n",
+    "packages/db/src/items.ts": "export const qItems = (db) => db.query.orderItems.findMany();\n",
+    "packages/db/src/items.test.ts": "import { qItems } from './items';\ntest('i', () => qItems);\n",
+    "apps/api/src/items.rls.test.ts": "test('tenant isolation on orderItems', () => 1);\n",
+    "svc/go.mod": "module example.invalid/svc\n\ngo 1.22\n",
+    "svc/h/h.go": "package h\n",
+    "go-stub.py": "import json, os\nprint(json.dumps({'ImportPath': 'example.invalid/svc/h', 'Dir': os.path.join(os.getcwd(), 'h'), 'Imports': []}))\n",
     ".github/ci-select.yml": IMPACT_CFG,
     ".github/no-db.yml": "version: 1\n",
     ".github/no-contract.yml": IMPACT_CFG.split("contracts:")[0] + "routes:" + IMPACT_CFG.split("routes:")[1],
@@ -532,7 +542,7 @@ def git(root, *args):
                           cwd=root, check=True, capture_output=True, text=True).stdout
 
 
-def scenario(root, mods, config=None, closure=False, deletes=()):
+def scenario(root, mods, config=None, closure=False, deletes=(), env=None):
     git(root, "checkout", "-q", "-B", "scenario", "base")
     write(root, mods)
     for d in deletes:
@@ -544,7 +554,8 @@ def scenario(root, mods, config=None, closure=False, deletes=()):
         args += ["--config", os.path.join(root, config)]
     if closure:
         args += ["--closure"]
-    p = subprocess.run(args, capture_output=True, text=True, check=False)
+    p = subprocess.run(args, capture_output=True, text=True, check=False,
+                       env=dict(os.environ, **(env or {})))
     if p.returncode != 0:
         raise AssertionError("selector exited %d: %s" % (p.returncode, p.stderr))
     return json.loads(p.stdout)
@@ -634,6 +645,31 @@ def impact_cases(root):
           rec["verdict"] == "targets" and W + "users/page.test.tsx" in selected(rec)
           and rec["e2e"]["mode"] == "smoke", rec)
 
+    rec = scenario(root, {"packages/db/migrations/0002_p.sql": "CREATE POLICY p ON order_items USING (true);\n"})
+    expect("db: a migration-only change reaches code naming the table by its unchanged ORM identifier",
+           rec, "targets", must=["packages/db/src/items.test.ts", A + "items.rls.test.ts"],
+           must_not=[A + "orders.rls.test.ts", A + "orders-note.test.ts"])
+
+    rec = scenario(root, {"packages/db/migrations/0002_g.sql": "GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon;\n"})
+    expect("db: an unresolved schema-wide statement runs every security test", rec, "targets",
+           must=[A + "orders.rls.test.ts", A + "users.rls.test.ts", A + "items.rls.test.ts"])
+
+    rec = scenario(root, {"packages/db/migrations/0002_d.sql": "ALTER TABLE orders ALTER COLUMN note DROP DEFAULT;\n"})
+    expect("db: DROP DEFAULT reaches every writer of the table", rec, "targets",
+           must=[A + "orders-total.test.ts", A + "orders-note.test.ts"])
+
+    sec_api = json.loads(OPENAPI_BASE)
+    sec_api["components"]["securitySchemes"] = {"bearer": {"type": "http", "scheme": "bearer"}}
+    rec = scenario(root, {"apps/api/openapi.json": json.dumps(sec_api, indent=1, sort_keys=True) + "\n"})
+    check("contract: a change outside every operation (security scheme) is every consumer, never equal",
+          rec["impact"]["contracts"][0]["status"] == "all" and rec["e2e"]["mode"] == "smoke", rec)
+
+    blind_api = json.loads(OPENAPI_BASE)
+    blind_api["paths"]["/{tenant}/stats"] = {"get": {"responses": {"200": {"description": "ok"}}}}
+    rec = scenario(root, {"apps/api/openapi.json": json.dumps(blind_api, indent=1, sort_keys=True) + "\n"})
+    check("contract: an operation with no operationId and a leading parameter cannot be looked for: every consumer",
+          rec["impact"]["contracts"][0]["status"] == "all" and W + "users/page.test.tsx" in selected(rec), rec)
+
     rec = scenario(root, {A + "handler.ts": IMPACT[A + "handler.ts"] + "// x\n"}, config=".github/no-contract.yml")
     e2e_is("contract: a backend with no declared contract has unknown HTTP reach: @smoke", rec, "smoke")
 
@@ -670,6 +706,24 @@ def impact_cases(root):
                    deletes=["tools/report.ts"])
     e2e_is("routes: without the undeclared entry point the library reaches /orders only", rec, "routes",
            routes=["/orders"])
+    rec = scenario(root, {W + "docs/page.mdx": "# Docs v2\n"})
+    e2e_is("routes: a page no import graph reads (.mdx) is still its route's root", rec, "routes",
+           routes=["/docs"], specs=["e2e/docs.spec.ts"])
+    rec = scenario(root, {W + "stray.css": ".x { color: blue; }\n"})
+    e2e_is("routes: a stylesheet nothing imports widens to @smoke, never none", rec, "smoke")
+
+    go_env = {"SELECT_TESTS_GO_CMD": json.dumps([sys.executable, os.path.join(root, "go-stub.py")])}
+    rec = scenario(root, {"svc/h/h.go": "package h\n\nfunc H() {}\n"}, env=go_env)
+    e2e_is("routes: a Go change in no contract backend has unknown HTTP reach: @smoke", rec, "smoke")
+
+    rec = scenario(root, {"pnpm-lock.yaml": "lockfileVersion: 9\n"})
+    e2e_is("routes: a full verdict is the full E2E run", rec, "full")
+    rec = scenario(root, {W + "orders/page.tsx": IMPACT[W + "orders/page.tsx"] + "// x\n"}, config=".github/no-db.yml")
+    check("routes: without a routes declaration the record has no e2e scope", rec["e2e"] is None, rec)
+    rec = scenario(root, {"packages/db/migrations/0002_note.sql": "ALTER TABLE orders ADD COLUMN x int;\n"},
+                   config=".github/bad-db.yml")
+    e2e_is("routes: a selector error is the full E2E run, never 'no routes declared'", rec, "full")
+
     rec = scenario(root, {W + "orders/page.tsx": IMPACT[W + "orders/page.tsx"] + "// tweak\n"}, closure=True)
     e2e_is("routes: --closure keeps the same stops", rec, "routes", routes=["/orders"])
     git(root, "checkout", "-q", "base")

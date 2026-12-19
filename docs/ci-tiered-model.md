@@ -212,15 +212,17 @@ routes:
     e2e: ["e2e/**/*.spec.ts"]
     shell: ["apps/web/src/auth/**", "apps/web/src/styles/global.css"]
     # map: ["src/pages/Users.tsx=/admin/users"]   # framework: map only
-diffCoverage:                  # read by diff-coverage.py in T1
-  waivers: ["apps/web/src/legacy/**|#123|2027-01-31"]
+diffCoverage:                  # read by diff-coverage.py after T1's tests
+  waivers: ["apps/web/src/legacy/**|#123|2027-01-31"]   # <glob>|<issue>|<expiry>
+  # include / exclude / reports: optional globs (defaults: source files, minus
+  # tests, generated code, configs, declaration files, migrations)
 ```
 
 | Key | The change | Selected | Widens to |
 |---|---|---|---|
-| `db` | a migration or model file | the files naming each touched **table and column** (SQL text, ORM identifier and field; `SELECT *`, `.select()` and a column-less `INSERT` count as naming every column; `ADD COLUMN … NOT NULL` without a default reaches every writer), walked like any changed file; every `migrationTests`; the `securityTests` naming a touched table | `owner` (else the migration's package) whole for a dynamic statement (`DO`, a function body, a view, a type), a deleted migration, a model line outside any table, or a `shared` table — and `full` when no package owns it |
-| `contracts` | anything whose runtime import closure reaches `backend`, or the snapshot | the `tests`; when the snapshot differs from the merge base, the consumer files naming a changed operation (operationId, or its path with every `{param}` matched) | every consumer, and `@smoke`, when the snapshot is new, missing, or not OpenAPI JSON/YAML (SDL, proto) |
-| `routes` | a UI file, or a consumer of a changed operation | the routes whose page or layout module reaches it (file-based routing; `map` only where routing is not), and the specs tagged `@route:<path>` with that exact path | `@smoke` on every route: the shell (root layout, `_app`, `root.tsx`, `__root.tsx`, `+layout` at the root, `app.vue`, `layouts/`, plus `shell`), a UI file no route reaches, a route without a spec, or a changed code file whose closure has an entry point in no app and no contract `backend` (an undeclared service or script) |
+| `db` | a migration or model file | the files naming each touched **table and column**, case-insensitively (SQL text; the ORM identifier and field of every declared model, camelCase included; `SELECT *`, `.select()` and a column-less `INSERT` count as naming every column; `ADD COLUMN … NOT NULL` without a default, `SET NOT NULL` and `DROP DEFAULT` reach every writer; a foreign key reaches the referenced table), walked like any changed file; every `migrationTests`; the `securityTests` naming a touched table | `owner` (else the migration's package) whole for a dynamic statement (`DO`, a function body, a view, a type, `GRANT … ON ALL TABLES`), a deleted migration, a model line outside any table, or a `shared` table — plus every `securityTests` when anything is unresolved — and `full` when no package owns it |
+| `contracts` | anything whose runtime import closure reaches `backend` (a Go file by its path), or the snapshot | the `tests`; when the snapshot differs from the merge base, the consumer files naming a changed operation (its operationId, its whole path, or the literal prefix before its first `{param}`) | every consumer, and `@smoke`, when the snapshot is new, missing, not OpenAPI JSON/YAML (SDL, proto), changed outside the operations (security schemes, servers, base path), or holds a changed operation with no operationId and a path that starts with a parameter |
+| `routes` | a UI file (`.vue`, `.svelte`, `.mdx` and stylesheets included, even where the lane rule reads them as documents), or a consumer of a changed operation | the routes whose page or layout module reaches it (file-based routing; `map` only where routing is not), and the specs tagged `@route:<path>` with that exact path | `@smoke` (every app's `smokeTag`) on every route: the shell (root layout, `_app`, `root.tsx`, `__root.tsx`, `+layout` at the root, `app.vue`, `layouts/`, plus `shell`), a UI file no route reaches, a route without a spec, a changed code file whose closure has an entry point in no app and no contract `backend` (an undeclared service or script), or a Go change outside every `backend` |
 
 - **A migration leaves the `full` lane only when `db` declares it.** The
   declared paths skip the lane rule and the db adapter answers for them;
@@ -239,6 +241,25 @@ diffCoverage:                  # read by diff-coverage.py in T1
   is not declared. E2E specs are never unit-test targets.
 - **`--closure` keeps the same stops**, so a narrowed T2 never crosses an
   unchanged contract either.
+- **`e2e` is `full` on every `full` verdict, selector errors included**; it is
+  `null` only when the configuration was read and declares no `routes`.
+- **Changed-line coverage — `diff-coverage.py`.** With `diffCoverage`
+  declared, T1 runs the selection with `run-selection.py --coverage DIR` (each
+  runner writes lcov, Go a coverprofile, with the package's own thresholds
+  zeroed: a selection covers a slice by design), then `diff-coverage.py
+  --selection … --base … --coverage-dir DIR` adds `diff_coverage` to the
+  record: `status` (`pass`, `fail`, `error`, `off`, `not-run`), `uncovered`
+  (`{file, lines, why}` per file), `waived`, `expired_waivers`,
+  `checked_lines`, `covered_lines`. A changed line of real code that no
+  selected test executed fails T1 — a selection miss (widen) or a missing
+  test (the PR is not ready) — unless a waiver whose date has not passed
+  covers its file. A file no selected test loaded counts every changed code
+  line; a type-only TypeScript module counts none. An unreadable or missing
+  report is `error`, never a pass. A `full` verdict runs no T1, so it is
+  `not-run`.
+- **What `tiered-ci.yml` does with them** — runs the `e2e` scope through
+  `t1-e2e-command`, regenerates each in-play contract with its `command`, and
+  enforces `diffCoverage` — is in [The reusable workflow](#the-reusable-workflow--tiered-ciyml).
 
 ---
 

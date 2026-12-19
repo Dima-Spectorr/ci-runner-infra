@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# Self-test for diff-coverage.py (#1886) and run-selection.py --coverage.
+#
+# The dangerous direction is a PASS on a changed line nothing executed. So
+# every case that must pass is paired with the near-identical case that must
+# fail, and every unreadable input must come out `error` (exit 1), never `pass`.
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "diff-coverage.py")
+RUNSEL = os.path.join(HERE, "run-selection.py")
+PASS = FAIL = 0
+
+CFG = """version: 1
+diffCoverage:
+  waivers: ['apps/web/src/legacy/**|#77|2099-01-01', 'apps/web/src/old/**|#78|2000-01-01']
+routes:
+  - app: apps/web
+    framework: next-app
+    e2e: ['e2e/**']
+"""
+BASE = {
+    ".github/ci-select.yml": CFG,
+    ".github/off.yml": "version: 1\n",
+    "package.json": '{"name": "fx"}\n',
+    "apps/web/package.json": '{"name": "@fx/web", "devDependencies": {"vitest": "1"}}\n',
+    "apps/web/src/button.tsx": "export function Button() {\n  return 1;\n}\n",
+    "apps/web/src/types.ts": "export interface A { n: number }\n",
+    "apps/web/src/legacy/old.ts": "export const x = 1;\n",
+    "apps/web/src/old/older.ts": "export const y = 1;\n",
+    "apps/web/vite.config.ts": "export default {};\n",
+    "apps/web/src/button.test.tsx": "test('b', () => 1);\n",
+    "svc/go.mod": "module example.invalid/svc\n",
+    "svc/h.go": "package svc\n\nfunc H() int {\n\treturn 1\n}\n",
+}
+HEAD = {
+    "apps/web/src/button.tsx": "export function Button() {\n  const label = 'go';\n  // a comment\n  return label;\n}\n",
+    "apps/web/src/types.ts": "export interface A { n: number }\nexport type B = {\n  s: string;\n} | null;\nimport type { X } from './x';\n",
+    "apps/web/src/legacy/old.ts": "export const x = 2;\n",
+    "apps/web/src/old/older.ts": "export const y = 2;\n",
+    "apps/web/vite.config.ts": "export default { a: 1 };\n",
+    "apps/web/src/button.test.tsx": "test('b', () => 2);\n",
+    "svc/h.go": "package svc\n\nfunc H() int {\n\treturn 2\n}\n",
+}
+
+
+def write(root, files):
+    for rel, body in files.items():
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+
+
+def git(root, *args):
+    subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t"] + list(args),
+                   cwd=root, check=True, capture_output=True)
+
+
+def check(desc, cond, detail=None):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+    else:
+        FAIL += 1
+        print("FAIL: %s" % desc)
+        if detail is not None:
+            print("  " + json.dumps(detail)[:1500])
+
+
+def lcov(path, entries):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for sf, das in entries.items():
+            fh.write("TN:\nSF:%s\n" % sf)
+            for ln, h in das.items():
+                fh.write("DA:%d,%d\n" % (ln, h))
+            fh.write("end_of_record\n")
+
+
+def run(root, cov, verdict="targets", config=None, today="2026-12-19"):
+    sel = os.path.join(root, "..", "sel.json")
+    with open(sel, "w", encoding="utf-8") as fh:
+        json.dump({"schema": 1, "verdict": verdict, "targets": []}, fh)
+    args = [sys.executable, TOOL, "--selection", sel, "--base", "base", "--coverage-dir", cov,
+            "--root", root, "--today", today, "--output", sel]
+    if config:
+        args += ["--config", os.path.join(root, config)]
+    p = subprocess.run(args, capture_output=True, text=True, check=False)
+    with open(sel, encoding="utf-8") as fh:
+        return p.returncode, json.load(fh)["diff_coverage"], p.stdout + p.stderr
+
+
+def files_of(res, key):
+    return [e["file"] for e in res.get(key, [])]
+
+
+def cases(root, tmp):
+    git(root, "init", "-q")
+    write(root, BASE)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "base")
+    git(root, "tag", "base")
+    write(root, HEAD)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "head")
+
+    good = {"apps/web/src/legacy/old.ts": {1: 0}, "apps/web/src/old/older.ts": {1: 1}}
+
+    def cov_dir(name, button, extra=None, go=None):
+        d = os.path.join(tmp, name)
+        shutil.rmtree(d, ignore_errors=True)
+        entries = dict(good)
+        if button is not None:
+            # package-relative, as vitest writes it, with the `package` file beside it
+            entries["src/button.tsx"] = button
+            del entries["apps/web/src/legacy/old.ts"]
+            del entries["apps/web/src/old/older.ts"]
+        lcov(os.path.join(d, "0", "lcov.info"), {k: v for k, v in entries.items() if k.startswith("src/")})
+        with open(os.path.join(d, "0", "package"), "w", encoding="utf-8") as fh:
+            fh.write("apps/web\n")
+        lcov(os.path.join(d, "1", "lcov.info"), dict({os.path.join(root, k): v for k, v in good.items()}, **(extra or {})))
+        if go is not None:
+            os.makedirs(os.path.join(d, "2"))
+            with open(os.path.join(d, "2", "cover.out"), "w", encoding="utf-8") as fh:
+                fh.write("mode: set\nexample.invalid/svc/h.go:3.14,5.2 1 %d\n" % go)
+        return d
+
+    rc, res, out = run(root, cov_dir("ok", {1: 1, 2: 1, 4: 1}, go=1))
+    check("pass: every changed executable line ran (lcov package-relative + absolute, Go profile)",
+          rc == 0 and res["status"] == "pass" and res["uncovered"] == [], res)
+    check("pass: the type-only module and the config file are not real code",
+          "apps/web/src/types.ts" in [s["file"] for s in res["skipped"]]
+          and "apps/web/vite.config.ts" in [s["file"] for s in res["skipped"]]
+          and "apps/web/src/button.test.tsx" in [s["file"] for s in res["skipped"]], res)
+    check("pass: an active waiver holds a never-executed line, and says which issue",
+          files_of(res, "waived") == ["apps/web/src/legacy/old.ts"]
+          and res["waived"][0]["waiver"]["issue"] == "#77", res)
+
+    rc, res, out = run(root, cov_dir("zero", {1: 1, 2: 0, 4: 1}, go=1))
+    check("fail: an instrumented changed line with zero hits fails and is listed by line",
+          rc == 1 and res["status"] == "fail" and res["uncovered"][0]["file"] == "apps/web/src/button.tsx"
+          and res["uncovered"][0]["lines"] == ["2"], res)
+
+    rc, res, out = run(root, cov_dir("go0", {1: 1, 2: 1, 4: 1}, go=0))
+    check("fail: a Go statement block no test executed fails", rc == 1 and "svc/h.go" in files_of(res, "uncovered"), res)
+
+    rc, res, out = run(root, cov_dir("unloaded", None, go=1))
+    unc = {e["file"]: e for e in res.get("uncovered", [])}
+    check("fail: a changed file no selected test loaded fails on its code lines, not its comment",
+          rc == 1 and unc.get("apps/web/src/button.tsx", {}).get("lines") == ["2", "4"], res)
+
+    rc, res, out = run(root, cov_dir("ok2", {1: 1, 2: 1, 4: 1}, go=1), today="2099-06-01")
+    check("fail: an expired waiver is reported and no longer applied",
+          rc == 1 and "apps/web/src/legacy/old.ts" in files_of(res, "uncovered")
+          and any("#77" in w for w in res["expired_waivers"]), res)
+
+    rc, res, out = run(root, os.path.join(tmp, "absent"))
+    check("error: no coverage directory is an error, never a pass", rc == 1 and res["status"] == "error", res)
+
+    os.makedirs(os.path.join(tmp, "empty", "0"))
+    rc, res, out = run(root, os.path.join(tmp, "empty"))
+    check("error: a coverage directory holding no report is an error", rc == 1 and res["status"] == "error", res)
+
+    bad = os.path.join(tmp, "bad")
+    os.makedirs(os.path.join(bad, "0"), exist_ok=True)
+    with open(os.path.join(bad, "0", "lcov.info"), "w", encoding="utf-8") as fh:
+        fh.write("garbage\n")
+    rc, res, out = run(root, bad)
+    check("error: a report that is not lcov is an error", rc == 1 and res["status"] == "error", res)
+
+    rc, res, out = run(root, os.path.join(tmp, "absent"), config=".github/off.yml")
+    check("off: a repository without diffCoverage is unchanged", rc == 0 and res["status"] == "off", res)
+
+    rc, res, out = run(root, os.path.join(tmp, "absent"), verdict="full")
+    check("not-run: a full verdict ran no T1 selection to measure", rc == 0 and res["status"] == "not-run", res)
+
+    # run-selection.py --coverage: the flags each runner needs, before the paths.
+    sel = os.path.join(tmp, "rs.json")
+    with open(sel, "w", encoding="utf-8") as fh:
+        json.dump({"verdict": "targets", "targets": [
+            {"tool": "vitest", "package": "apps/web", "files": ["src/a.test.ts"]},
+            {"tool": "go", "package": "svc", "files": ["./pkg"]},
+            {"tool": "pytest", "package": ".", "files": ["tests/test_a.py"]}]}, fh)
+    p = subprocess.run([sys.executable, RUNSEL, sel, "--dry-run", "--coverage", os.path.join(tmp, "c")],
+                       capture_output=True, text=True, check=False)
+    lines = p.stdout.splitlines()
+    check("run-selection: vitest writes lcov and zeroes the package thresholds",
+          p.returncode == 0 and "--coverage.reporter=lcov" in lines[0] and "--coverage.thresholds.lines=0" in lines[0], lines)
+    check("run-selection: go gets -coverprofile ahead of its package paths",
+          "-coverprofile=" in lines[1] and lines[1].index("-coverprofile=") < lines[1].index("./pkg"), lines)
+    check("run-selection: pytest writes lcov", "--cov-report=lcov:" in lines[2], lines)
+    p = subprocess.run([sys.executable, RUNSEL, sel, "--dry-run"], capture_output=True, text=True, check=False)
+    check("run-selection: without --coverage nothing changes", "coverage" not in p.stdout, p.stdout)
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="diff-coverage-")
+    try:
+        root = os.path.join(tmp, "repo")
+        os.makedirs(root)
+        cases(root, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("diff-coverage self-test: %d passed, %d failed" % (PASS, FAIL))
+    if PASS == 0:
+        print("FAIL: no assertion ran")
+        return 1
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

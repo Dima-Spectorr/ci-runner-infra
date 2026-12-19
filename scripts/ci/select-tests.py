@@ -1188,6 +1188,9 @@ def alter_actions(table, actions):
         m = re.match(r"(?:drop|alter)\s+(?:column\s+)?(?:if\s+exists\s+)?(%s)" % _SQL_IDENT, a, re.I)
         if m and m.group(1).lower() not in ("constraint",):
             out.add((table, sql_name(m.group(1))))
+            # SET NOT NULL / DROP DEFAULT break every INSERT that omits it.
+            if re.search(r"\bset\s+not\s+null\b|\bdrop\s+default\b", a, re.I):
+                out.add((table, "*"))
             continue
         m = re.match(r"rename\s+(?:column\s+)?(%s)\s+to\s+(%s)$" % (_SQL_IDENT, _SQL_IDENT), a, re.I)
         if m and m.group(1).lower() not in ("constraint",):
@@ -1208,6 +1211,7 @@ def alter_actions(table, actions):
         if m:
             cols = _paren_idents(m.group(1))
             out.update({(table, c) for c in cols} if cols else {(table, "*")})
+            out.add((sql_name(m.group(2)), "*"))   # deletes on the referenced table now fail
             continue
         if re.match(r"(add\s+(constraint\s|check\b|exclude\b)|drop\s+constraint\b|validate\s+constraint\b|"
                     r"rename\s+constraint\b|(enable|disable|force|no\s+force)\s+row\s+level\s+security\b|"
@@ -1381,6 +1385,16 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
     # reads every column (`SELECT *`, `.select()`, an INSERT without a list).
     orm_tables = {}
     orm_cols = {}
+    # The ORM identifiers of every declared model, not only the changed lines:
+    # a migration-only change on `order_items` reaches code that says
+    # `orderItems` through an unchanged model.
+    for mf in files:
+        if matches_any(mf, db.get("models") or []):
+            for _, _, table, orm, cols in model_spans(read_text(root, mf)):
+                orm_names.add((table, orm))
+                for col in cols.values():
+                    if col:
+                        orm_names.add(((table, col[0]), col[1]))
     for key, name in orm_names:
         if isinstance(key, tuple):
             orm_cols.setdefault(key, set()).add(name)
@@ -1389,18 +1403,23 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
     db_globs = db["migrations"] + (db.get("models") or [])
     candidates = [f for f in files if f.endswith(LINT_EXTS + (".sql",)) and not matches_any(f, db_globs)]
     refs = set()
-    word = lambda w: re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(w))
+    def word(w):
+        # SQL identifiers are case-insensitive; a wider match only widens.
+        return re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(w), re.I)
+
+    def camel(n):
+        return re.sub(r"_(\w)", lambda m: m.group(1).upper(), n)
     by_table = {}
     for t, col in objs:
         by_table.setdefault(t, set()).add(col)
     for t, cols in by_table.items():
-        t_res = [word(t)] + [word(n) for n in orm_tables.get(t, ())]
+        t_res = [word(t), word(camel(t))] + [word(n) for n in orm_tables.get(t, ())]
         col_res = []
         for col in cols - {"*"}:
             col_res.append(word(col))
             col_res += [word(n) for n in orm_cols.get((t, col), ())]
             if "_" in col:
-                col_res.append(word(re.sub(r"_(\w)", lambda m: m.group(1).upper(), col)))
+                col_res.append(word(camel(col)))
         whole = "*" in cols or t in out["shared"]
         for f in candidates:
             text = read_text(root, f)
@@ -1412,7 +1431,13 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
     if objs or out["unresolved"]:
         out["migration_tests"] = sorted(f for f in files if matches_any(f, db.get("migrationTests") or []))
     sec = [f for f in files if matches_any(f, db.get("securityTests") or [])]
-    out["security_tests"] = sorted(f for f in sec if any(word(t).search(read_text(root, f)) for t in tables))
+    if out["unresolved"]:
+        # A statement nothing resolved may be schema-wide (GRANT ... ON ALL
+        # TABLES, a policy function): every tenant/RLS/authorization test.
+        out["security_tests"] = sorted(sec)
+    else:
+        out["security_tests"] = sorted(f for f in sec if any(
+            word(n).search(read_text(root, f)) for t in tables for n in {t, camel(t)} | orm_tables.get(t, set())))
     return out
 
 
@@ -1479,6 +1504,21 @@ def openapi_ops(doc):
     return ops
 
 
+def outside_ops(doc):
+    """Everything an operation's signature does not fold in, minus prose."""
+    if not isinstance(doc, dict):
+        return doc
+    rest = {k: v for k, v in doc.items() if k not in ("paths", "info", "tags", "externalDocs")}
+    comps = dict(rest.get("components") or {})
+    comps.pop("schemas", None)
+    comps.pop("parameters", None)
+    comps.pop("responses", None)
+    comps.pop("requestBodies", None)
+    rest["components"] = comps
+    rest.pop("definitions", None)
+    return rest
+
+
 def contract_change(root, contract, base_rev):
     """-> ("equal"|"ops"|"all", [ {method, path, operationId} ], reason)."""
     snap = contract["snapshot"]
@@ -1492,9 +1532,13 @@ def contract_change(root, contract, base_rev):
     if head == base:
         return "equal", [], "snapshot %s unchanged" % snap
     try:
-        a, b = openapi_ops(load_doc(base, snap)), openapi_ops(load_doc(head, snap))
+        da, db_ = load_doc(base, snap), load_doc(head, snap)
+        a, b = openapi_ops(da), openapi_ops(db_)
     except Exception as exc:  # SDL, proto, or an unreadable document: every consumer
         return "all", [], "snapshot %s changed and cannot be compared per operation (%s)" % (snap, exc)
+    if json.dumps(outside_ops(da), sort_keys=True) != json.dumps(outside_ops(db_), sort_keys=True):
+        # security schemes, servers, basePath, consumes...: every operation
+        return "all", [], "snapshot %s changed outside the operations (security, servers, base path)" % snap
     changed = []
     for key in sorted(set(a) | set(b)):
         if a.get(key, (None, None))[1] != b.get(key, (None, None))[1]:
@@ -1506,27 +1550,37 @@ def contract_change(root, contract, base_rev):
 
 
 def op_consumers(root, files, contract, ops):
-    """Consumer files naming a changed operation: its operationId as a word, or
-    its path with every `{param}` matched by anything a client interpolates."""
-    pats = []
+    """-> (consumer files naming a changed operation, operations nothing could
+    look for). An operation is named by its operationId as a word, or by its
+    path: the whole path when it has no parameter, else the literal prefix
+    before the first one (a client concatenates the rest). An operation with
+    neither - no operationId and a path that starts with a parameter - cannot
+    be found, and the caller widens to every consumer."""
+    per_op, blind = [], []
     for op in ops:
+        pats = []
         if op.get("operationId"):
             pats.append(re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(op["operationId"])))
         pieces = re.split(r"\{[^}]*\}", op["path"])
-        if len(pieces[0].strip("/")) >= 2 or len(pieces) == 1 and len(op["path"]) > 1:
-            pats.append(re.compile(r"[^'\"`\s]*".join(re.escape(p) for p in pieces)
-                                   + r"(?=['\"`?/\s]|$)"))
+        if len(pieces) == 1 and len(op["path"].strip("/")) >= 2:
+            pats.append(re.compile(re.escape(op["path"]) + r"(?=['\"`?/\s]|$)"))
+        elif len(pieces) > 1 and len(pieces[0].strip("/")) >= 2:
+            pats.append(re.compile(re.escape(pieces[0])))
+        if not pats:
+            blind.append("%s %s" % (op["method"], op["path"]))
+        per_op.append(pats)
     out = []
     for f in files:
         if matches_any(f, contract["consumers"]) and f.endswith(TS_EXTS + PY_EXTS + GO_EXTS + (".vue", ".svelte")):
             text = read_text(root, f)
-            if any(p.search(text) for p in pats):
+            if any(p.search(text) for pats in per_op for p in pats):
                 out.append(f)
-    return out
+    return out, blind
 
 
 # --- Routes ---------------------------------------------------------------------
 PAGE_EXTS = TS_EXTS + (".vue", ".svelte", ".mdx")
+UI_ASSET_EXTS = (".css", ".scss", ".sass", ".less", ".html")
 
 
 def _seg(s, fw):
@@ -1693,10 +1747,10 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test):
                 smoke.append("route %s has no @route:%s spec" % (r, r))
             else:
                 specs |= got
-    smoke_tag = per_app[0][5] if per_app else "@smoke"
     if smoke:
+        tags = sorted({x[5] for x in per_app}) or ["@smoke"]
         return {"mode": "smoke", "routes": sorted(all_routes), "specs": sorted(specs),
-                "grep": re.escape(smoke_tag), "reason": "; ".join(smoke[:5])}
+                "grep": "|".join(re.escape(t) for t in tags), "reason": "; ".join(smoke[:5])}
     if not routes and not specs:
         return {"mode": "none", "routes": [], "specs": [], "grep": None,
                 "reason": "no UI file is reached and no API operation a page calls changed"}
@@ -1751,6 +1805,18 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         lane, why = "partial", "migration/model files only"
     else:
         lane, why = lane_verdict(lane_script, changed, root)
+    if lane == "none" and config.get("routes"):
+        # The lane rule reads `.mdx` / `.html` as documentation; under a
+        # declared app whose routing makes it a page, layout or shell it is UI.
+        for r in config["routes"]:
+            app = r["app"].strip("/")
+            ui = [c for c in rest if c.startswith(app + "/")]
+            if ui:
+                pages, layouts, shell = derive_routes(app, r["framework"], ui, r.get("map") or [])
+                hit = sorted(set(pages) | set(layouts) | shell | {c for c in ui if matches_any(c, r.get("shell") or [])})
+                if hit:
+                    lane, why = "partial", "%s is a route file of %s" % (hit[0], app)
+                    break
     if lane == "none":
         rec.update(verdict="none", reason="lane none: " + why,
                    skipped_reason="no path in the diff is code")
@@ -1859,8 +1925,9 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
     contracts = config.get("contracts") or []
     backend_globs = [g for k in contracts for g in k["backend"]]
     impact["contracts"] = []
+    go_code = [g for g in go_changed if g.endswith(".go") and not g.endswith("_test.go")]
     for k in contracts:
-        in_play = [n for n in far if matches_any(n, k["backend"]) and not is_test(n)]
+        in_play = [n for n in list(far) + go_code if matches_any(n, k["backend"]) and not is_test(n)]
         snap_changed = k["snapshot"] in changed
         if not in_play and not snap_changed:
             continue
@@ -1869,8 +1936,12 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                  "operations": ops, "reason": why, "consumers": []}
         forced |= {f for f in files if matches_any(f, k.get("tests") or [])}
         if status == "ops":
-            entry["consumers"] = op_consumers(root, files, k, ops)
-        elif status == "all":
+            entry["consumers"], blind = op_consumers(root, files, k, ops)
+            if blind:
+                status = entry["status"] = "all"
+                why = entry["reason"] = "%s; no operationId or path literal to find a consumer of %s" % (
+                    why, ", ".join(blind[:3]))
+        if status == "all":
             entry["consumers"] = [f for f in files if matches_any(f, k["consumers"])
                                   and f.endswith(TS_EXTS + PY_EXTS + GO_EXTS + (".vue", ".svelte"))]
             e2e_unknown.append("contract %s: %s" % (entry["name"], why))
@@ -1914,6 +1985,17 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                                            or any(not is_test(j) for j, _ in imps.get(i, ())))
                        for i, _ in imps.get(n, ()))
 
+        for g in go_code:
+            # Go is graphed per package, not per file: a Go change outside
+            # every app and contract backend has unknown HTTP reach.
+            if not g.startswith(apps) and not matches_any(g, backend_globs):
+                e2e_unknown.append("%s: a Go change in no contract backend; its HTTP reach is unknown" % g)
+        # A UI file no import graph reads (.vue, .svelte, .mdx, a stylesheet,
+        # an HTML shell) is still a route root: its page, its layout, the shell,
+        # or - reaching none of them - @smoke.
+        ui_roots = set(starts) | {c for c in rest if c.startswith(apps) and c in fileset
+                                  and c.endswith(PAGE_EXTS + UI_ASSET_EXTS) and not is_test(c)
+                                  and c not in e2e_specs}
         for s in sorted(starts):
             if is_test(s) or s in e2e_specs or not s.endswith(LINT_EXTS + (".vue", ".svelte")):
                 continue
@@ -1925,7 +2007,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
             if tops:
                 e2e_unknown.append("%s: HTTP reach unknown (entry point %s is in no app and no contract backend)"
                                    % (s, sorted(tops)[0]))
-        rec["e2e"] = route_scope(root, files, config["routes"], runtime, starts, e2e_unknown, changed, is_test)
+        rec["e2e"] = route_scope(root, files, config["routes"], runtime, ui_roots, e2e_unknown, changed, is_test)
 
     targets = {}
     for t in sorted(tests | always):
@@ -2015,7 +2097,8 @@ def main(argv):
             raise
         # An argument error is a selector error too: the full run, as a record.
         rec = base_record([], DEFAULT_DEPTH)
-        rec.update(verdict="full", reason="selector error (fail-safe): bad arguments %r" % (argv,))
+        rec.update(verdict="full", reason="selector error (fail-safe): bad arguments %r" % (argv,),
+                   e2e={"mode": "full", "routes": [], "specs": [], "grep": None, "reason": "selector error"})
         print(json.dumps(rec, indent=2, sort_keys=True))
         return 0
 
@@ -2023,12 +2106,18 @@ def main(argv):
     cfg_path = args.config or os.path.join(root, ".github", "ci-select.yml")
     changed = []
     base_rev = None
+    config = None
     try:
         if args.base:
             # The merge base: line-level reads (ORM models) and the contract
             # snapshot compare against it. With --changed-files the list still
-            # comes from the file.
-            base_rev = run(["git", "merge-base", args.base, "HEAD"], root).strip()
+            # comes from the file, and an unreadable merge base only makes
+            # those two adapters widen.
+            try:
+                base_rev = run(["git", "merge-base", args.base, "HEAD"], root).strip()
+            except SelectError:
+                if not args.changed_files:
+                    raise
         if args.changed_files == "-":
             changed = [x.strip() for x in sys.stdin.read().splitlines() if x.strip()]
         elif args.changed_files:
@@ -2047,6 +2136,10 @@ def main(argv):
                           args.closure)
         rec.update(verdict="full", reason="selector error (fail-safe): %s: %s"
                    % (type(exc).__name__, exc))
+        if config is None or config.get("routes"):
+            # Unknown config is never "no routes declared" (null).
+            rec["e2e"] = {"mode": "full", "routes": [], "specs": [], "grep": None,
+                          "reason": "selector error: the full run"}
     text = json.dumps(rec, indent=2, sort_keys=True)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:

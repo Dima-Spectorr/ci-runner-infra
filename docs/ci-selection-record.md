@@ -27,8 +27,9 @@ holds `ci-selection.json`, which is the selector's output unchanged:
 | `skipped_reason` | string | what T1 left to T2, in words |
 | `depth` | int | import hops used |
 | `closure` | bool | the unbounded walk (`--closure`) |
-| `impact` | object | what the db and contract adapters resolved (#1886): `db.objects` (`{table, column}`, `*` = the whole table), `db.unresolved`, `db.shared`, `contracts[].status` (`equal`, `ops`, `all`) and `operations` |
+| `impact` | object | what the db and contract adapters resolved (#1886), as listed in [ci-tiered-model.md § Impact selection](ci-tiered-model.md#impact-selection--db-contracts-routes-diffcoverage-1886): `db.objects` (`{table, column}`, `*` = the whole table), `db.references`, `db.unresolved`, `db.shared`, `db.whole_packages`, `contracts[].status` (`equal`, `ops`, `all`), `operations`, `consumers` |
 | `e2e` | object \| null | route scope: `mode` (`none`, `routes`, `smoke`, `full`), `routes`, `specs`, `grep`; `null` when the repository declares no `routes` |
+| `diff_coverage` | object | added by T1 when `diffCoverage` is declared: `status`, `uncovered`, `waived`, `expired_waivers` (same section) |
 
 What each verdict means for the run:
 
