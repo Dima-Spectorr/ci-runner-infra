@@ -572,15 +572,16 @@ on:
           (state kept in the Actions cache), and nothing merges unchecked. The
           check also gets MERGED_RESULT_PRS and MERGED_RESULT_HEADS (every member,
           in merge order); MERGED_RESULT_HEAD is the stacked merge commit for more
-          than one member. 1 is one check per candidate, exactly as before.
-          Capped at 16. A batch is never wider than the merges the pass may make
+          than one member. OPT-IN: 1, the default, is one check per candidate,
+          exactly as before; raise it only after your check script reads
+          MERGED_RESULT_HEADS and MERGED_RESULT_PRS. Capped at 16. A batch is never wider than the merges the pass may make
           in a row (max-actions, and `merges-per-verdict` on an armed base), and
           the base is never left on a tree no check in this run passed. A check
           that compares head side against tip side must treat each member of
           MERGED_RESULT_HEADS as its own side before this goes above 1. See
           docs/merge-lane.md, "Checking a batch".
         required: false
-        default: '4'
+        default: '1'
         type: string
       merged-result-env-passthrough:
         description: >-

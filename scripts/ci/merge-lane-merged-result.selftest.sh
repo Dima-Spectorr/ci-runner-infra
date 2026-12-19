@@ -289,8 +289,8 @@ eq 201 "$rc" "no docker: refused, not run on the host"
 
 # --- 2b. batches (`merged-result-batch-max`) ----------------------------------
 # The pure bisection, every arm.
-eq 4 "$(lane_merged_result_batch_max '')" "batch max: empty is the default 4"
-eq 4 "$(lane_merged_result_batch_max 'four')" "batch max: malformed is the default 4"
+eq 1 "$(lane_merged_result_batch_max '')" "batch max: empty is the default 1 (opt-in)"
+eq 1 "$(lane_merged_result_batch_max 'four')" "batch max: malformed is the default 1"
 eq 1 "$(lane_merged_result_batch_max 0)" "batch max: 0 reads as 1 (one check per candidate)"
 eq 8 "$(lane_merged_result_batch_max 08)" "batch max: a leading zero is decimal"
 eq 16 "$(lane_merged_result_batch_max 99)" "batch max: capped at 16"
@@ -844,13 +844,13 @@ grep -qF 'if [ "${MERGED_RESULT_VOUCH_MAX:-0}" -gt 0 ]; then' <<<"$DRIVER_CODE" 
 grep -q '^### A green check vouches for the tip it creates' "$DOC" && ok || bad "docs/merge-lane.md documents the vouch"
 
 # Batches: the vouch refuses an intermediate member; the callee declares the
-# input (default 4), passes it and the state file, and keeps the state in the
+# input (default 1, opt-in), passes it and the state file, and keeps the state in the
 # Actions cache only when a check is declared; the driver checks the batch
 # before the action loop, and only off a strict base.
 eq no:batch-member-not-last "$( (source "$MOD"; lane_merged_result_vouch 2 enforce b t0 0 tr t1 tr) )" "a batch member ahead of the last cannot vouch"
 grep -q '^      merged-result-batch-max:' "$CALLEE" && ok || bad "callee declares merged-result-batch-max"
 batch_input="$(sed -n '/^      merged-result-batch-max:/,/^        type: string/p' "$CALLEE")"
-grep -q "default: '4'" <<<"$batch_input" && ok || bad "merged-result-batch-max defaults to 4"
+grep -q "default: '1'" <<<"$batch_input" && ok || bad "merged-result-batch-max defaults to 1 (opt-in)"
 grep -qF 'MERGED_RESULT_BATCH_MAX: ${{ inputs.merged-result-batch-max }}' "$CALLEE" && ok || bad "callee passes MERGED_RESULT_BATCH_MAX"
 grep -qF "MERGED_RESULT_STATE_FILE: \${{ inputs.merged-result-check != '' &&" "$CALLEE" && ok || bad "callee passes the state file only with a check declared"
 [ "$(grep -c "uses: actions/cache/\(restore\|save\)@[0-9a-f]\{40\} # v" "$CALLEE")" = 2 ] && ok || bad "the bisection state is restored and saved by pinned cache actions"

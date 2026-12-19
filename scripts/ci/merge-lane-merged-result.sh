@@ -275,11 +275,11 @@ lane_merged_result_passthrough() {
 # the next run resumes it, if the tip and every member's head are unchanged.
 # Nothing is merged on a check that did not run on its exact tree.
 # ---------------------------------------------------------------------------
-MERGED_RESULT_BATCH_DEFAULT=4
+MERGED_RESULT_BATCH_DEFAULT=1
 MERGED_RESULT_BATCH_CAP=16
 
 # lane_merged_result_batch_max <input> — how many candidates one check covers.
-# Empty or malformed is the default (4); 0 reads as 1 (one check per candidate,
+# Empty or malformed is the default (1: opt-in, #1820 review); 0 reads as 1 (one check per candidate,
 # exactly the behaviour before batching); capped at 16.
 lane_merged_result_batch_max() {
   local n="${1:-}"

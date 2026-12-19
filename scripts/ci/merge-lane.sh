@@ -64,7 +64,8 @@ MERGED_RESULT_MODE="$(lane_merged_result_mode "${MERGED_RESULT_MODE:-}")"
 # nothing. See `lane_merged_result_vouch`.
 MERGED_RESULT_VOUCH_MAX="$(lane_merged_result_vouch_max "${MERGED_RESULT_VOUCH_MAX:-}")"
 # Batched checking (`merged-result-batch-max`): one check covers up to N
-# candidates, bisected on red. 1 is one check per candidate, as before. See
+# candidates, bisected on red. 1, the default (opt-in), is one check per
+# candidate, as before. See
 # `lane_merged_result_batch`. The state file carries a bisection the run had no
 # time to finish to the next run (the callee restores and saves it).
 MERGED_RESULT_BATCH_MAX="$(lane_merged_result_batch_max "${MERGED_RESULT_BATCH_MAX:-}")"

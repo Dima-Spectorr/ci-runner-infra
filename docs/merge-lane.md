@@ -2325,7 +2325,14 @@ rule), and after that merge every other candidate's base had moved, so each was
 `hold:merged-result-no-time`. `main` took 15 merges in 1h48m, against 49 in the
 1h52m before enforcement, with 9 green pull requests waiting in a single pass.
 
-**What it does.** With `merged-result-batch-max: N` (default 4), the pass's
+**Opt-in.** The default is `merged-result-batch-max: 1`, which is one check
+per candidate, exactly as before. A caller that passes nothing new keeps
+today's behaviour when it re-pins. Raise it only after your check script reads
+`MERGED_RESULT_HEADS` and `MERGED_RESULT_PRS` and treats each member as its own
+side (see "The caller contract" below). Otherwise a check that compares "head
+side against tip side" misses a break between two members.
+
+**What it does.** With `merged-result-batch-max: N` (N > 1), the pass's
 top N merges are merged, in rank order, onto the live tip in one throwaway tree
 (the *stack*), and the check runs **once** on it:
 
@@ -2412,7 +2419,8 @@ the tip and every head). A check that compares "head side against tip side"
 the stacked commit, the head side contains every member, so a break between two
 members that the tip never touched is never compared. A check that diffs
 `MERGED_RESULT_BASE` against the tree (such as `merged-result-scoped.sh`) needs
-no change. Until your check meets this, set `merged-result-batch-max: 1`.
+no change. Until your check meets this, leave `merged-result-batch-max` at its
+default, 1.
 
 Each check logs one line in the single check's shape:
 
