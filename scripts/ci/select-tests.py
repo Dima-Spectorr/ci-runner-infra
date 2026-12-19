@@ -103,11 +103,11 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.3.3"
+SELECTOR_VERSION = "1.3.4"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
-               "db", "contracts", "routes", "diffCoverage"}
+               "db", "contracts", "routes", "diffCoverage", "textReaders"}
 GO_TAG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 
 TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -365,7 +365,8 @@ def validate_config(data):
         if owner is not None and (not isinstance(owner, str) or owner.startswith(("/", "-")) or ".." in owner):
             raise SelectError("ci-select.yml: db.owner must be a repository-relative directory")
     for name, keys, req in (("contracts", CONTRACT_KEYS, ("snapshot", "backend", "consumers")),
-                            ("routes", ROUTE_KEYS, ("app", "framework"))):
+                            ("routes", ROUTE_KEYS, ("app", "framework")),
+                            ("textReaders", TEXT_READER_KEYS, ("test", "reads"))):
         v = data.get(name)
         if v is None:
             continue
@@ -400,6 +401,11 @@ DB_KEYS = {"migrations": "globs", "models": "globs", "migrationTests": "globs",
            "securityTests": "globs", "shared": "strings", "owner": "string"}
 CONTRACT_KEYS = {"name": "string", "snapshot": "string", "command": "string",
                  "backend": "globs", "consumers": "globs", "tests": "globs"}
+# textReaders: a test that reads named files as TEXT (another module's source,
+# a document) instead of importing them. It runs when a changed file matches
+# `reads` - the files it reads - rather than on every pull request as an
+# `alwaysRun` entry would. A test that walks the tree belongs in alwaysRun.
+TEXT_READER_KEYS = {"test": "string", "reads": "globs"}
 ROUTE_KEYS = {"app": "string", "framework": "string", "map": "strings",
               "shell": "globs", "e2e": "globs", "smokeTag": "string"}
 DIFF_COVERAGE_KEYS = {"enabled": "bool", "include": "globs", "exclude": "globs",
@@ -2052,6 +2058,11 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
     tests = {n for n in reached if n in fileset and is_test(n)} | forced
     tests -= e2e_specs   # browser specs are selected by route, below, never by import
     always = {f for f in files if matches_any(f, config.get("alwaysRun") or [])} - e2e_specs
+    # A text reader runs beside the always-run tests, but only when a changed
+    # file (deleted ones included) is one it reads.
+    for e in config.get("textReaders") or []:
+        if any(matches_any(c, e["reads"]) for c in changed):
+            always |= {f for f in files if matches_any(f, [e["test"]])} - e2e_specs
 
     if config.get("routes"):
         # A changed code file outside every app and every declared contract

@@ -255,6 +255,19 @@ def ts_cases(root):
     write(root, {"bad-config.yml": "version: 1\ndepth: deep\n"})
     rec = select(root, [A + "routes/users.ts"], config=bad)
     check("fail-safe: an invalid depth is `full`", rec["verdict"] == "full", rec)
+    # textReaders: a test that reads a file as text runs when that file changes, only then.
+    tr = os.path.join(root, "tr-config.yml")
+    write(root, {"tr-config.yml": "version: 1\ndepth: 2\ntextReaders:\n  - test: " + A + "lazy.test.ts\n"
+                 "    reads:\n      - " + A + "server.ts\n"})
+    rec = select(root, [A + "server.ts"], config=tr)
+    check("textReaders: a test reading a changed file as text runs",
+          A + "lazy.test.ts" in rec["always_run"], rec)
+    rec = select(root, [A + "routes/users.ts"], config=tr)
+    check("textReaders: it does not run when nothing it reads changed",
+          A + "lazy.test.ts" not in selected(rec), rec)
+    write(root, {"tr-config.yml": "version: 1\ntextReaders:\n  - test: " + A + "lazy.test.ts\n"})
+    rec = select(root, [A + "server.ts"], config=tr)
+    check("textReaders: an entry without `reads` is `full`", rec["verdict"] == "full", rec)
     rec = select(root, [A + "routes/users.ts"], lane=os.path.join(root, "nope.sh"))
     check("fail-safe: a missing lane rule is `full`",
           rec["verdict"] == "full" and "fail-safe" in rec["reason"], rec)
