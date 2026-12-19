@@ -213,6 +213,11 @@ routes:
     e2e: ["e2e/**/*.spec.ts"]
     shell: ["apps/web/src/auth/**", "apps/web/src/styles/global.css"]
     # map: ["src/pages/Users.tsx=/admin/users"]   # framework: map only; globs relative to `app`
+    #   a mapped page also reaches the routes nested under its path (it may render their <Outlet>)
+    #   the edge from a page into the router is not walked - only when the one non-test file importing
+    #   the most pages is a `shell` file, no page, and imports most pages; else nothing is cut;
+    #   a page two map entries name reaches all its routes and is never cut;
+    #   a splat parent ("/admin/*") reaches its descendant routes
 diffCoverage:                  # read by diff-coverage.py after T1's tests
   waivers: ["apps/web/src/legacy/**|#123|2027-01-31"]   # <glob>|<issue>|<expiry>
   # include / exclude / reports: optional globs (defaults: source files, minus
@@ -223,7 +228,7 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
 |---|---|---|---|
 | `db` | a migration or model file | the files naming each touched **table and column**, case-insensitively (SQL text; the ORM identifier and field of every declared model, camelCase included; `SELECT *`, `.select()` and a column-less `INSERT` count as naming every column; `ADD COLUMN … NOT NULL` without a default, `SET NOT NULL` and `DROP DEFAULT` reach every writer; a foreign key reaches the referenced table), walked like any changed file; every `migrationTests`; the `securityTests` naming a touched table | `owner` (else the migration's package) whole for a dynamic statement (`DO`, a function body, a view, a type, `GRANT … ON ALL TABLES`), a deleted migration, a model line outside any table, or a `shared` table — plus every `securityTests` when anything is unresolved — and `full` when no package owns it |
 | `contracts` | anything whose runtime import closure reaches `backend` (a Go file by its path), or the snapshot | the `tests`; when the snapshot differs from the merge base, the consumer files naming a changed operation (its operationId, its whole path, or the literal prefix before its first `{param}`) | every consumer, and `@smoke`, when the snapshot is new, missing, not OpenAPI JSON/YAML (SDL, proto), changed outside the operations (security schemes, servers, base path), or holds a changed operation with no operationId and a path that starts with a parameter |
-| `routes` | a UI file (`.vue`, `.svelte`, `.mdx` and stylesheets included, even where the lane rule reads them as documents), or a consumer of a changed operation | the routes whose page or layout module reaches it (file-based routing; `map` only where routing is not), and the specs tagged `@route:<path>` with that exact path | `@smoke` (every app's `smokeTag`) on every route: the shell (root layout, `_app`, `root.tsx`, `__root.tsx`, `+layout` at the root, `app.vue`, `layouts/`, plus `shell`), a UI file no route reaches, a route without a spec, a changed code file whose closure has an entry point in no app and no contract `backend` (an undeclared service or script), or a Go change outside every `backend` |
+| `routes` | a UI file (`.vue`, `.svelte`, `.mdx` and stylesheets included, even where the lane rule reads them as documents), or a consumer of a changed operation | the routes whose page or layout module reaches it (file-based routing; `map` only where routing is not - there a page also reaches the routes nested under its path, and its edge into the router - the one `shell` file importing most of the pages - is not walked; anything ambiguous is not cut), and the specs tagged `@route:<path>` with that exact path | `@smoke` (every app's `smokeTag`) on every route: the shell (root layout, `_app`, `root.tsx`, `__root.tsx`, `+layout` at the root, `app.vue`, `layouts/`, plus `shell`), a UI file no route reaches, a route without a spec, a changed code file whose closure has an entry point in no app and no contract `backend` (an undeclared service or script), or a Go change outside every `backend` |
 
 - **A migration leaves the `full` lane only when `db` declares it.** The
   declared paths skip the lane rule and the db adapter answers for them;
