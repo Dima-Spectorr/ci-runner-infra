@@ -166,8 +166,27 @@ def cases(root, tmp):
     rc, res, out = run(root, os.path.join(tmp, "absent"))
     check("error: no coverage directory is an error, never a pass", rc == 1 and res["status"] == "error", res)
 
-    rc, res, out = run(root, os.path.join(tmp, "absent"), config=".github/empty-dc.yml")
-    check("`diffCoverage: {}` is on (enabled defaults to true), never off", res["status"] == "error", res)
+    # #1922: `diffCoverage: {}` is ON with every default - it measures, and with
+    # no waivers the line ci-select.yml's waiver held now fails. Not `off`, and
+    # not an `error` from a reader that cannot read `{}`.
+    rc, res, out = run(root, cov_dir("empty-dc", {1: 1, 2: 1, 4: 1}, go=1), config=".github/empty-dc.yml")
+    check("`diffCoverage: {}` is on with defaults: it measures, and no waiver applies",
+          rc == 1 and res["status"] == "fail"
+          and files_of(res, "uncovered") == ["apps/web/src/legacy/old.ts"]
+          and res["waived"] == [] and "apps/web/vite.config.ts" in files_of(res, "skipped"), res)
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("select_tests_1922", os.path.join(HERE, "select-tests.py"))
+    _sel = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_sel)
+    got = _sel.parse_yaml_subset("version: 1\ndiffCoverage: {}\nexclude: { }\n")
+    check("subset reader: an empty flow mapping is an empty mapping, never None",
+          got == {"version": 1, "diffCoverage": {}, "exclude": {}}, got)
+    try:
+        _sel.parse_yaml_subset("diffCoverage: {enabled: true}\n")
+        bad = None
+    except _sel.SelectError as e:
+        bad = str(e)
+    check("subset reader: a non-empty flow mapping is still an error", bad and "unsupported" in bad, bad)
 
     # #1888: the record T1 writes after running pull-request code never
     # replaces the select job's `ci-selection` artifact.
