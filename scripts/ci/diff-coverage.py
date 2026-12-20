@@ -10,7 +10,8 @@
 #   Reads the coverage the T1 run wrote under --coverage-dir (run-selection.py
 #   --coverage: one numbered directory per target, holding lcov or a Go
 #   coverprofile and a `package` file naming the target's package), and the
-#   lines the pull request added (`git diff -U0 <merge base>..HEAD`). Adds a
+#   lines the pull request added (`git diff --find-renames -U0 <merge
+#   base>..HEAD`: a moved file counts only its edited lines). Adds a
 #   `diff_coverage` object to the selection record and exits 1 when a changed
 #   executable line of real code ran in no selected test, unless a waiver
 #   that has not expired covers its file.
@@ -83,15 +84,20 @@ def git(root, *args):
 
 
 def added_lines(root, base):
+    # Rename detection (#1920): a moved file contributes only the lines that
+    # changed at its new path - a pure rename has no hunk and counts 0, so a
+    # service split does not fail on test gaps older than the move. Default
+    # similarity (50%); no copy detection, so a copy is still new code.
     mb = git(root, "merge-base", base, "HEAD").strip()
-    out = git(root, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff",
+    out = git(root, "-c", "core.quotepath=off", "diff", "--find-renames", "--no-ext-diff",
               "--src-prefix=a/", "--dst-prefix=b/", "-U0", mb, "HEAD")
     files, cur, header = {}, None, False
     for line in out.splitlines():
         # A `+++ ` line is a header only between `diff --git` and the first
         # hunk: an added line whose text starts with `++ ` reads the same.
+        # A pure rename has no `+++` line at all, so every file starts unset.
         if line.startswith("diff --git "):
-            header = True
+            header, cur = True, None
             continue
         if header and line.startswith("+++ "):
             path = line[4:].rstrip("\t")
