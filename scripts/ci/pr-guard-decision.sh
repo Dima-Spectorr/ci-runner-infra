@@ -252,8 +252,8 @@ GUARD_HEAD_MARKER_PREFIX='<!-- pr-guard-head: '
 guard_already_judged() {
   local body="$1" head="$2" ef="$3" eo="$4"
   if [ "$ef" = "true" ] || [ "$eo" = "true" ]; then printf 'judge'; return; fi
-  if ! printf '%s' "$head" | grep -qE '^[0-9a-f]{40}$'; then printf 'judge'; return; fi
-  if printf '%s\n' "$body" | grep -qxF "${GUARD_HEAD_MARKER_PREFIX}${head} -->"; then
+  if ! [[ "$head" =~ ^[0-9a-f]{40}$ ]]; then printf 'judge'; return; fi
+  if printf '%s\n' "$body" | grep -cxF "${GUARD_HEAD_MARKER_PREFIX}${head} -->" >/dev/null; then
     printf 'skip'
   else
     printf 'judge'
