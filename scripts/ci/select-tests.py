@@ -2424,6 +2424,8 @@ def main(argv):
     changed = []
     base_rev = None
     config = None
+    loading_config = False
+    config_broken_here = False
     try:
         if args.base:
             # The merge base: line-level reads (ORM models) and the contract
@@ -2446,13 +2448,23 @@ def main(argv):
             raise SelectError("one of --changed-files or --base is required")
         if args.closure and args.depth is not None:
             raise SelectError("--closure and --depth are exclusive")
+        loading_config = True
         config, _ = load_config(cfg_path)
+        loading_config = False
         rec = select(root, changed, config, args.lane_decision, args.depth, args.closure, base_rev)
     except Exception as exc:  # fail-safe: any error is the full run
         rec = base_record(changed, args.depth if args.depth is not None else DEFAULT_DEPTH,
                           args.closure)
         rec.update(verdict="full", reason="selector error (fail-safe): %s: %s"
                    % (type(exc).__name__, exc))
+        # The config itself does not load AND this change edits it: the change
+        # broke it. Still write the full record, but exit non-zero so the pull
+        # request that broke the config is the one that goes red. Every other
+        # pull request keeps the fail-safe full run: the break is not theirs.
+        cfg_rel = os.path.relpath(os.path.abspath(cfg_path), root).replace(os.sep, "/")
+        if loading_config and cfg_rel in changed:
+            config_broken_here = True
+            rec["config_error"] = "%s: %s" % (type(exc).__name__, exc)
         if config is None or config.get("routes"):
             # Unknown config is never "no routes declared" (null).
             rec["e2e"] = {"mode": "full", "routes": [], "specs": [], "grep": None,
@@ -2462,6 +2474,10 @@ def main(argv):
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text + "\n")
     print(text)
+    if config_broken_here:
+        print("::error file=%s,title=test selection::this change leaves %s unreadable, so every later pull "
+              "request would run its tests in full: %s" % (cfg_rel, cfg_rel, rec["config_error"]), file=sys.stderr)
+        return 3
     return 0
 
 

@@ -96,8 +96,9 @@ of `--base` and `HEAD`, or a list), prints one JSON document:
   script runs `node --test` (Node's built-in runner), else `vitest` / `jest`
   from its dependencies. Otherwise it is `go` / `pytest`. `unknown` means the
   caller decides: `run-selection.py` refuses it, so pass `t1-command`.
-- The exit status is always 0 when a document is printed. The verdict is the
+- The exit status is 0 when a document is printed. The verdict is the
   output, so a `set -e` caller cannot be tripped by a verdict it did not expect.
+  The one exit 3 is a change that leaves its own config unreadable (invariant 1).
 
 ### The invariant
 
@@ -105,7 +106,12 @@ of `--base` and `HEAD`, or a list), prints one JSON document:
    missing lane rule, a missing `go` toolchain, a `.go` file that belongs to no
    package: each prints `verdict: full` with `reason: selector error (fail-safe)
    …`. A selector that crashes into "nothing to run" is the failure this tier
-   must never have.
+   must never have. One exception to exit 0: when the config does not load
+   **and the change edits the config**, the selector still writes that `full`
+   record but exits 3 with an `::error`, so the pull request that broke the
+   config goes red instead of every later pull request silently running in
+   full (a malformed `diffCoverage` waiver did that for hours in IntegrateIT,
+   #45913). A change that does not touch the config keeps exit 0.
 2. **The lane rule is evaluated first, verbatim.** `full`-lane paths (lockfiles,
    CI definitions, toolchain, Dockerfiles, migrations, `tsconfig*.json`,
    `turbo.json`) are `full`; a `none` diff is `none`; an empty diff is `full`.
