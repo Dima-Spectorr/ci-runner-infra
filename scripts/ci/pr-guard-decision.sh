@@ -231,6 +231,23 @@ guard_exit() {
 # The marker must match the WHOLE sha on a line of its own: a prefix, or a sha
 # quoted in prose, is not this guard's record of what it judged.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# guard_own_comment <comments-json-array> <marker> <author-login>
+#
+# The first comment that is THIS GUARD'S: body starts with <marker>, the author
+# is <author-login> of type Bot, and it was made through the GitHub App whose
+# slug is that login without `[bot]`. Prints the comment as JSON, or nothing.
+# Anyone who can comment can write the marker, so the body alone proves
+# nothing; a human account is never of type Bot, and an App slug is unique.
+# ---------------------------------------------------------------------------
+guard_own_comment() {
+  jq -c --arg m "$2" --arg a "$3" '
+    [ .[]? | select(type == "object"
+        and .user.login == $a and .user.type == "Bot"
+        and (.performed_via_github_app.slug // "") == ($a | sub("\\[bot\\]$"; ""))
+        and ((.body // "") | startswith($m))) ] | .[0] // empty' <<<"$1" 2>/dev/null || true
+}
+
 GUARD_HEAD_MARKER_PREFIX='<!-- pr-guard-head: '
 guard_already_judged() {
   local body="$1" head="$2" ef="$3" eo="$4"

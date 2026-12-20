@@ -53,22 +53,6 @@ fi
 
 echo "pr-guard: #$PR_NUMBER base=$BASE head=$HEAD_SHA max-behind=$MAX_BEHIND compare-cap=$MAX_COMPARE"
 
-# --- this guard's own comment, read once --------------------------------------
-# Read HERE rather than just before writing it, because it says which head was
-# last judged: a run on that same head (a re-run, a reopen, a ready-for-review
-# after a draft toggle) stops now instead of spending ~6 more calls to repeat
-# itself (IntegrateIT #46019). `guard_already_judged` never skips while either
-# switch enforces. An unreadable list is no comment: the run judges as before.
-existing_json="$(gh api --paginate "repos/$R/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
-  | jq -c -s --arg m "$MARKER" \
-      '(add // []) | map(select(.body | startswith($m))) | .[0] // empty' 2>/dev/null || true)"
-existing="$(jq -r '.id // empty' <<<"$existing_json" 2>/dev/null || true)"
-existing_body="$(jq -r '.body // empty' <<<"$existing_json" 2>/dev/null || true)"
-if [ "$(guard_already_judged "$existing_body" "$HEAD_SHA" "$ENFORCE_FRESHNESS" "$ENFORCE_OVERLAP")" = "skip" ]; then
-  echo "pr-guard: #$PR_NUMBER head ${HEAD_SHA:0:8} was already judged (comment $existing) — nothing new to say"
-  exit 0
-fi
-
 # --- the reviewer that read the last push and not this one -------------------
 # Copilot reviews the FIRST push to a pull request and then stops. Measured
 # across the fleet on 2026-08-30: fourteen of fifteen merged multi-commit pull
@@ -196,6 +180,34 @@ else
     fi
   done < <(guard_rereview "$HEAD_SHA" "$(printf '%s\n' "${GUARD_REVIEW_BOTS[@]}")" \
     "$guard_reviews" "$guard_pending")
+fi
+
+# --- this guard's own comment, read once --------------------------------------
+# Read HERE, after the reviewer re-request above and before the compare and
+# overlap reads, because it says which head was last judged: a run on that same
+# head (a re-run, a reopen, a ready-for-review after a draft toggle) stops now
+# instead of repeating those reads (IntegrateIT #46019). Only those reads are
+# skipped: the re-request has already run, and `guard_already_judged` never
+# skips while either switch enforces. An unreadable list is no comment.
+#
+# ONLY THIS GUARD'S OWN COMMENT COUNTS. Anyone who can comment can post a body
+# starting with the marker and naming the current head; trusting it would let
+# them switch the guard off for their push. `guard_own_comment` accepts only a
+# Bot account named GUARD_COMMENT_AUTHOR whose comment was made through the
+# GitHub App of the same name. This driver posts with the workflow's
+# `github.token`, which comments as `github-actions[bot]` via the
+# `github-actions` app (read off a real guard comment, IntegrateIT#46015,
+# 2026-12-20). A human account cannot be of type Bot, and no other App can
+# carry that slug.
+GUARD_COMMENT_AUTHOR="${GUARD_COMMENT_AUTHOR:-github-actions[bot]}"
+all_comments="$(gh api --paginate "repos/$R/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
+  | jq -c -s 'add // []' 2>/dev/null || true)"
+existing_json="$(guard_own_comment "$all_comments" "$MARKER" "$GUARD_COMMENT_AUTHOR")"
+existing="$(jq -r '.id // empty' <<<"$existing_json" 2>/dev/null || true)"
+existing_body="$(jq -r '.body // empty' <<<"$existing_json" 2>/dev/null || true)"
+if [ "$(guard_already_judged "$existing_body" "$HEAD_SHA" "$ENFORCE_FRESHNESS" "$ENFORCE_OVERLAP")" = "skip" ]; then
+  echo "pr-guard: #$PR_NUMBER head ${HEAD_SHA:0:8} was already judged (comment $existing) — nothing new to say"
+  exit 0
 fi
 
 # --- how stale is it? --------------------------------------------------------
