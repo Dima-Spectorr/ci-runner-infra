@@ -724,12 +724,13 @@ jobs:
       - name: dependency cache self-test
         run: bash scripts/ci/shared-cache.selftest.sh
 
-      # The git object seed (#1859) is retired (#1876): a shallow store lent as
-      # an alternate failed every depth-1 checkout. This proves why, that a
-      # snapshot still carrying git-seed/ never reaches a slot, and that no part
-      # of it comes back.
-      - name: git object seed retirement self-test
-        run: bash scripts/ci/git-seed-retired.selftest.sh
+      # The git object seed (#1859) ships in the same snapshot. Its first form,
+      # a shallow store, failed every depth-1 checkout (#1876) while its test
+      # passed by fetching the seed's direct child. This one fetches a commit
+      # several past a full-history seed at depth 1 and 2, measures the bytes,
+      # and proves a shallow, stale or corrupt seed is never lent.
+      - name: git object seed self-test
+        run: bash scripts/ci/git-seed.selftest.sh
 
       # The action archive cache (#1859) ships in the same snapshot. Its failure
       # that matters is an archive accepted outside the runner's exact layout, or
