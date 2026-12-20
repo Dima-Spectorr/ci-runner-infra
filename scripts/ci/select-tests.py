@@ -190,7 +190,8 @@ def matches_any(path, patterns):
 
 # ---------------------------------------------------------------------------
 # Config: `.github/ci-select.yml`. PyYAML when importable; otherwise a strict
-# subset parser (mappings of scalars and lists of scalars, block or flow) —
+# subset parser (mappings of scalars and lists of scalars, block or flow, and
+# the empty flow mapping `{}`) —
 # the schema needs nothing more, and a construct the subset cannot read is an
 # error, which is `full`, never a silently empty list.
 # ---------------------------------------------------------------------------
@@ -232,6 +233,10 @@ def _inline(val, raw):
         if "[" in inner or "{" in inner:
             raise SelectError("ci-select.yml: nested flow collection in %r" % raw)
         return [_scalar(x) for x in inner.split(",")] if inner else []
+    if re.fullmatch(r"\{\s*\}", val):
+        # An empty flow mapping (`diffCoverage: {}`) is a mapping with every
+        # key at its default (#1922) - never None, which would read as absent.
+        return {}
     if val.startswith(("{", "|", ">", "&", "*", "!")):
         raise SelectError("ci-select.yml: unsupported construct in %r" % raw)
     return _scalar(val)
@@ -299,7 +304,8 @@ def _yaml_seq(lines, i, ind):
 
 def parse_yaml_subset(text):
     """Block mappings and sequences of scalars, nested by indentation, plus
-    one-line flow lists. Anything else is an error, never an empty value."""
+    one-line flow lists and the empty flow mapping `{}`. Anything else is an
+    error, never an empty value."""
     lines = []
     for raw in text.splitlines():
         line = _strip_comment(raw)
