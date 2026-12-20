@@ -512,6 +512,41 @@ def read_text(root, rel):
     return _text_cache[key]
 
 
+_lower_cache = {}
+# The two non-ASCII characters `re.I` matches to an ASCII letter that
+# str.lower() leaves alone: dotless i and long s.
+_LOWER_FOLD = str.maketrans({"\u0131": "i", "\u017f": "s"})
+
+
+def read_lower(root, rel):
+    """read_text, lowercased the way `re.I` folds ASCII: the cheap substring
+    test that runs before a case-insensitive word regex."""
+    key = (root, rel)
+    if key not in _lower_cache:
+        _lower_cache[key] = read_text(root, rel).lower().translate(_LOWER_FOLD)
+    return _lower_cache[key]
+
+
+class _Word:
+    """A case-insensitive whole-word regex that first checks the word occurs
+    at all. The leading lookbehind stops `re` from scanning for the literal,
+    so on ~18k files the regex alone took two minutes (IntegrateIT#45929);
+    a substring miss proves the regex misses, so the result never changes."""
+    __slots__ = ("lit", "rx")
+
+    def __init__(self, w):
+        self.lit = w.lower() if w.isascii() else None
+        self.rx = re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(w), re.I)
+
+    def search(self, text, low=None):
+        if self.lit is not None:
+            if low is None:
+                low = text.lower().translate(_LOWER_FOLD)
+            if self.lit not in low:
+                return None
+        return self.rx.search(text)
+
+
 def _read_text(root, rel):
     try:
         with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
@@ -1663,7 +1698,7 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
     refs = set()
     def word(w):
         # SQL identifiers are case-insensitive; a wider match only widens.
-        return re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(w), re.I)
+        return _Word(w)
 
     def camel(n):
         return re.sub(r"_(\w)", lambda m: m.group(1).upper(), n)
@@ -1681,9 +1716,10 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
         whole = "*" in cols or t in out["shared"]
         for f in candidates:
             text = read_text(root, f)
-            if not any(r.search(text) for r in t_res):
+            low = read_lower(root, f)
+            if not any(r.search(text, low) for r in t_res):
                 continue
-            if whole or any(r.search(text) for r in col_res) or WILDCARD_READ_RE.search(text):
+            if whole or any(r.search(text, low) for r in col_res) or WILDCARD_READ_RE.search(text):
                 refs.add(f)
     out["references"] = sorted(refs)
     if objs or out["unresolved"] or privileges:
@@ -1697,7 +1733,7 @@ def db_reach(root, files, changed_db, config, base_rev, res, is_test):
         out["security_tests"] = sorted(sec)
     else:
         out["security_tests"] = sorted(f for f in sec if any(
-            word(n).search(read_text(root, f)) for t in tables for n in {t, camel(t)} | orm_tables.get(t, set())))
+            word(n).search(read_text(root, f), read_lower(root, f)) for t in tables for n in {t, camel(t)} | orm_tables.get(t, set())))
     return out
 
 
