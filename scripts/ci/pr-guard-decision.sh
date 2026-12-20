@@ -211,3 +211,34 @@ guard_exit() {
   done
   return 0
 }
+
+# ---------------------------------------------------------------------------
+# guard_already_judged <comment-body> <head-sha> <enforce-freshness> <enforce-overlap>
+#
+# `skip` when this guard's own comment already names <head-sha> as the head it
+# judged, else `judge`. A run on an unchanged head (a re-run, a reopen, a
+# ready-for-review after a draft toggle) cost ~7 REST calls to repeat a
+# judgement, against a GITHUB_TOKEN budget of ~1,000 an hour shared by every
+# workflow in the repository: on 2026-12-20 IntegrateIT's guard ran 76 times in
+# 1.9 h and the budget ran out twice (IntegrateIT #46019).
+#
+# NEVER `skip` WHILE ENFORCING. Freshness moves with the base, so a head that
+# was green may now be behind; a skipped run reports green, and an enforcing
+# guard that turns green by not looking is the failure it exists to prevent.
+# Advisory mode only re-words an existing comment, so skipping loses nothing
+# but a fresher behind-count.
+#
+# The marker must match the WHOLE sha on a line of its own: a prefix, or a sha
+# quoted in prose, is not this guard's record of what it judged.
+# ---------------------------------------------------------------------------
+GUARD_HEAD_MARKER_PREFIX='<!-- pr-guard-head: '
+guard_already_judged() {
+  local body="$1" head="$2" ef="$3" eo="$4"
+  if [ "$ef" = "true" ] || [ "$eo" = "true" ]; then printf 'judge'; return; fi
+  if ! printf '%s' "$head" | grep -qE '^[0-9a-f]{40}$'; then printf 'judge'; return; fi
+  if printf '%s\n' "$body" | grep -qxF "${GUARD_HEAD_MARKER_PREFIX}${head} -->"; then
+    printf 'skip'
+  else
+    printf 'judge'
+  fi
+}

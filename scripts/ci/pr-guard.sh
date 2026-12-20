@@ -31,6 +31,14 @@ MAX_COMPARE="${MAX_COMPARE:-30}"
 R="$GITHUB_REPOSITORY"
 MARKER='<!-- pr-guard -->'
 
+# THE SHARED BUDGET, MEASURED ONCE PER RUN (IntegrateIT #46019). This runs on
+# the caller's GITHUB_TOKEN, ~1,000 REST calls an hour shared by every workflow
+# in the repository, and on 2026-12-20 the guard went red with "API rate limit
+# exceeded for installation" while only estimates existed of who spent it.
+# GET /rate_limit is not counted against the budget.
+gh api rate_limit --jq '"pr-guard: github-token-budget core \(.resources.core.remaining)/\(.resources.core.limit) used=\(.resources.core.used) reset=\(.resources.core.reset | todate) graphql \(.resources.graphql.remaining)/\(.resources.graphql.limit)"' 2>/dev/null \
+  || echo "pr-guard: github-token-budget unreadable"
+
 pr="$(gh api "repos/$R/pulls/$PR_NUMBER")"
 BASE="$(jq -r '.base.ref' <<<"$pr")"
 HEAD_SHA="$(jq -r '.head.sha' <<<"$pr")"
@@ -44,6 +52,22 @@ if [ "$DRAFT" = "true" ]; then
 fi
 
 echo "pr-guard: #$PR_NUMBER base=$BASE head=$HEAD_SHA max-behind=$MAX_BEHIND compare-cap=$MAX_COMPARE"
+
+# --- this guard's own comment, read once --------------------------------------
+# Read HERE rather than just before writing it, because it says which head was
+# last judged: a run on that same head (a re-run, a reopen, a ready-for-review
+# after a draft toggle) stops now instead of spending ~6 more calls to repeat
+# itself (IntegrateIT #46019). `guard_already_judged` never skips while either
+# switch enforces. An unreadable list is no comment: the run judges as before.
+existing_json="$(gh api --paginate "repos/$R/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
+  | jq -c -s --arg m "$MARKER" \
+      '(add // []) | map(select(.body | startswith($m))) | .[0] // empty' 2>/dev/null || true)"
+existing="$(jq -r '.id // empty' <<<"$existing_json" 2>/dev/null || true)"
+existing_body="$(jq -r '.body // empty' <<<"$existing_json" 2>/dev/null || true)"
+if [ "$(guard_already_judged "$existing_body" "$HEAD_SHA" "$ENFORCE_FRESHNESS" "$ENFORCE_OVERLAP")" = "skip" ]; then
+  echo "pr-guard: #$PR_NUMBER head ${HEAD_SHA:0:8} was already judged (comment $existing) — nothing new to say"
+  exit 0
+fi
 
 # --- the reviewer that read the last push and not this one -------------------
 # Copilot reviews the FIRST push to a pull request and then stops. Measured
@@ -255,7 +279,10 @@ echo "pr-guard: overlap $overlap"
 # `merge-lane.sh`.
 # shellcheck disable=SC2016
 render() {
-  printf '%s\n## Pull-request guard\n\n' "$MARKER"
+  printf '%s\n' "$MARKER"
+  # The head this comment judged, read back by `guard_already_judged` above.
+  printf '%s%s -->\n' "$GUARD_HEAD_MARKER_PREFIX" "$HEAD_SHA"
+  printf '## Pull-request guard\n\n'
 
   case "$freshness" in
     ok:*)      printf -- '- **Base** — up to date with `%s`.\n' "$BASE" ;;
@@ -308,11 +335,7 @@ fi
 # `|| true` around both calls on purpose: a fork's `GITHUB_TOKEN` is read-only,
 # so a pull request from a fork cannot be commented on, and refusing to run the
 # CHECK because we could not publish the ADVICE would be the wrong way round.
-# The job summary above already carries it.
-existing="$(gh api --paginate "repos/$R/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
-  | jq -r -s --arg m "$MARKER" \
-      '(add // []) | map(select(.body | startswith($m))) | .[0].id // empty' 2>/dev/null || true)"
-
+# The job summary above already carries it. `existing` was read near the top.
 if [ -n "$existing" ]; then
   gh api -X PATCH "repos/$R/issues/comments/$existing" -f body="$body" --silent 2>/dev/null \
     || echo "pr-guard: could not update the comment — the findings are in the job summary"

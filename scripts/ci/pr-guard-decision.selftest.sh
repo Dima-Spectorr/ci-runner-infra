@@ -221,6 +221,43 @@ guard_page() { # <connection name>
 expect 'max' "the pending-reviewer page is not truncated" \
   guard_page 'reviewRequests'
 
+# --- a head this guard already judged (IntegrateIT #46019) -------------------
+H=0123456789abcdef0123456789abcdef01234567
+J="$(printf '<!-- pr-guard -->\n<!-- pr-guard-head: %s -->\n## Pull-request guard' "$H")"
+expect 'skip'  "the comment names this head, advisory" guard_already_judged "$J" "$H" false false
+expect 'judge' "the comment names another head" \
+  guard_already_judged "$J" "fedcba9876543210fedcba9876543210fedcba98" false false
+expect 'judge' "no comment yet" guard_already_judged "" "$H" false false
+expect 'judge' "a comment from before the head marker" guard_already_judged '<!-- pr-guard -->' "$H" false false
+expect 'judge' "enforcing freshness never skips - the base moves under a fixed head" \
+  guard_already_judged "$J" "$H" true false
+expect 'judge' "enforcing overlap never skips" guard_already_judged "$J" "$H" false true
+expect 'judge' "a sha prefix is not the head" guard_already_judged "$J" "${H:0:12}" false false
+expect 'judge' "the marker quoted inside prose is not the marker" \
+  guard_already_judged "see <!-- pr-guard-head: $H --> here" "$H" false false
+expect 'judge' "an unreadable head" guard_already_judged "$J" "null" false false
+
+# The driver must WRITE the line it later reads, or the skip never fires. Its
+# render prints the marker from the same prefix variable the rule matches.
+guard_renders_head() {
+  # shellcheck disable=SC2016  # the driver's source text, matched literally
+  if grep -qF 'printf '"'"'%s%s -->\n'"'"' "$GUARD_HEAD_MARKER_PREFIX" "$HEAD_SHA"' "$DRV"; then
+    printf 'yes'
+  else
+    printf 'no'
+  fi
+}
+expect 'yes' "the comment renders the head marker the skip reads" guard_renders_head
+# ...and asks the rule before spending the calls it exists to save.
+guard_asks_first() {
+  local ask judge
+  ask="$(grep -n 'guard_already_judged ' "$DRV" | head -1 | cut -d: -f1)"
+  # shellcheck disable=SC2016  # the driver's source text, matched literally
+  judge="$(grep -n 'repos/\$R/compare/' "$DRV" | head -1 | cut -d: -f1)"
+  if [ -n "$ask" ] && [ -n "$judge" ] && [ "$ask" -lt "$judge" ]; then printf 'first'; else printf 'late(%s,%s)' "${ask:-none}" "${judge:-none}"; fi
+}
+expect 'first' "the already-judged check runs before the compare call" guard_asks_first
+
 printf 'pr-guard decision: %d checks pass' "$PASS"
 if [ "$FAIL" -gt 0 ]; then
   printf ', %d FAILED\n' "$FAIL"
