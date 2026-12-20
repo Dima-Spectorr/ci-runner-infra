@@ -98,6 +98,7 @@ consts=$(grep -E '^GIT_SEED_(NAME|MAX_AGE_SECONDS|STEP_TIMEOUT)=' "$SCRIPT")
 eval "$consts"
 CACHE_MASTER="$TMP/master"
 GIT_SEED_DIR="$TMP/opt/ci-git-seed"
+# shellcheck disable=SC2034  # read by the host functions eval'd above
 GIT_SEED_OK=""
 mkdir -p "$TMP/opt"
 LOG="$TMP/log"
