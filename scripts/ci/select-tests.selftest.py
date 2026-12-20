@@ -207,6 +207,21 @@ def ts_cases(root):
     p = subprocess.run([sys.executable, SELECTOR, "--no-such-flag"], capture_output=True, text=True, check=False)
     check("fail-safe: an unknown argument is a `full` record, not a crash",
           p.returncode == 0 and json.loads(p.stdout)["verdict"] == "full", None)
+    # A config that does not load: the change that edits it goes red, any other change stays fail-safe.
+    bad = tempfile.mkdtemp(prefix="sel-badcfg-")
+    try:
+        os.makedirs(os.path.join(bad, ".github"))
+        with open(os.path.join(bad, ".github", "ci-select.yml"), "w", encoding="utf-8") as fh:
+            fh.write("version: 1\ndiffCoverage:\n  waivers: ['src/**|45780|2099-01-01']\n")
+        for changed_file, want_rc in ((".github/ci-select.yml", 3), ("src/x.ts", 0)):
+            p = subprocess.run([sys.executable, SELECTOR, "--root", bad, "--changed-files", "-", "--lane-decision", LANE],
+                               input=changed_file + "\n", capture_output=True, text=True, check=False)
+            rec = json.loads(p.stdout)
+            check("fail-safe: a config that does not load, changed file %s: full record, exit %d" % (changed_file, want_rc),
+                  p.returncode == want_rc and rec["verdict"] == "full" and "selector error" in rec["reason"]
+                  and (("config_error" in rec and "::error" in p.stderr) if want_rc else "config_error" not in rec), rec)
+    finally:
+        shutil.rmtree(bad, ignore_errors=True)
     rec = select(root, [W + "feature/model.ts"], depth=4)
     expect("bounded: the config fan-out is unchanged without --closure",
            rec, "targets", must=[W + "other.test.ts"])
