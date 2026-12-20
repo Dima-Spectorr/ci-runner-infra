@@ -199,6 +199,48 @@ def cases(root, tmp):
     got = dc.added_lines(side, "base")
     check("added_lines: a `++ ` content line is not a file header", got == {"notes.txt": {2, 6}}, got)
 
+    # #1920: a moved file counts only the lines edited at its new path. A
+    # service split moves files across directories unchanged; old test gaps
+    # in them must not fail T1.
+    moves = os.path.join(tmp, "moves")
+    os.makedirs(moves)
+    git(moves, "init", "-q")
+    body = "".join("export const v%d = %d;\n" % (i, i) for i in range(1, 13))
+    write(moves, {
+        ".github/ci-select.yml": "version: 1\ndiffCoverage:\n  enabled: true\n",
+        "apps/admin-api/src/x.ts": body,
+        "apps/admin-api/src/lineage-reads.ts": body.replace("v", "r"),
+        "apps/admin-api/src/edited.ts": body.replace("v", "e"),
+    })
+    git(moves, "add", "-A")
+    git(moves, "commit", "-qm", "base")
+    git(moves, "tag", "base")
+    os.makedirs(os.path.join(moves, "packages", "foo", "src"))
+    os.makedirs(os.path.join(moves, "apps", "admin-api", "src", "lineage"))
+    git(moves, "mv", "apps/admin-api/src/x.ts", "packages/foo/src/x.ts")
+    git(moves, "mv", "apps/admin-api/src/lineage-reads.ts", "apps/admin-api/src/lineage/lineage-reads.ts")
+    git(moves, "mv", "apps/admin-api/src/edited.ts", "packages/foo/src/edited.ts")
+    edited = body.replace("v", "e").splitlines(True)
+    for i in (2, 6, 10):   # lines 3, 7, 11
+        edited[i] = "export const e%d = %d * 2;\n" % (i + 1, i + 1)
+    write(moves, {"packages/foo/src/edited.ts": "".join(edited),
+                  "packages/foo/src/fresh.ts": "export const a = 1;\nexport const b = 2;\n"})
+    git(moves, "add", "-A")
+    git(moves, "commit", "-qm", "head")
+    got = dc.added_lines(moves, "base")
+    shown = {k: sorted(v) for k, v in got.items()}
+    check("added_lines: a pure rename across directories counts 0 changed lines",
+          "packages/foo/src/x.ts" not in got and "apps/admin-api/src/x.ts" not in got, shown)
+    check("added_lines: a pure rename within a package counts 0 changed lines",
+          not any("lineage-reads" in f for f in got), shown)
+    check("added_lines: a rename plus a 3-line edit counts exactly those 3 lines",
+          got.get("packages/foo/src/edited.ts") == {3, 7, 11}, shown)
+    check("added_lines: a new file counts fully", got.get("packages/foo/src/fresh.ts") == {1, 2}, shown)
+    rc, res, out = run(moves, os.path.join(tmp, "absent"), targets=[])
+    unc = {e["file"]: e["lines"] for e in res.get("uncovered", [])}
+    check("T1: a pure move fails nothing; only the edited and the new lines are uncovered",
+          rc == 1 and unc == {"packages/foo/src/edited.ts": ["3", "7", "11"], "packages/foo/src/fresh.ts": ["1-2"]}, res)
+
     os.makedirs(os.path.join(tmp, "empty", "0"))
     rc, res, out = run(root, os.path.join(tmp, "empty"))
     check("error: a coverage directory holding no report is an error", rc == 1 and res["status"] == "error", res)

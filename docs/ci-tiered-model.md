@@ -287,7 +287,9 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
   selected test executed fails T1 — a selection miss (widen) or a missing
   test (the PR is not ready) — unless a waiver whose date has not passed
   covers its file. A file no selected test loaded counts every changed code
-  line; a type-only TypeScript module counts none. An unreadable or missing
+  line; a type-only TypeScript module counts none. A renamed or moved file
+  (git rename detection, default similarity, no copy detection) counts only
+  the lines edited at its new path: a pure move counts none. An unreadable or missing
   report is `error`, never a pass. A `full` verdict runs no T1, so it is
   `not-run`; so is a custom `t1-command` that hands its selection to T2
   unrun and writes `$CI_COVERAGE_DIR/deferred` saying why (an empty one is
