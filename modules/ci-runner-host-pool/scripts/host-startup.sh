@@ -4543,16 +4543,9 @@ CACHE_STAGE="/opt/.ci-cache-incoming"
 # One subdirectory per tool, named for the tool rather than for the language, so
 # a tree lifted off a host is self-describing.
 #
-# NO `git-seed` (#1859, retired by #1876), and it must not come back as it was.
-# It shipped a ONE-commit pack that every slot borrowed through
-# GIT_ALTERNATE_OBJECT_DIRECTORIES. A borrowing repository never reads an
-# alternate's `shallow` file, so a depth-limited fetch's connectivity check
-# walked the seed commit's missing parents and died on every checkout once main
-# was two commits past the seed ("Failed to traverse parents of commit <seed>",
-# "remote did not send all necessary objects"). An old snapshot that still
-# carries `git-seed/` has it dropped with the staging tree, because only names
-# on this list reach the master (scripts/ci/git-seed-retired.selftest.sh).
-CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer action-archives terraform-plugins)
+# `git-seed` is input to install_git_seed, never a slot's cache: it carries the
+# default branch's FULL history as one pack (#1859, redesigned after #1876).
+CACHE_DIRS=(npm yarn pnpm-store go-mod pip uv m2 nuget composer action-archives git-seed terraform-plugins)
 
 # How far a snapshot is allowed to expand, and why it has a floor.
 #
@@ -4882,12 +4875,134 @@ hydrate_shared_cache() {
   CACHE_VERDICT=""
   CACHE_STARTED=$(date +%s)
   hydrate_shared_cache_bounded || rc=$?
+  install_git_seed
   install_action_archives
   publish_cache_telemetry
   unset CACHE_TOKEN CACHE_DEADLINE CACHE_VERDICT CACHE_STARTED \
-        CACHE_SNAP_AGE_HOURS CACHE_SNAP_BYTES CACHE_DIRS_MOVED \
+        CACHE_SNAP_AGE_HOURS CACHE_SNAP_BYTES CACHE_DIRS_MOVED GIT_SEED_VERDICT \
         ACTION_ARCHIVES_VERDICT
   return "$rc"
+}
+
+# THE GIT OBJECT SEED (#1859, redesigned after #1876): a snapshot's `git-seed/`
+# becomes a read-only bare repository every slot borrows objects from through
+# GIT_ALTERNATE_OBJECT_DIRECTORIES, so actions/checkout fetches only the commits
+# made since the seed instead of the whole tree from github.com. The snapshot
+# arrives over Private Google Access, so the seed never crosses the internet
+# egress path.
+#
+# NEVER A SHALLOW STORE. A borrowing repository never reads an alternate's
+# `shallow` file: the first seed was one commit deep, and every depth-1 fetch of
+# a commit two or more past it died in the connectivity check walking the seed
+# commit's missing parents ("Failed to traverse parents of commit <seed>",
+# #1876). So the seed carries the default branch's WHOLE history, and the host
+# proves it: the walk from the seed ref must reach every object with no
+# `shallow` file present, and git_seed_env refuses to lend a store that has one.
+#
+# NOTHING SHIPPED IS TRUSTED: git does NOT re-hash an object it reads from an
+# alternate, so only the pack's BYTES cross over. The repository is built here
+# from an empty template and `index-pack` regenerates the index by hashing every
+# object itself.
+#
+# FAILS CLOSED TOWARD CORRECTNESS: a seed may only fail to save bytes, never fail
+# a checkout. Missing, stale, shallow, corrupt or too slow to verify — the
+# repository is removed, one line is logged, `ci_cache_git_seed` carries the
+# reason, and slots fetch exactly as they did without it. The master copy is
+# deleted whatever happened, before lock_shared_cache seals the master;
+# seed_slot_cache never copies it.
+GIT_SEED_NAME="git-seed"
+GIT_SEED_DIR="/opt/ci-git-seed"
+GIT_SEED_OK=""
+# Older than this the seed saves little, and the snapshot's own age bound should
+# have refused it already; refused rather than lent.
+GIT_SEED_MAX_AGE_SECONDS=$((14 * 86400))
+# index-pack and the history walk each get this long. A host that cannot finish
+# them boots without the seed rather than holding registration open.
+GIT_SEED_STEP_TIMEOUT=180
+install_git_seed() {
+  local src="$CACHE_MASTER/$GIT_SEED_NAME" sha
+  GIT_SEED_OK=""
+  # A previous boot's seed is not carried over: what vouched for it is gone.
+  rm -rf "$GIT_SEED_DIR"
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    GIT_SEED_VERDICT="absent"
+    return 0
+  fi
+  if [ -d "$src" ] && [ ! -L "$src" ] && [ -z "$(ls -A "$src" 2>/dev/null)" ]; then
+    # The publisher ships the directory empty when it was not asked for a seed.
+    GIT_SEED_VERDICT="absent"
+  elif sha=$(git_seed_build "$src"); then
+    GIT_SEED_OK=1
+    GIT_SEED_VERDICT="installed"
+    log "git seed installed at $GIT_SEED_DIR (main at $sha, full history) — slots borrow its objects"
+  else
+    GIT_SEED_VERDICT="${sha:-refused}"
+    rm -rf "$GIT_SEED_DIR"
+    log "git seed refused ($GIT_SEED_VERDICT) — slots fetch without it"
+  fi
+  rm -rf "$src"
+  return 0
+}
+
+# On success prints the seed commit; on refusal prints the reason. Either way
+# the caller has one word for its log line and the verdict series.
+git_seed_build() { # <src>
+  local src="$1" sha n f ct now
+  # Exactly two entries, both regular files, by name. find counts a symlink, a
+  # dotfile and a directory alike, so anything extra makes the count wrong.
+  if [ ! -d "$src" ] || [ -L "$src" ]; then printf 'not-a-directory'; return 1; fi
+  n=$(find "$src" -mindepth 1 -maxdepth 1 | wc -l)
+  if [ "$n" -ne 2 ]; then printf 'wrong-entries'; return 1; fi
+  for f in seed.ref seed.pack; do
+    if [ ! -f "$src/$f" ] || [ -L "$src/$f" ]; then printf 'wrong-entries'; return 1; fi
+  done
+  sha=$(head -c 41 "$src/seed.ref" | tr -d '\n')
+  if [ "$(wc -c <"$src/seed.ref")" -gt 41 ] || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'bad-ref'; return 1
+  fi
+  if ! git init -q --bare --template= "$GIT_SEED_DIR" >/dev/null 2>&1; then
+    printf 'init-failed'; return 1
+  fi
+  # The index is REGENERATED: index-pack hashes every object from its content.
+  if ! timeout -k 10 "$GIT_SEED_STEP_TIMEOUT" git -C "$GIT_SEED_DIR" index-pack --stdin \
+       <"$src/seed.pack" >/dev/null 2>&1; then
+    printf 'bad-pack'; return 1
+  fi
+  if ! git -C "$GIT_SEED_DIR" update-ref refs/heads/main "$sha" >/dev/null 2>&1; then
+    printf 'ref-not-in-pack'; return 1
+  fi
+  # No `shallow` file can exist in a repository built from an empty template;
+  # checked anyway, because the walk below proves nothing in a shallow one.
+  if [ -e "$GIT_SEED_DIR/shallow" ]; then printf 'shallow'; return 1; fi
+  # The WHOLE history, every tree and blob, through the recomputed ids. A
+  # one-commit (shallow) pack fails here on its first missing parent — the same
+  # walk a borrower's connectivity check would have died on.
+  if ! timeout -k 10 "$GIT_SEED_STEP_TIMEOUT" git -C "$GIT_SEED_DIR" rev-list --objects "$sha" \
+       >/dev/null 2>&1; then
+    printf 'incomplete-history'; return 1
+  fi
+  ct=$(git -C "$GIT_SEED_DIR" log -1 --format=%ct "$sha" 2>/dev/null)
+  now=$(date +%s)
+  if [[ ! "$ct" =~ ^[0-9]+$ ]] || [ $((now - ct)) -gt "$GIT_SEED_MAX_AGE_SECONDS" ]; then
+    printf 'stale'; return 1
+  fi
+  if ! chown -Rh root:root "$GIT_SEED_DIR" || ! chmod -R go-w,go+rX "$GIT_SEED_DIR"; then
+    printf 'seal-failed'; return 1
+  fi
+  # Slots run as ci-sN and the seed is root's. System-wide and not GIT_CONFIG_*:
+  # the merge lane passes its auth header through those variables.
+  if ! git config --system --replace-all safe.directory "$GIT_SEED_DIR" "^$GIT_SEED_DIR\$"; then
+    printf 'config-failed'; return 1
+  fi
+  printf '%s' "$sha"
+}
+
+# The slot unit's line, only for a seed this boot built and verified, and never
+# for a store that has a `shallow` file, whoever put it there.
+git_seed_env() {
+  [ -n "${GIT_SEED_OK:-}" ] || return 0
+  [ -d "$GIT_SEED_DIR/objects/pack" ] && [ ! -e "$GIT_SEED_DIR/shallow" ] || return 0
+  printf 'Environment=GIT_ALTERNATE_OBJECT_DIRECTORIES=%s/objects\n' "$GIT_SEED_DIR"
 }
 
 # THE ACTION ARCHIVE CACHE (#1859): a snapshot's `action-archives/` holds pinned
@@ -4985,6 +5100,8 @@ publish_cache_telemetry() {
     && queue_series "ci_cache_snapshot_bytes" "$CACHE_SNAP_BYTES"
   [ -n "${CACHE_DIRS_MOVED:-}" ] \
     && queue_series "ci_cache_dirs_hydrated" "$CACHE_DIRS_MOVED"
+  [ -n "${GIT_SEED_VERDICT:-}" ] \
+    && queue_series "ci_cache_git_seed" 1 "\"verdict\":\"$(ts_label_value "$GIT_SEED_VERDICT")\""
   [ -n "${ACTION_ARCHIVES_VERDICT:-}" ] \
     && queue_series "ci_cache_action_archives" 1 "\"verdict\":\"$(ts_label_value "$ACTION_ARCHIVES_VERDICT")\""
 
@@ -5459,6 +5576,8 @@ seed_slot_cache() {
   rm -f "$dst/.ready"
 
   for d in "${CACHE_DIRS[@]}"; do
+    # Input to install_git_seed, never a slot's cache: it has its own read-only home.
+    [ "$d" = "$GIT_SEED_NAME" ] && continue
     # The action archives: executed content, never in a writable cache.
     [ "$d" = "$ACTION_ARCHIVES_NAME" ] && continue
     src="$CACHE_MASTER/$d"
@@ -7156,6 +7275,8 @@ install_slot() {
   local TOOL_ENV; TOOL_ENV=$(tool_cache_env "$idx")
   # Empty unless this boot checked and sealed the action archives.
   local ARCHIVE_ENV; ARCHIVE_ENV=$(action_archives_env)
+  # Empty unless this boot built and verified a full-history git seed.
+  local SEED_ENV; SEED_ENV=$(git_seed_env)
 
   # What makes the remote build cache seamless: the repository sets nothing, and
   # a workflow that never heard of this fleet gets cache hits because `turbo`
@@ -7277,6 +7398,7 @@ BindReadOnlyPaths=/etc/netns/$(slot_netns "$idx")/resolv.conf:/etc/resolv.conf
 $BROKER_ENV
 $CACHE_ENV
 $TOOL_ENV
+$SEED_ENV
 $ARCHIVE_ENV
 $TURBO_ENV
 $SHARE_ENV

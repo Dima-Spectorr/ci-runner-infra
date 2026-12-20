@@ -1071,13 +1071,22 @@ and is alerted on), and everything else
 taken. Age and size are recorded **before** the bounds that may reject the
 snapshot, so a `too-old` verdict arrives with the number that produced it.
 
-**The git object seed is retired** (#1876). Snapshots used to carry a one-commit
-pack that every slot borrowed through `GIT_ALTERNATE_OBJECT_DIRECTORIES`; a
-borrowing repository never reads an alternate's `shallow` file, so every
-depth-limited checkout failed with "Failed to traverse parents of commit <seed>"
-once main moved two commits past it. A host now drops any `git-seed/` a snapshot
-still carries. Why, and what any replacement must prove first:
-[docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-git-object-seed--retired-1876).
+**The git object seed** (#1859, redesigned after #1876). A snapshot built with
+`CACHE_GIT_SEED_REPO` (a `fetch-depth: 0` checkout) also carries the default
+branch's FULL history as one pack. A Linux host turns it into a read-only bare
+repository at `/opt/ci-git-seed` and points every slot at it with
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, so a checkout fetches only the commits made
+since the seed — over Private Google Access instead of the internet egress path.
+Measured on a 28k-file monorepo with a seed one day (287 commits) behind: a
+depth-1 fetch fell from 145.7 MB to 51.6 MB. It is never a shallow store: the
+first seed was one commit deep and broke every depth-1 checkout (#1876), so the
+publisher refuses a shallow or partial checkout, and the host walks the whole
+history through ids it recomputed itself before lending anything. It fails
+closed toward correctness — a missing, stale, shallow or corrupt seed boots the
+host without it, never fails a job — and reports `ci_cache_git_seed{verdict}`
+(Windows says `unsupported`). A workflow that sets
+`GIT_ALTERNATE_OBJECT_DIRECTORIES: ''` opts out. Details:
+[docs/publishing-a-cache-snapshot.md](docs/publishing-a-cache-snapshot.md#the-git-object-seed-optional-linux-pools).
 
 **The action archive cache** (#1859). A snapshot built with
 `CACHE_ACTION_ARCHIVES_REPO` also carries the tarball of every action the
