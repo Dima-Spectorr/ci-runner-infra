@@ -1013,6 +1013,21 @@ def impact_unit_cases():
     spec = importlib.util.spec_from_file_location("select_tests", SELECTOR)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # ts_specifiers: the keyword leads its regex and the word boundary is checked
+    # in code - the same matches a leading \\b gave, found 4x faster.
+    every, rt = mod.ts_specifiers(
+        "reimport('a'); xfrom 'b'; $from('c'); import('d');\n"
+        "import type { T } from 'e'; import { v } from 'f';\n"
+        "import type { U } from 'g'; import { w } from 'g';\n"
+        "export type * from 'h'; const k = myimport('i');\n")
+    check("ts_specifiers: a keyword inside a longer word is not an import",
+          not ({"a", "b", "i"} & every), None)
+    check("ts_specifiers: `$` before a keyword is still a boundary, as with \\b",
+          "c" in every and "d" in every, None)
+    check("ts_specifiers: a specifier only in type statements is type-only",
+          {"e", "h"} <= every and not ({"e", "h"} & rt), None)
+    check("ts_specifiers: a specifier imported both ways is runtime",
+          {"f", "g"} <= rt, None)
     # git_show: absent at base is None; present but unreadable (a blob a
     # partial clone lacks) raises, so the adapter widens instead of reading "".
     gs = tempfile.mkdtemp(prefix="gitshow-")

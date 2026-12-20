@@ -603,21 +603,46 @@ class Graph:
 #   import 'y'    side-effect import; import('y') literal dynamic import
 #   require('y') / vi.mock('y') / jest.mock / importActual / requireActual …
 #                 each names a module whose change changes what the test sees
+#
+# The keyword alternation LEADS each pattern and the word boundary in front of it
+# is checked in code (_bounded): a leading `\b` stops the regex engine from
+# skipping ahead to a keyword's first letter, and on a 18k-file workspace the two
+# scans below cost 28 s that way against 7 s this way, with identical results on
+# every file (measured 2026-12-20, IntegrateIT #45929).
 TS_IMPORT_RE = re.compile(
-    r"\b(?:from|import|require|requireActual|importActual|importMock|requireMock|"
+    r"(?:from|import|require|requireActual|importActual|importMock|requireMock|"
     r"mock|doMock|unmock|createMockFromModule|resolve)\s*\(?\s*"
     r"""(['"`])([^'"`\n\\$]{1,400})\1""")
 # `import type X from 'y'`, `import type { X } from 'y'`, `import type * as N
 # from 'y'`, `export type { X } from 'y'`, `export type * from 'y'` - the
 # statement forms every emitter erases (see --closure above).
 TS_TYPE_ONLY_RE = re.compile(
-    r"\b(?:import|export)\s+type\s+(?:\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?|[\w$]+)\s*"
+    r"(?:import|export)\s+type\s+(?:\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?|[\w$]+)\s*"
     r"""from\s*(['"`])[^'"`\n]{1,400}\1""")
 _TS_REL_LITERAL = re.compile(r"""(['"`])(\.{1,2}/[^'"`\n$]+)\1""")
 
 
+def _bounded(rx, text):
+    """rx's matches that start at a word boundary - what a leading `\\b` gave."""
+    for m in rx.finditer(text):
+        s = m.start()
+        if s and (text[s - 1].isalnum() or text[s - 1] == "_"):
+            continue
+        yield m
+
+
 def ts_specifiers(text):
-    return {m.group(2).split("?")[0] for m in TS_IMPORT_RE.finditer(text)}
+    """(every specifier, the runtime ones): a specifier is type-only when each of
+    its imports sits inside an `import type` / `export type` statement."""
+    spans = [m.span() for m in _bounded(TS_TYPE_ONLY_RE, text)] if "type" in text else []
+    every, runtime = set(), set()
+    for m in _bounded(TS_IMPORT_RE, text):
+        spec = m.group(2).split("?")[0]
+        every.add(spec)
+        s = m.start()
+        if not spans or not any(a <= s < b for a, b in spans):
+            runtime.add(spec)
+    return every, runtime
 
 
 class TsResolver:
@@ -800,8 +825,8 @@ def build_ts(root, files, graph, is_test, missing_index):
             tests_by_pkg.setdefault(res.package_of(f), []).append(f)
     for f in src:
         text = read_text(root, f)
-        runtime = ts_specifiers(TS_TYPE_ONLY_RE.sub("", text))
-        for spec in ts_specifiers(text):
+        specs, runtime = ts_specifiers(text)
+        for spec in specs:
             r = res.resolve(spec, f)
             if r is None:
                 continue
