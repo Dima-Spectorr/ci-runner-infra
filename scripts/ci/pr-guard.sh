@@ -31,6 +31,14 @@ MAX_COMPARE="${MAX_COMPARE:-30}"
 R="$GITHUB_REPOSITORY"
 MARKER='<!-- pr-guard -->'
 
+# THE SHARED BUDGET, MEASURED ONCE PER RUN (IntegrateIT #46019). This runs on
+# the caller's GITHUB_TOKEN, ~1,000 REST calls an hour shared by every workflow
+# in the repository, and on 2026-12-20 the guard went red with "API rate limit
+# exceeded for installation" while only estimates existed of who spent it.
+# GET /rate_limit is not counted against the budget.
+gh api rate_limit --jq '"pr-guard: github-token-budget core \(.resources.core.remaining)/\(.resources.core.limit) used=\(.resources.core.used) reset=\(.resources.core.reset | todate) graphql \(.resources.graphql.remaining)/\(.resources.graphql.limit)"' 2>/dev/null \
+  || echo "pr-guard: github-token-budget unreadable"
+
 pr="$(gh api "repos/$R/pulls/$PR_NUMBER")"
 BASE="$(jq -r '.base.ref' <<<"$pr")"
 HEAD_SHA="$(jq -r '.head.sha' <<<"$pr")"
@@ -174,6 +182,34 @@ else
     "$guard_reviews" "$guard_pending")
 fi
 
+# --- this guard's own comment, read once --------------------------------------
+# Read HERE, after the reviewer re-request above and before the compare and
+# overlap reads, because it says which head was last judged: a run on that same
+# head (a re-run, a reopen, a ready-for-review after a draft toggle) stops now
+# instead of repeating those reads (IntegrateIT #46019). Only those reads are
+# skipped: the re-request has already run, and `guard_already_judged` never
+# skips while either switch enforces. An unreadable list is no comment.
+#
+# ONLY THIS GUARD'S OWN COMMENT COUNTS. Anyone who can comment can post a body
+# starting with the marker and naming the current head; trusting it would let
+# them switch the guard off for their push. `guard_own_comment` accepts only a
+# Bot account named GUARD_COMMENT_AUTHOR whose comment was made through the
+# GitHub App of the same name. This driver posts with the workflow's
+# `github.token`, which comments as `github-actions[bot]` via the
+# `github-actions` app (read off a real guard comment, IntegrateIT#46015,
+# 2026-12-20). A human account cannot be of type Bot, and no other App can
+# carry that slug.
+GUARD_COMMENT_AUTHOR="${GUARD_COMMENT_AUTHOR:-github-actions[bot]}"
+all_comments="$(gh api --paginate "repos/$R/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
+  | jq -c -s 'add // []' 2>/dev/null || true)"
+existing_json="$(guard_own_comment "$all_comments" "$MARKER" "$GUARD_COMMENT_AUTHOR")"
+existing="$(jq -r '.id // empty' <<<"$existing_json" 2>/dev/null || true)"
+existing_body="$(jq -r '.body // empty' <<<"$existing_json" 2>/dev/null || true)"
+if [ "$(guard_already_judged "$existing_body" "$HEAD_SHA" "$ENFORCE_FRESHNESS" "$ENFORCE_OVERLAP")" = "skip" ]; then
+  echo "pr-guard: #$PR_NUMBER head ${HEAD_SHA:0:8} was already judged (comment $existing) — nothing new to say"
+  exit 0
+fi
+
 # --- how stale is it? --------------------------------------------------------
 # `|| true` is safe here ONLY because `guard_freshness` re-validates: anything
 # that is not a plain number becomes `unknown`, which never fails the run. That
@@ -255,7 +291,10 @@ echo "pr-guard: overlap $overlap"
 # `merge-lane.sh`.
 # shellcheck disable=SC2016
 render() {
-  printf '%s\n## Pull-request guard\n\n' "$MARKER"
+  printf '%s\n' "$MARKER"
+  # The head this comment judged, read back by `guard_already_judged` above.
+  printf '%s%s -->\n' "$GUARD_HEAD_MARKER_PREFIX" "$HEAD_SHA"
+  printf '## Pull-request guard\n\n'
 
   case "$freshness" in
     ok:*)      printf -- '- **Base** — up to date with `%s`.\n' "$BASE" ;;
@@ -308,11 +347,7 @@ fi
 # `|| true` around both calls on purpose: a fork's `GITHUB_TOKEN` is read-only,
 # so a pull request from a fork cannot be commented on, and refusing to run the
 # CHECK because we could not publish the ADVICE would be the wrong way round.
-# The job summary above already carries it.
-existing="$(gh api --paginate "repos/$R/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
-  | jq -r -s --arg m "$MARKER" \
-      '(add // []) | map(select(.body | startswith($m))) | .[0].id // empty' 2>/dev/null || true)"
-
+# The job summary above already carries it. `existing` was read near the top.
 if [ -n "$existing" ]; then
   gh api -X PATCH "repos/$R/issues/comments/$existing" -f body="$body" --silent 2>/dev/null \
     || echo "pr-guard: could not update the comment — the findings are in the job summary"

@@ -221,6 +221,81 @@ guard_page() { # <connection name>
 expect 'max' "the pending-reviewer page is not truncated" \
   guard_page 'reviewRequests'
 
+# --- a head this guard already judged (IntegrateIT #46019) -------------------
+H=0123456789abcdef0123456789abcdef01234567
+J="$(printf '<!-- pr-guard -->\n<!-- pr-guard-head: %s -->\n## Pull-request guard' "$H")"
+expect 'skip'  "the comment names this head, advisory" guard_already_judged "$J" "$H" false false
+expect 'judge' "the comment names another head" \
+  guard_already_judged "$J" "fedcba9876543210fedcba9876543210fedcba98" false false
+expect 'judge' "no comment yet" guard_already_judged "" "$H" false false
+expect 'judge' "a comment from before the head marker" guard_already_judged '<!-- pr-guard -->' "$H" false false
+expect 'judge' "enforcing freshness never skips - the base moves under a fixed head" \
+  guard_already_judged "$J" "$H" true false
+expect 'judge' "enforcing overlap never skips" guard_already_judged "$J" "$H" false true
+expect 'judge' "a sha prefix is not the head" guard_already_judged "$J" "${H:0:12}" false false
+expect 'judge' "the marker quoted inside prose is not the marker" \
+  guard_already_judged "see <!-- pr-guard-head: $H --> here" "$H" false false
+expect 'judge' "an unreadable head" guard_already_judged "$J" "null" false false
+
+# Only the guard's OWN comment may carry the marker that skips (security review
+# on ci-runner-infra#1917): anyone can post a body naming the current head.
+A='github-actions[bot]'
+mk() { # <login> <type> <app-slug> <body>
+  jq -cn --arg l "$1" --arg t "$2" --arg s "$3" --arg b "$4" \
+    '{id: 1, user: {login: $l, type: $t}, body: $b} + (if $s == "" then {} else {performed_via_github_app: {slug: $s}} end)'
+}
+own="$(mk "$A" Bot github-actions "$J")"
+judged_from() { # <comments-json-array>
+  guard_already_judged "$(guard_own_comment "$1" '<!-- pr-guard -->' "$A" | jq -r '.body // empty')" "$H" false false
+}
+expect 'skip'  "the guard's own marker skips" judged_from "[$own]"
+expect 'judge' "a spoofed marker from a user does not skip" judged_from "[$(mk mallory User '' "$J")]"
+expect 'judge' "a user named like the bot is still a User" judged_from "[$(mk "$A" User '' "$J")]"
+expect 'judge' "another App's bot does not skip" judged_from "[$(mk "$A" Bot evil-app "$J")]"
+expect 'judge' "a Bot login with no App does not skip" judged_from "[$(mk "$A" Bot '' "$J")]"
+expect 'skip'  "a spoof posted first does not hide the guard's own comment" \
+  judged_from "[$(mk mallory User '' "$J"),$own]"
+expect 'judge' "a spoof cannot outrank the guard's own comment on an older head" \
+  judged_from "[$(mk mallory User '' "$J"),$(mk "$A" Bot github-actions '<!-- pr-guard -->
+<!-- pr-guard-head: fedcba9876543210fedcba9876543210fedcba98 -->')]"
+expect 'judge' "an unreadable comment list" judged_from 'not json'
+
+# The driver must WRITE the line it later reads, or the skip never fires. Its
+# render prints the marker from the same prefix variable the rule matches.
+guard_renders_head() {
+  # shellcheck disable=SC2016  # the driver's source text, matched literally
+  if grep -qF 'printf '"'"'%s%s -->\n'"'"' "$GUARD_HEAD_MARKER_PREFIX" "$HEAD_SHA"' "$DRV"; then
+    printf 'yes'
+  else
+    printf 'no'
+  fi
+}
+expect 'yes' "the comment renders the head marker the skip reads" guard_renders_head
+# ...and asks the rule before spending the calls it exists to save.
+guard_asks_first() {
+  local ask judge
+  ask="$(grep -n 'guard_already_judged ' "$DRV" | head -1 | cut -d: -f1)"
+  # shellcheck disable=SC2016  # the driver's source text, matched literally
+  judge="$(grep -n 'repos/\$R/compare/' "$DRV" | head -1 | cut -d: -f1)"
+  if [ -n "$ask" ] && [ -n "$judge" ] && [ "$ask" -lt "$judge" ]; then printf 'first'; else printf 'late(%s,%s)' "${ask:-none}" "${judge:-none}"; fi
+}
+expect 'first' "the already-judged check runs before the compare call" guard_asks_first
+# ...but AFTER the stale-reviewer re-request: the skip may save only the
+# compare and overlap reads, never an action with an effect.
+guard_asks_after_rereview() {
+  local rr ask
+  rr="$(grep -n 'done < <(guard_rereview ' "$DRV" | head -1 | cut -d: -f1)"
+  ask="$(grep -n 'guard_already_judged ' "$DRV" | head -1 | cut -d: -f1)"
+  if [ -n "$rr" ] && [ -n "$ask" ] && [ "$rr" -lt "$ask" ]; then printf 'after'; else printf 'before(%s,%s)' "${rr:-none}" "${ask:-none}"; fi
+}
+expect 'after' "the already-judged check runs after the reviewer re-request" guard_asks_after_rereview
+# ...and the driver reads the head only from the comment `guard_own_comment` picked.
+guard_filters_author() {
+  # shellcheck disable=SC2016  # the driver's source text, matched literally
+  if grep -q 'existing_json="$(guard_own_comment ' "$DRV" && ! grep -q 'map(select(.body | startswith' "$DRV"; then printf 'own'; else printf 'unfiltered'; fi
+}
+expect 'own' "the driver selects only the guard's own comment" guard_filters_author
+
 printf 'pr-guard decision: %d checks pass' "$PASS"
 if [ "$FAIL" -gt 0 ]; then
   printf ', %d FAILED\n' "$FAIL"
