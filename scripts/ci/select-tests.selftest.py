@@ -1013,6 +1013,19 @@ def impact_unit_cases():
     spec = importlib.util.spec_from_file_location("select_tests", SELECTOR)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # _Word: the substring pre-check before the case-insensitive word regex
+    # never changes a result - it agrees with the bare regex on every case,
+    # including the two non-ASCII letters `re.I` folds to ASCII (IntegrateIT#45929).
+    import re as _re
+    texts = ["SELECT * FROM Order_Items", "orderItemsTotal", "my_order_items_x", "$order_items",
+             "ORDER_\u0131TEMS", "order_\u017fhip", "order_ship", "", "x order_items y"]
+    for w in ["order_items", "orderItems", "order_ship", "\u00e9tat"]:
+        bare = _re.compile(r"(?<![\w$])%s(?![\w$])" % _re.escape(w), _re.I)
+        ww = mod._Word(w)
+        for t in texts + ["\u00c9TAT ok"]:
+            low = t.lower().translate(mod._LOWER_FOLD)
+            check("_Word(%r) on %r: pre-checked search agrees with the bare regex" % (w, t),
+                  bool(ww.search(t, low)) == bool(bare.search(t)) == bool(ww.search(t)))
     # ts_specifiers: the keyword leads its regex and the word boundary is checked
     # in code - the same matches a leading \\b gave, found 4x faster.
     every, rt = mod.ts_specifiers(
