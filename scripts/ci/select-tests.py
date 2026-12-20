@@ -513,9 +513,23 @@ def read_text(root, rel):
 
 
 _lower_cache = {}
-# The two non-ASCII characters `re.I` matches to an ASCII letter that
-# str.lower() leaves alone: dotless i and long s.
-_LOWER_FOLD = str.maketrans({"\u0131": "i", "\u017f": "s"})
+# The three non-ASCII characters `re.I` matches to an ASCII letter that
+# str.lower() does not turn into it: dotless i and long s, which lower() leaves
+# alone, and dotted capital I, which lower() turns into "i" plus a combining dot
+# (so "order_items" spelled with it used to miss the substring test while the
+# regex matched - a narrower selection). Found by comparing re.I against this
+# fold over every code point; the self-test keeps that comparison.
+_LOWER_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s"})
+
+
+def _fold(text):
+    """text lowercased the way `re.I` folds ASCII. str.translate walks the text
+    character by character - 16 ms on a 730 KB file, 7 of the 46 s a migration
+    selection took (IntegrateIT #45974) - so it runs only on the rare text that
+    holds one of the three characters; an ASCII text is checked in one pass."""
+    if not text.isascii() and ("\u0130" in text or "\u0131" in text or "\u017f" in text):
+        text = text.translate(_LOWER_FOLD)
+    return text.lower()
 
 
 def read_lower(root, rel):
@@ -523,7 +537,7 @@ def read_lower(root, rel):
     test that runs before a case-insensitive word regex."""
     key = (root, rel)
     if key not in _lower_cache:
-        _lower_cache[key] = read_text(root, rel).lower().translate(_LOWER_FOLD)
+        _lower_cache[key] = _fold(read_text(root, rel))
     return _lower_cache[key]
 
 
@@ -541,7 +555,7 @@ class _Word:
     def search(self, text, low=None):
         if self.lit is not None:
             if low is None:
-                low = text.lower().translate(_LOWER_FOLD)
+                low = _fold(text)
             if self.lit not in low:
                 return None
         return self.rx.search(text)

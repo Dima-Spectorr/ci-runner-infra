@@ -1018,14 +1018,29 @@ def impact_unit_cases():
     # including the two non-ASCII letters `re.I` folds to ASCII (IntegrateIT#45929).
     import re as _re
     texts = ["SELECT * FROM Order_Items", "orderItemsTotal", "my_order_items_x", "$order_items",
-             "ORDER_\u0131TEMS", "order_\u017fhip", "order_ship", "", "x order_items y"]
+             "ORDER_\u0131TEMS", "ORDER_\u0130TEMS", "order_\u017fhip", "order_ship", "", "x order_items y"]
     for w in ["order_items", "orderItems", "order_ship", "\u00e9tat"]:
         bare = _re.compile(r"(?<![\w$])%s(?![\w$])" % _re.escape(w), _re.I)
         ww = mod._Word(w)
         for t in texts + ["\u00c9TAT ok"]:
-            low = t.lower().translate(mod._LOWER_FOLD)
+            low = mod._fold(t)
             check("_Word(%r) on %r: pre-checked search agrees with the bare regex" % (w, t),
                   bool(ww.search(t, low)) == bool(bare.search(t)) == bool(ww.search(t)))
+    # _fold over EVERY code point: wherever `re.I` matches a character to an
+    # ASCII letter, the fold holds that letter - so the substring pre-check can
+    # never miss what the regex finds (dotted capital I did, IntegrateIT #45974).
+    any_letter = _re.compile(r"[a-z]", _re.I)
+    misses = []
+    for cp in range(0x80, 0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        c = chr(cp)
+        if any_letter.fullmatch(c):
+            folded = mod._fold(c)
+            misses += [hex(cp) for a in "abcdefghijklmnopqrstuvwxyz"
+                       if _re.fullmatch(a, c, _re.I) and folded != a]
+    check("_fold: every character re.I folds to an ASCII letter folds to it here (%s)" % misses, not misses)
+    check("_fold: an ASCII text is lowercased as is", mod._fold("Order_Items") == "order_items")
     # ts_specifiers: the keyword leads its regex and the word boundary is checked
     # in code - the same matches a leading \\b gave, found 4x faster.
     every, rt = mod.ts_specifiers(
