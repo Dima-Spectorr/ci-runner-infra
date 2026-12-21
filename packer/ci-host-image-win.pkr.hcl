@@ -196,8 +196,15 @@ variable "powershell_version" {
 
     Even-numbered releases are the LTS line (7.4, 7.6), which is why this tracks
     7.6 rather than the newest number available.
+
+    A FLOOR, NOT AN EXACT VERSION. Google's Windows base image ships PowerShell 7
+    and keeps it current; the MSI refuses to install over a newer one (build
+    542c00d1, 2026-12-21: base 7.6.11, pin 7.6.5, "A newer version of PowerShell
+    is already installed", exit 1603 on every build since 2026-12-11). So the
+    step keeps a preinstalled 7.x at or above this version and installs this one
+    only when the base has none or an older one.
   EOT
-  default     = "7.6.5"
+  default     = "7.6.11"
 }
 
 variable "powershell_sha256" {
@@ -216,7 +223,7 @@ variable "powershell_sha256" {
     the download, not the artifact. The point of the pin is that it is the value
     review saw.
   EOT
-  default     = "3A87C24E044EC792047D734C841917EE4323A535E25F645AE6C33141A35FCA8D"
+  default     = "630C66F5D33CC658B30A3D1DF597DA9A02324A8704F4A912D20A99A09AB9DB87"
 }
 
 variable "python_version" {
@@ -449,10 +456,16 @@ build {
       # here on exit 1603, which is msiexec's word for "failed" and names no
       # cause; a preinstalled newer version is one the MSI would refuse.
       "$old = \"$env:ProgramFiles\\PowerShell\\7\\pwsh.exe\"",
-      "if (Test-Path -LiteralPath $old) { Write-Output \"base image pwsh: $((Get-Item -LiteralPath $old).VersionInfo.ProductVersion)\" } else { Write-Output 'base image pwsh: none' }",
+      "$have = $null",
+      "if (Test-Path -LiteralPath $old) { $pv = (Get-Item -LiteralPath $old).VersionInfo.ProductVersion; Write-Output \"base image pwsh: $pv\"; $have = [version](($pv -split ' ')[0]) } else { Write-Output 'base image pwsh: none' }",
       # Caught: this only informs, and one malformed registry entry must not end
       # the build before the install.
       "try { Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'PowerShell*' } | ForEach-Object { Write-Output \"base image product: $($_.DisplayName) $($_.DisplayVersion)\" } } catch { Write-Output \"base image products: could not be listed: $_\" }",
+      # The pin is a floor (see powershell_version): a base image that already
+      # carries it or newer keeps its own, and the MSI, which would refuse it
+      # anyway, is not fetched. Whatever is kept is checked at the end of the
+      # template, where pwsh must be on PATH and run.
+      "if ($have -and $have -ge [version]$v) { Write-Output \"kept the base image's PowerShell $have (floor $v)\" } else {",
       # Bounded, like every call a host in this fleet makes: an unbounded fetch
       # in a build is an image build that hangs until Cloud Build's own timeout.
       "Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri \"https://github.com/PowerShell/PowerShell/releases/download/v$v/PowerShell-$v-win-x64.msi\" -OutFile $msi",
@@ -472,6 +485,7 @@ build {
       "  throw \"PowerShell 7 install failed with $($p.ExitCode)\"",
       "}",
       "Remove-Item -LiteralPath $msi, $log -Force",
+      "}",
     ]
   }
 
