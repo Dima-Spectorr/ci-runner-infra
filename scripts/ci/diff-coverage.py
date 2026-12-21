@@ -25,9 +25,13 @@
 # WHAT COUNTS (claude-config reference/ci-incremental.md § Impact selection)
 #   Real code only: source files (TS/JS, Vue, Svelte, Python, Go) minus test
 #   files, generated code, configs, declaration files and TYPE-ONLY modules.
-#   A line is executable when the coverage report instruments it; a file no
+#   A line is executable when the coverage report instruments it: v8 and
+#   istanbul list only lines that emit JavaScript, so an interface member or
+#   a type annotation in a loaded file is absent and never counted. A file no
 #   selected test loaded at all counts every changed non-blank, non-comment
-#   line - unless it is type-only, which no runtime can execute.
+#   line - unless it is type-only, which no runtime can execute (and which no
+#   runtime loads: `import type` is erased, so such a file is never in a
+#   report).
 #
 # THE INVARIANT
 #   Unknown is never a pass. A report that cannot be read, a missing
@@ -267,9 +271,13 @@ def type_only(text):
     prev = None
     while prev != t:   # collapse every balanced group, innermost first
         prev = t
-        t = re.sub(r"\{[^{}]*\}", "{}", t)
-        t = re.sub(r"\([^()]*\)", "()", t)
-        t = re.sub(r"\[[^\[\]]*\]", "[]", t)
+        # A group already collapsed (`{}`, `()`, `[]`) is opaque content: an
+        # interface whose member returns `Promise<{ rows: R[] }>` must still
+        # collapse to `{}` on the next pass (#46256), not stall at the outer
+        # brace and read as code.
+        t = re.sub(r"\{(?:[^{}]|\{\})*\}", "{}", t)
+        t = re.sub(r"\((?:[^()]|\(\))*\)", "()", t)
+        t = re.sub(r"\[(?:[^\[\]]|\[\])*\]", "[]", t)
     t = re.sub(r"\b(export\s+)?(declare\s+)?interface\s+\w+[^{;]*\{\}\s*;?", "", t)
     t = re.sub(r"\b(export\s+)?(declare\s+)?type\s+\w+[^=;{]*=[^;\n]*(\n\s*[|&][^;\n]*)*;?", "", t)
     t = re.sub(r"\b(import|export)\s+type\b[^;\n]*;?", "", t)
