@@ -347,7 +347,7 @@ $(extract_fn "$PUBSH" layer_ratchet)"
 
 # ratchet_case <functions> <gen> <mine> <pointer body> <snapshot metadata body> [<snapshot archive>]
 # Runs layer_ratchet in a subshell; prints its output; returns its status.
-# shellcheck disable=SC2034  # read by the eval'd functions
+# shellcheck disable=SC2034,SC2317,SC2329  # read and called by the eval'd functions
 ratchet_case() {
   ( set -euo pipefail
     CACHE_BUCKET=b; CACHE_POOL=p; ENC_POINTER='cache%2Fp%2Fcurrent'

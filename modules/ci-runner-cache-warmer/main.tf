@@ -611,6 +611,7 @@ locals {
   EOT
 
   run_publish = "#!/bin/sh\nset -eu\n${local.skip_guard}echo '${local.publish_sha}  ${local.staged_dir}/publish-cache-snapshot.sh\n${local.scan_sha}  ${local.staged_dir}/scan-cache-credentials.sh' | sha256sum -c -\n${local.ensure_getcap}${local.ensure_scan_allow}exec ${local.staged_dir}/publish-cache-snapshot.sh\n"
+  run_turbo   = "#!/bin/sh\nset -eu\n${local.skip_guard}echo '${local.turbo_sha}  ${local.staged_dir}/warm-turbo.sh' | sha256sum -c -\n${local.ensure_zstd}exec ${local.staged_dir}/warm-turbo.sh\n"
 
   # THE BUILD PHASE PUBLISHES WHAT THE WORKFLOW PUBLISHER PUBLISHES (#1930).
   #
@@ -650,7 +651,6 @@ locals {
   # wrapper, so its digest checks, getcap and allowlist cannot drift between the
   # two steps that run the publisher.
   run_dependencies = replace(local.run_publish, "exec ${local.staged_dir}/publish-cache-snapshot.sh\n", "${local.warm_layers}exec ${local.staged_dir}/publish-cache-snapshot.sh\n")
-  run_turbo   = "#!/bin/sh\nset -eu\n${local.skip_guard}echo '${local.turbo_sha}  ${local.staged_dir}/warm-turbo.sh' | sha256sum -c -\n${local.ensure_zstd}exec ${local.staged_dir}/warm-turbo.sh\n"
 
   # zstd, so warm-turbo.sh can decode every artifact before it uploads it and
   # refuse a truncated one. Best effort, like getcap above, and safe to be: with

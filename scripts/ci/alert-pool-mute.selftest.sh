@@ -115,7 +115,7 @@ want "no generic_node condition was left unmuted" "0" "$leftover"
 # is counted the same way in its own spelling: every selector, muted.
 pq_plain=$(printf '%s\n' "$plain" | grep -o 'monitored_resource\\"=\\"generic_node\\"' | wc -l | tr -d ' ')
 pq_muted=$(printf '%s\n' "$muted" | grep -o 'monitored_resource\\"=\\"generic_node\\",pool!=\\"pool-broken\\"' | wc -l | tr -d ' ')
-[ "$pq_plain" -gt 0 ] && ok || bad "the PromQL layer policy was not rendered"
+if [ "$pq_plain" -gt 0 ]; then ok; else bad "the PromQL layer policy was not rendered"; fi
 want "every PromQL selector carries the exclusion" "$pq_plain" "$pq_muted"
 
 # The log-based egress policy keys on gce_instance and carries no pool label, so

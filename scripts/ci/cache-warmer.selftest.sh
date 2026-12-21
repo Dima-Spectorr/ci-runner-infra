@@ -1528,6 +1528,7 @@ mutate "the unshallow fetch may wait on a credential prompt" "$MAIN" \
 # leaves /workspace; the source it unshallows from is a local repository.
 if command -v git >/dev/null 2>&1; then
   WL="$(mktemp -d)"
+  # shellcheck disable=SC2030  # subshell-only on purpose: the suite keeps its own HOME
   ( set -e
     export HOME="$WL/home" GIT_CONFIG_NOSYSTEM=1; mkdir -p "$HOME"
     git config --global user.name t; git config --global user.email t@invalid
@@ -1541,6 +1542,7 @@ if command -v git >/dev/null 2>&1; then
     local text
     text=$(warm_layers_text "$MAIN" \
       | sed -e "s#'https://github.com/\${var.github_owner}/\${var.github_repo}.git'#'$2'#" -e 's#\${var.branch}#main#')
+    # shellcheck disable=SC2031  # as above
     ( cd "$1" && export HOME="$WL/home" GIT_CONFIG_NOSYSTEM=1 && unset CACHE_GIT_SEED_REPO CACHE_ACTION_ARCHIVES_REPO \
       && sh -eu -c "$text
 echo \"seed=\${CACHE_GIT_SEED_REPO:-} archives=\${CACHE_ACTION_ARCHIVES_REPO:-}\"" 2>/dev/null | tail -n 1 )
@@ -1548,15 +1550,15 @@ echo \"seed=\${CACHE_GIT_SEED_REPO:-} archives=\${CACHE_ACTION_ARCHIVES_REPO:-}\
   HOME="$WL/home" git clone -q --depth 1 "file://$WL/src" "$WL/ok" 2>/dev/null
   okdir=$(cd "$WL/ok" && pwd)
   got=$(run_layers "$WL/ok" "file://$WL/src")
-  [ "$got" = "seed=$okdir archives=$okdir" ] && ok \
-    || bad "warm layers behaviour: a reachable source unshallows and exports both (got '$got')"
-  [ "$(cd "$WL/ok" && HOME="$WL/home" git rev-parse --is-shallow-repository)" = false ] && ok \
-    || bad "warm layers behaviour: the checkout is full history after the preamble"
+  if [ "$got" = "seed=$okdir archives=$okdir" ]; then ok; else
+    bad "warm layers behaviour: a reachable source unshallows and exports both (got '$got')"; fi
+  if [ "$(cd "$WL/ok" && HOME="$WL/home" git rev-parse --is-shallow-repository)" = false ]; then ok; else
+    bad "warm layers behaviour: the checkout is full history after the preamble"; fi
   HOME="$WL/home" git clone -q --depth 1 "file://$WL/src" "$WL/no" 2>/dev/null
   nodir=$(cd "$WL/no" && pwd)
   got=$(run_layers "$WL/no" "file://$WL/nowhere")
-  [ "$got" = "seed= archives=$nodir" ] && ok \
-    || bad "warm layers behaviour: an unreachable source leaves the seed unset, keeps the archives, and does not abort (got '$got')"
+  if [ "$got" = "seed= archives=$nodir" ]; then ok; else
+    bad "warm layers behaviour: an unreachable source leaves the seed unset, keeps the archives, and does not abort (got '$got')"; fi
   rm -rf "$WL"
 fi
 

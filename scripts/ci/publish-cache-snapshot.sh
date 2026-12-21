@@ -1090,14 +1090,14 @@ gcs_curl() { # <curl args...>
 # early layer check and again right before the swap; see the swap for why the
 # parse is anchored and why neither `-f` nor a bare failing assignment appears.
 pointer_generation() {
-  local g
-  g=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?fields=generation" \
+  local gen
+  gen=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?fields=generation" \
     | tr -d ' "' | sed -n 's/^generation:\([0-9][0-9]*\),*$/\1/p' | head -n 1) || true
   # Whatever came back is about to be interpolated into a URL. Digits or nothing.
-  case "$g" in
-    '' | *[!0-9]* ) g=0 ;;
+  case "$gen" in
+    '' | *[!0-9]* ) gen=0 ;;
   esac
-  printf '%s\n' "$g"
+  printf '%s\n' "$gen"
 }
 
 # The response headers, re-used by every call below. Inside ARCHIVE_DIR, so the

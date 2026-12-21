@@ -2539,7 +2539,7 @@ mutate_pubsh 'a missing pointer kills the shell instead of reading as 0' has_tru
 mutate_pubsh 'the generation parse matches metageneration too' has_trusted_snapshot_build \
   "s@s/\\^generation:@s/.*generation:@"
 mutate_pubsh 'whatever came back reaches the URL unvalidated' has_trusted_snapshot_build \
-  's@^  .. \| .\[!0-9\]. \) gen=0 ;;$@  zzz ) gen=0 ;;@'
+  's@^    .. \| .\[!0-9\]. \) gen=0 ;;$@    zzz ) gen=0 ;;@'
 mutate_pubsh 'the size bound is dropped' has_trusted_snapshot_build \
   's@CACHE_MAX_BYTES@CACHE_SIZE_HINT@g'
 mutate_pubsh 'the build phase falls through into the upload' has_trusted_snapshot_build \
