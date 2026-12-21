@@ -1192,11 +1192,214 @@ def impact_unit_cases():
           mod.parse_waiver("apps/web/**|#123|2027-01-31") == ("apps/web/**", "#123", "2027-01-31"), None)
 
 
+# ---------------------------------------------------------------------------
+# entryHubs (IntegrateIT #46340): a registry and a message bundle every test
+# reaches. A replay shaped like that PR - two entries moved out of the registry
+# into a new module, its now-unused imports dropped, one message changed - must
+# select the tests naming those entries plus the declared invariant and
+# colocated tests; any edit the reader cannot name stays on the import walk.
+HUB_REGISTRY = """import type { Pool } from 'pg';
+import {
+  keep,
+  listDdm,
+  readObject,
+} from './helpers';
+import { other } from './other-helper';
+
+export const PLATFORM_ACTIONS = [
+  {
+    id: 'estate.read_object',
+    effect: 'read-only',
+    description:
+      'One object of the run, with the fields of that SAME run. ' +
+      'Refuses when the object is not in the run.',
+    handler: async (pool: Pool) => readObject(pool),
+  },
+  {
+    id: 'estate.list_ddm_classifications',
+    effect: 'read-only',
+    handler: async () => listDdm(),
+  },
+  {
+    id: 'estate.other',
+    effect: 'read-only',
+    handler: async () => other(keep),
+  },
+];
+
+function describe(s: string) {
+  return s.trim();
+}
+"""
+HUB_BUNDLE = """{
+  "approvals": {
+    "estateTitle": "Let this app read the estate",
+    "estateDetail": "The app could list business processes."
+  },
+  "list": {
+    "empty": "No apps yet"
+  }
+}
+"""
+A, U = "apps/api/src/", "apps/ui/src/"
+HUB = {
+    "package.json": '{"name": "hx-root", "private": true}\n',
+    "pnpm-workspace.yaml": "packages: ['apps/*', 'packages/*']\n",
+    "apps/api/package.json": '{"name": "@hx/api", "devDependencies": {"vitest": "1"}}\n',
+    A + "helpers.ts": "export const keep = 1;\nexport const readObject = (p: unknown) => p;\nexport const listDdm = () => [];\nexport const spare = 2;\n",
+    A + "other-helper.ts": "export const other = (k: number) => k;\n",
+    A + "registry.ts": HUB_REGISTRY,
+    A + "server.ts": "import { PLATFORM_ACTIONS } from './registry';\nexport const server = PLATFORM_ACTIONS;\n",
+    A + "registry.test.ts": "import { PLATFORM_ACTIONS } from './registry';\ntest('own', () => PLATFORM_ACTIONS);\n",
+    A + "actions.invariants.test.ts": "import { PLATFORM_ACTIONS } from './registry';\ntest('ids unique', () => PLATFORM_ACTIONS);\n",
+    A + "read-object.test.ts": "import { server } from './server';\ntest('r', () => call(server, 'estate.read_object'));\n",
+    A + "ddm.test.ts": "import { server } from './server';\ntest('d', () => call(server, 'estate.list_ddm_classifications'));\n",
+    A + "other.test.ts": "import { server } from './server';\ntest('o', () => call(server, 'estate.other'));\n",
+    A + "users.test.ts": "import { server } from './server';\ntest('u', () => server);\n",
+    A + "orders.test.ts": "import { server } from './server';\ntest('o', () => server);\n",
+    A + "billing.test.ts": "import { server } from './server';\ntest('b', () => server);\n",
+    "packages/est/package.json": '{"name": "@hx/est", "devDependencies": {"vitest": "1"}}\n',
+    "packages/est/src/index.ts": "export const est = 1;\n",
+    "apps/ui/package.json": '{"name": "@hx/ui", "devDependencies": {"vitest": "1"}}\n',
+    U + "i18n/en/hosted-apps.json": HUB_BUNDLE,
+    U + "i18n/index.ts": "import hosted from './en/hosted-apps.json';\nexport const t = (k: string) => hosted;\n",
+    U + "i18n/keys.test.ts": "import { t } from './index';\ntest('every key has a value', () => t);\n",
+    U + "Approvals.test.tsx": "import { t } from './i18n';\ntest('a', () => t('approvals.estateDetail'));\n",
+    U + "AppList.test.tsx": "import { t } from './i18n';\ntest('l', () => t('list.empty'));\n",
+    U + "Widget.test.tsx": "import { t } from './i18n';\ntest('w', () => t);\n",
+    "hub-config.yml": ("version: 1\ndepth: 2\nentryHubs:\n"
+                       "  - glob: apps/api/src/registry.ts\n    kind: ts-entries\n"
+                       "    invariantTests: ['apps/api/src/*.invariants.test.ts']\n"
+                       "  - glob: 'apps/ui/src/i18n/en/*.json'\n    kind: json-keys\n"
+                       "    invariantTests: [apps/ui/src/i18n/keys.test.ts]\n"),
+    "plain-config.yml": "version: 1\ndepth: 2\n",
+}
+HUB_MOVED = """import type { Pool } from 'pg';
+import {
+  keep,
+} from './helpers';
+import { other } from './other-helper';
+import { estateListDdmClassificationsAction, estateReadObjectAction } from '@hx/est/read-actions.js';
+
+export const PLATFORM_ACTIONS = [
+  // Reading one object: the est package owns the action.
+  estateReadObjectAction,
+  // The file-definition classes: the est package owns the action.
+  estateListDdmClassificationsAction,
+  {
+    id: 'estate.other',
+    effect: 'read-only',
+    handler: async () => other(keep),
+  },
+];
+
+function describe(s: string) {
+  return s.trim();
+}
+"""
+HUB_READ_ACTIONS = {
+    "packages/est/src/read-actions.ts": "export const estateReadObjectAction = { id: 'estate.read_object' };\nexport const estateListDdmClassificationsAction = { id: 'estate.list_ddm_classifications' };\n",
+    "packages/est/src/read-actions.test.ts": "import { estateReadObjectAction } from './read-actions';\ntest('ra', () => estateReadObjectAction);\n",
+}
+
+
+def hub_cases(root):
+    git(root, "tag", "base")
+    named = [A + "read-object.test.ts", A + "ddm.test.ts", A + "actions.invariants.test.ts", A + "registry.test.ts"]
+    bystanders = [A + "users.test.ts", A + "orders.test.ts", A + "billing.test.ts", A + "other.test.ts"]
+    moved = dict(HUB_READ_ACTIONS, **{A + "registry.ts": HUB_MOVED,
+                                      U + "i18n/en/hosted-apps.json": HUB_BUNDLE.replace(
+                                          "list business processes.", "list business processes and read programs.")})
+
+    # (a) the #46340 replay: two entries move to a new module, their imports go.
+    wide = scenario(root, moved, config="plain-config.yml")
+    rec = scenario(root, moved, config="hub-config.yml")
+    expect("entryHubs (a): a #46298-shaped move selects the named, invariant and own tests only", rec, "targets",
+           must=named + ["packages/est/src/read-actions.test.ts", U + "Approvals.test.tsx", U + "i18n/keys.test.ts"],
+           must_not=bystanders + [U + "Widget.test.tsx", U + "AppList.test.tsx"])
+    hubs = {h["file"]: h for h in rec["impact"].get("entryHubs", [])}
+    check("entryHubs (a): the record names the changed entries",
+          hubs.get(A + "registry.ts", {}).get("status") == "entries"
+          and "estate.read_object" in hubs[A + "registry.ts"]["names"]
+          and "estate.other" not in hubs[A + "registry.ts"]["names"], rec)
+    check("entryHubs (a): without the key the same diff walks wide (%d -> %d tests)"
+          % (len(selected(wide)), len(selected(rec))),
+          all(b in selected(wide) for b in bystanders) and len(selected(rec)) < len(selected(wide)), wide)
+    print("entryHubs replay: %d tests selected without entryHubs, %d with" % (len(selected(wide)), len(selected(rec))))
+    rec = scenario(root, moved, config="hub-config.yml", closure=True)
+    expect("entryHubs (a): the closure walk narrows the same way", rec, "targets",
+           must=named, must_not=bystanders + [U + "Widget.test.tsx"])
+
+    # (b) an import now points elsewhere: unchanged entries change behaviour.
+    rewired = HUB_REGISTRY.replace("import { other } from './other-helper';", "import { keep as other } from './other-helper';")
+    rec = scenario(root, {A + "registry.ts": rewired}, config="hub-config.yml")
+    expect("entryHubs (b): a rewired import keeps the import walk", rec, "targets",
+           must=bystanders + named)
+    check("entryHubs (b): the reason is recorded", "import walk (other now comes from ./other-helper)" in rec["reason"], rec)
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("import { other } from './other-helper';\n", "")
+                          .replace("other(keep)", "keep")}, config="hub-config.yml")
+    expect("entryHubs (b): dropping a module the hub loaded keeps the import walk", rec, "targets", must=bystanders)
+
+    # (c) a JSON value change selects the tests naming that key.
+    rec = scenario(root, {U + "i18n/en/hosted-apps.json": HUB_BUNDLE.replace("No apps yet", "Nothing here yet")},
+                   config="hub-config.yml")
+    expect("entryHubs (c): a message change selects its key's tests", rec, "targets",
+           must=[U + "AppList.test.tsx", U + "i18n/keys.test.ts"],
+           must_not=[U + "Widget.test.tsx", U + "Approvals.test.tsx"])
+
+    # (d) a bundle that does not parse widens.
+    rec = scenario(root, {U + "i18n/en/hosted-apps.json": HUB_BUNDLE.replace('"list": {', '"list": {,')},
+                   config="hub-config.yml")
+    expect("entryHubs (d): invalid JSON keeps the import walk", rec, "targets",
+           must=[U + "Widget.test.tsx", U + "Approvals.test.tsx", U + "AppList.test.tsx"])
+    check("entryHubs (d): the reason says it is not JSON", "not JSON" in rec["reason"], rec)
+
+    # An edit inside one entry is that entry's; an edit outside every entry widens.
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("Refuses when", "Declines when")},
+                   config="hub-config.yml")
+    expect("entryHubs: an edit inside one entry's body selects that entry's tests", rec, "targets",
+           must=[A + "read-object.test.ts", A + "actions.invariants.test.ts"],
+           must_not=[A + "users.test.ts", A + "ddm.test.ts", A + "other.test.ts"])
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("return s.trim();", "return s;")},
+                   config="hub-config.yml")
+    expect("entryHubs: a helper body edit (in no entry) keeps the import walk", rec, "targets", must=bystanders)
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("id: 'estate.other'", "id: 'estate.other_v2'")},
+                   config="hub-config.yml")
+    expect("entryHubs: renaming one entry's id selects the tests of both names", rec, "targets",
+           must=[A + "other.test.ts", A + "actions.invariants.test.ts"],
+           must_not=[A + "users.test.ts", A + "read-object.test.ts"])
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace(
+        "export const PLATFORM_ACTIONS = [", "export const PLATFORM_ACTIONS: unknown[] = [")}, config="hub-config.yml")
+    expect("entryHubs: an export line edit keeps the import walk", rec, "targets", must=bystanders)
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("];\n", "  ...EXTRA,\n];\n")},
+                   config="hub-config.yml")
+    expect("entryHubs: an added ...spread keeps the import walk", rec, "targets", must=bystanders)
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("{\n  keep,", "{\n  keep,\n  spare,")
+                          .replace("other(keep)", "other(spare)")}, config="hub-config.yml")
+    expect("entryHubs: a new binding of a loaded module, used only on a changed entry line, narrows",
+           rec, "targets", must=[A + "other.test.ts"], must_not=[A + "users.test.ts", A + "read-object.test.ts"])
+    rec = scenario(root, {A + "registry.ts": HUB_REGISTRY.replace("{\n  keep,", "{\n  keep,\n  spare,")
+                          .replace("return s.trim();", "return spare + s;")}, config="hub-config.yml")
+    expect("entryHubs: a new binding used outside every entry keeps the import walk", rec, "targets", must=bystanders)
+    rec = select(root, [A + "registry.ts"], config=os.path.join(root, "hub-config.yml"))
+    expect("entryHubs: without --base the entries cannot be read, the walk stays", rec, "targets",
+           must=[A + "users.test.ts"])
+
+    for bad in ("entryHubs:\n  - glob: x.ts\n    kind: yaml-keys\n",
+                "entryHubs:\n  - kind: ts-entries\n",
+                "entryHubs:\n  - glob: x.ts\n    kind: ts-entries\n    tests: [a]\n"):
+        write(root, {"bad-hub.yml": "version: 1\n" + bad})
+        rec = select(root, [A + "registry.ts"], config=os.path.join(root, "bad-hub.yml"))
+        check("entryHubs: a malformed entry is `full` (%s)" % bad.strip().splitlines()[-1].strip(),
+              rec["verdict"] == "full", rec)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="select-tests-")
     try:
         for name, files, fn in (("ts", TS, ts_cases), ("py", PY, py_cases), ("go", GO, go_cases),
-                                ("impact", IMPACT, impact_cases)):
+                                ("impact", IMPACT, impact_cases),
+                                ("hub", HUB, hub_cases)):
             root = os.path.join(tmp, name)
             os.makedirs(root)
             write(root, files)

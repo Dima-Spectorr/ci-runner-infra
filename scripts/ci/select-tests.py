@@ -109,11 +109,11 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.4.0"
+SELECTOR_VERSION = "1.5.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
-               "db", "contracts", "routes", "diffCoverage", "textReaders"}
+               "db", "contracts", "routes", "diffCoverage", "textReaders", "entryHubs"}
 GO_TAG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 
 TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -378,7 +378,8 @@ def validate_config(data):
             raise SelectError("ci-select.yml: db.owner must be a repository-relative directory")
     for name, keys, req in (("contracts", CONTRACT_KEYS, ("snapshot", "backend", "consumers")),
                             ("routes", ROUTE_KEYS, ("app", "framework")),
-                            ("textReaders", TEXT_READER_KEYS, ("test", "reads"))):
+                            ("textReaders", TEXT_READER_KEYS, ("test", "reads")),
+                            ("entryHubs", ENTRY_HUB_KEYS, ("glob", "kind"))):
         v = data.get(name)
         if v is None:
             continue
@@ -391,6 +392,11 @@ def validate_config(data):
         # (`command: |`) would be split into separate commands there.
         if "\n" in (c.get("command") or "").strip():
             raise SelectError("ci-select.yml: contracts[%d].command must be one line (join steps with &&)" % n)
+    for n, h in enumerate(data.get("entryHubs") or []):
+        glob_re(h["glob"])
+        if h["kind"] not in ENTRY_HUB_KINDS:
+            raise SelectError("ci-select.yml: entryHubs[%d].kind %r is not one of %s"
+                              % (n, h["kind"], ", ".join(ENTRY_HUB_KINDS)))
     for n, r in enumerate(data.get("routes") or []):
         if r["framework"] not in ROUTE_FRAMEWORKS:
             raise SelectError("ci-select.yml: routes[%d].framework %r is not one of %s"
@@ -2124,6 +2130,532 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
 # ---------------------------------------------------------------------------
 # Selection
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Entry hubs (`entryHubs`): a list-shaped file - an action registry, a message
+# bundle - that almost everything imports, so its import reach is nearly every
+# test, while an edit to it changes a few ENTRIES. Measured on IntegrateIT
+# (#46340): moving two registry entries and three message strings kept 2293 of
+# 2539 tests of one package and 1335 of 1541 of another. For a declared hub the
+# change is read as entry names, and its selection is the tests that name one,
+# the hub's declared invariant tests and its own colocated tests - instead of
+# the import walk from the hub. Every edit the reader cannot name - an import
+# that now points elsewhere, a changed export, a helper, a hunk that is not
+# whole entries, a file that does not parse - is today's import walk for that
+# file. The reader widens; it never narrows on a guess.
+#
+#   json-keys   the leaf keys added, removed or whose value changed between
+#               the parsed base and head; each counts by its dotted path and
+#               by its last segment.
+#   ts-entries  the edit, hunk by hunk, must be whole elements of a top-level
+#               list (`const X = [ ... ]`) or object map (`const X = { ... }`).
+#               An element names itself by an `id`/`name`/`key`/... string
+#               property, a bare identifier, a string literal, a map key, or
+#               the string first argument of a call (`defineX('a.b', ...)`).
+#               A `...spread` element is never a name. Import edits may only
+#               drop bindings or add imports of modules the hub did not load
+#               before; such a new module's edge into the hub is not walked
+#               (all it gives the hub is used on changed lines, which the
+#               names cover, and its load runs in every invariant test).
+#               Anything else widens.
+# ---------------------------------------------------------------------------
+ENTRY_HUB_KEYS = {"glob": "string", "kind": "string", "invariantTests": "globs"}
+ENTRY_HUB_KINDS = ("json-keys", "ts-entries")
+ENTRY_NAME_CAP = 100      # more names than this is not "a few entries": widen
+ENTRY_ID_KEYS = ("id", "name", "key", "action", "actionId", "route", "path")
+_REGEX_PREV_PUNCT = set("(,=:[!&|?{};+-*%<>~^")
+_REGEX_PREV_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete",
+                     "void", "throw", "yield", "await", "instanceof"}
+_TS_IDENT = re.compile(r"(?:[^\W\d]|\$)(?:\w|\$)*")
+_TS_NUMBER = re.compile(r"\d[\w.]*")
+
+
+class _Unlexable(Exception):
+    """The hub's text is not something the entry reader can trust."""
+
+
+def ts_tokens(text):
+    """-> (tokens, spans). A token is (kind, value, line) with kind 'id',
+    'str' (value None for a template with a substitution), 'num', 're' or 'p'
+    (one punctuation character), line 0-based. Comments are dropped. `spans`
+    are the (first, last) lines of every comment or template that covers more
+    than one line: an edit that starts or ends inside one is not whole
+    entries."""
+    toks, spans, tpl_open, braces = [], [], [], []
+    i, n, line = 0, len(text), 0
+
+    def regex_allowed():
+        if not toks:
+            return True
+        k, v = toks[-1][0], toks[-1][1]
+        return (k == "p" and v in _REGEX_PREV_PUNCT) or (k == "id" and v in _REGEX_PREV_WORDS)
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+        elif c in " \t\r\f\v\ufeff":
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                raise _Unlexable("an unterminated comment")
+            k = text.count("\n", i, j)
+            if k:
+                spans.append((line, line + k))
+            line += k
+            i = j + 2
+        elif c in "'\"":
+            j = i + 1
+            while j < n and text[j] != c:
+                if text[j] == "\n":
+                    raise _Unlexable("a line break inside a string on line %d" % (line + 1))
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                raise _Unlexable("an unterminated string")
+            toks.append(("str", re.sub(r"\\(.)", r"\1", text[i + 1:j]), line))
+            i = j + 1
+        elif c == "`" or (c == "}" and braces and braces[-1]):
+            resumed = c == "}"
+            if resumed:
+                braces.pop()
+            else:
+                tpl_open.append(line)
+            j, buf = i + 1, []
+            while j < n and text[j] != "`" and not text.startswith("${", j):
+                if text[j] == "\\":
+                    buf.append(text[j + 1:j + 2])
+                    line += text[j + 1:j + 2].count("\n")
+                    j += 2
+                    continue
+                line += text[j] == "\n"
+                buf.append(text[j])
+                j += 1
+            if j >= n:
+                raise _Unlexable("an unterminated template literal")
+            if text[j] == "`":
+                first = tpl_open.pop()
+                if first != line:
+                    spans.append((first, line))
+                toks.append(("str", None if resumed else "".join(buf), line))
+                i = j + 1
+            else:
+                toks.append(("str", None, line))
+                braces.append(True)
+                i = j + 2
+        elif c == "/" and regex_allowed():
+            j, cls = i + 1, False
+            while j < n:
+                ch = text[j]
+                if ch == "\n":
+                    raise _Unlexable("a line break inside a regular expression on line %d" % (line + 1))
+                if ch == "\\":
+                    j += 2
+                    continue
+                if cls:
+                    cls = ch != "]"
+                elif ch == "[":
+                    cls = True
+                elif ch == "/":
+                    break
+                j += 1
+            if j >= n:
+                raise _Unlexable("an unterminated regular expression")
+            j += 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            toks.append(("re", None, line))
+            i = j
+        else:
+            m = _TS_IDENT.match(text, i) or _TS_NUMBER.match(text, i)
+            if m:
+                toks.append(("num" if c.isdigit() else "id", m.group(0), line))
+                i = m.end()
+                continue
+            if c == "{":
+                braces.append(False)
+            elif c == "}" and braces:
+                braces.pop()
+            toks.append(("p", c, line))
+            i += 1
+    if tpl_open or any(braces):
+        raise _Unlexable("an unterminated template literal")
+    return toks, spans
+
+
+def ts_layout(toks, nlines):
+    """depth[L] and opener[L] at the start of each line L (0..nlines): the
+    bracket depth, and the open brackets, outermost first, each as (char,
+    token before it, its token index)."""
+    depth, opener, stack, ti = [], [], [], 0
+    for L in range(nlines + 1):
+        while ti < len(toks) and toks[ti][2] < L:
+            k, v, ln = toks[ti]
+            if k == "p" and v in "([{":
+                stack.append((v, toks[ti - 1] if ti else None, ti))
+            elif k == "p" and v in ")]}":
+                if not stack:
+                    raise _Unlexable("a closing bracket with nothing open on line %d" % (ln + 1))
+                stack.pop()
+            ti += 1
+        depth.append(len(stack))
+        opener.append(tuple(stack))
+    if stack or ti < len(toks):
+        raise _Unlexable("brackets that do not balance")
+    return depth, opener
+
+
+def ts_import_spans(toks):
+    """Top-level import and export statements -> (imports, export_lines). An
+    import is {"lines": (first, last), "module", "bindings": {local:
+    (imported, type_only)}, "side_effect"}; export_lines are the lines of
+    every top-level export statement (a declaration's first line, a list's
+    every line)."""
+    imports, export_lines, depth, i, n = [], set(), 0, 0, len(toks)
+    while i < n:
+        k, v, ln = toks[i]
+        if k == "p":
+            depth += v in "([{"
+            depth -= v in ")]}"
+        if depth or k != "id" or v not in ("import", "export") or (i and toks[i - 1][:2] == ("p", ".")):
+            i += 1
+            continue
+        if v == "export":
+            j, last = i + 1, ln
+            if j < n and toks[j][:2] == ("id", "type"):
+                j += 1
+            if j < n and toks[j][0] == "p" and toks[j][1] in "{*":
+                d = 0
+                while j < n:
+                    kk, vv, last = toks[j]
+                    if kk == "p":
+                        d += vv in "([{"
+                        d -= vv in ")]}"
+                    if d == 0 and (kk == "str" or (kk == "p" and vv == ";")):
+                        break
+                    if d == 0 and kk == "p" and vv == "}":
+                        if j + 2 < n and toks[j + 1][:2] == ("id", "from"):
+                            last = toks[j + 2][2]
+                        break
+                    j += 1
+            export_lines.update(range(ln, last + 1))
+            i += 1
+            continue
+        nxt = toks[i + 1] if i + 1 < n else ("p", ";", ln)
+        if nxt[0] == "p" and nxt[1] in "(.":
+            i += 1
+            continue          # import(...) / import.meta: an expression
+        j, d, end = i + 1, 0, None
+        while j < n:
+            kk, vv, _ = toks[j]
+            if kk == "p":
+                d += vv in "([{"
+                d -= vv in ")]}"
+            if d == 0 and kk == "str" and (j == i + 1 or toks[j - 1][:2] == ("id", "from")):
+                end = j
+                break
+            if d < 0 or (d == 0 and kk == "p" and vv == ";"):
+                break
+            j += 1
+        if end is None:
+            raise _Unlexable("an import statement on line %d the reader cannot follow" % (ln + 1))
+        body = toks[i + 1:end - 1] if end > i + 1 else []
+        imp = {"lines": (ln, toks[end][2]), "module": toks[end][1], "bindings": {},
+               "side_effect": end == i + 1}
+        stmt_type, b = False, 0
+        if body and body[0][:2] == ("id", "type") and len(body) > 1 and body[1][:2] != ("p", ","):
+            stmt_type, b = True, 1
+        while b < len(body):
+            kk, vv, _ = body[b]
+            if kk == "p" and vv == "*" and b + 2 < len(body):
+                imp["bindings"][body[b + 2][1]] = ("*", stmt_type)
+                b += 3
+            elif kk == "p" and vv == "{":
+                b += 1
+                while b < len(body) and body[b][:2] != ("p", "}"):
+                    spec = []
+                    while b < len(body) and body[b][:2] not in (("p", ","), ("p", "}")):
+                        spec.append(body[b])
+                        b += 1
+                    if b < len(body) and body[b][:2] == ("p", ","):
+                        b += 1
+                    t_only = stmt_type
+                    if len(spec) > 1 and spec[0][:2] == ("id", "type"):
+                        t_only, spec = True, spec[1:]
+                    if spec:
+                        local = spec[-1][1] if len(spec) >= 3 and spec[-2][:2] == ("id", "as") else spec[0][1]
+                        imp["bindings"][local] = (spec[0][1], t_only)
+                b += 1
+            elif kk == "id":
+                imp["bindings"][vv] = ("default", stmt_type)
+                b += 1
+            else:
+                b += 1
+        imports.append(imp)
+        i = end + 1
+    return imports, export_lines
+
+
+def _ts_element_names(el, kind):
+    """The names one list/map element gives itself (empty: none it shows)."""
+    if not el or el[0][:2] == ("p", "."):
+        return set()                                # `...spread`: unknown entries
+    k0, v0 = el[0][0], el[0][1]
+    if kind == "{":
+        if k0 in ("str", "id", "num") and v0 and len(el) > 1 and el[1][:2] == ("p", ":"):
+            return {str(v0)}
+        if k0 == "id" and (len(el) == 1 or el[1][:2] == ("p", "(")):
+            return {v0}                             # shorthand / method
+        return set()
+    if len(el) == 1 and k0 in ("id", "str") and v0:
+        return {v0}
+    if k0 == "p" and v0 == "{":
+        got, d = set(), 0
+        for x in range(len(el) - 2):
+            kk, vv, _ = el[x]
+            if kk == "p":
+                d += vv in "([{"
+                d -= vv in ")]}"
+            elif d == 1 and kk == "id" and vv in ENTRY_ID_KEYS and el[x + 1][:2] == ("p", ":") \
+                    and el[x + 2][0] == "str" and el[x + 2][1]:
+                got.add(el[x + 2][1])
+        return got
+    if k0 == "id" and len(el) > 2 and el[1][:2] == ("p", "(") and el[2][0] == "str" and el[2][1]:
+        return {el[2][1]}
+    return set()
+
+
+def _ts_entry_owner(toks, kind, ent):
+    """The names of the entry whose opening bracket is `ent` (an element of a
+    top-level list, or the value of a top-level map key)."""
+    ch, _, idx = ent
+    if kind == "{":
+        j = idx - 1
+        if j >= 1 and toks[j][0] == "id" and toks[j - 1][:2] == ("p", ":"):
+            j -= 1                                  # key: defineX({ ... })
+        if j >= 1 and toks[j][:2] == ("p", ":") and toks[j - 1][0] in ("str", "id", "num") and toks[j - 1][1]:
+            return {str(toks[j - 1][1])}
+        return set()
+    if ch == "(" and idx >= 1 and toks[idx - 1][0] == "id" and idx + 1 < len(toks) \
+            and toks[idx + 1][0] == "str" and toks[idx + 1][1]:
+        return {toks[idx + 1][1]}
+    if ch != "{" or (idx >= 1 and toks[idx - 1][:2] not in (("p", "["), ("p", ","))):
+        return set()
+    got, d, j = set(), 0, idx
+    while j < len(toks) - 2:
+        kk, vv, _ = toks[j]
+        if kk == "p":
+            d += vv in "([{"
+            d -= vv in ")]}"
+            if d == 0:
+                break
+        elif d == 1 and kk == "id" and vv in ENTRY_ID_KEYS and toks[j + 1][:2] == ("p", ":") \
+                and toks[j + 2][0] == "str" and toks[j + 2][1]:
+            got.add(toks[j + 2][1])
+        j += 1
+    return got
+
+
+def _ts_segment_names(toks, depth, opener, spans, a, b):
+    """Names of the whole entries lines [a, b) of one side hold -> (names, why)."""
+    for s, e in spans:
+        if s < a <= e or s < b <= e:
+            return None, "the edit at line %d starts or ends inside a multi-line comment or template" % (a + 1)
+    seg = [t for t in toks if a <= t[2] < b]
+    if not seg:
+        return set(), None                          # blank or comment lines
+    d0, st = depth[a], opener[a]
+    if d0 != depth[b] or min(depth[a:b + 1]) < d0:
+        return None, "the edit at line %d is not whole entries" % (a + 1)
+    kind, prev = (st[0][0], st[0][1]) if st else (None, None)
+    if not d0 or kind not in ("[", "{") or (kind == "{" and (prev is None or prev[:2] != ("p", "="))):
+        return None, "line %d is not an entry of a top-level list" % (a + 1)
+    if d0 > 1:
+        # Inside one entry: the edit is that entry's, named by the entry.
+        got = _ts_entry_owner(toks, kind, st[1])
+        if not got:
+            return None, "the entry around line %d shows no name" % (a + 1)
+        return got, None
+    names, el, d = set(), [], 0
+    for t in seg + [("p", ",", b)]:
+        if t[0] == "p" and t[1] in "([{":
+            d += 1
+        elif t[0] == "p" and t[1] in ")]}":
+            d -= 1
+            if d < 0:
+                return None, "the edit at line %d is not whole entries" % (a + 1)
+        if d == 0 and t[:2] == ("p", ","):
+            if el:
+                got = _ts_element_names(el, kind)
+                if not got:
+                    return None, "an entry changed at line %d shows no name" % (el[0][2] + 1)
+                names |= got
+            el = []
+            continue
+        el.append(t)
+    if d:
+        return None, "the edit at line %d is not whole entries" % (a + 1)
+    return names, None
+
+
+def _runs(lines):
+    out, cur = [], []
+    for L in sorted(lines):
+        if cur and L != cur[-1] + 1:
+            out.append((cur[0], cur[-1] + 1))
+            cur = []
+        cur.append(L)
+    if cur:
+        out.append((cur[0], cur[-1] + 1))
+    return out
+
+
+def ts_entry_change(base_text, head_text, removed, added):
+    """-> (names, new_modules, why). `removed` / `added` are the 1-based
+    changed line numbers of base / head; names None = a whole-file change."""
+    sides = {}
+    for side, text, lines in (("base", base_text, removed), ("head", head_text, added)):
+        toks, spans = ts_tokens(text)
+        depth, opener = ts_layout(toks, text.count("\n") + 1)
+        imports, export_lines = ts_import_spans(toks)
+        ch = {L - 1 for L in lines}
+        if ch & export_lines:
+            return None, [], "an export statement changed (%s line %d)" % (side, min(ch & export_lines) + 1)
+        in_imp = {L for imp in imports for L in range(imp["lines"][0], imp["lines"][1] + 1)}
+        sides[side] = {"toks": toks, "spans": spans, "depth": depth, "opener": opener,
+                       "imports": imports, "ch": ch, "in_imp": in_imp}
+    names = set()
+    for side, s in sides.items():
+        for a, b in _runs(s["ch"] - s["in_imp"]):
+            got, why = _ts_segment_names(s["toks"], s["depth"], s["opener"], s["spans"], a, b)
+            if got is None:
+                return None, [], "%s (%s)" % (why, side)
+            names |= got
+    if not any(s["ch"] & s["in_imp"] for s in sides.values()):
+        return names, [], None
+
+    def table(imports):
+        binds, mods, side_fx = {}, set(), set()
+        for imp in imports:
+            if imp["side_effect"]:
+                side_fx.add(imp["module"])
+            for local, (imported, t_only) in imp["bindings"].items():
+                binds[local] = (imp["module"], imported, t_only)
+                if not t_only:
+                    mods.add(imp["module"])
+        return binds, mods, side_fx
+
+    bb, bm, bs = table(sides["base"]["imports"])
+    hb, hm, hs = table(sides["head"]["imports"])
+    if bs != hs:
+        return None, [], "a side-effect import changed"
+    gone = sorted(bm - hm)
+    if gone:
+        return None, [], "the hub stops importing %s" % gone[0]
+    for local in sorted(set(bb) & set(hb)):
+        if bb[local][:2] != hb[local][:2]:
+            return None, [], "%s now comes from %s" % (local, hb[local][0])
+    h = sides["head"]
+    for local in sorted(set(hb) - set(bb)):
+        if hb[local][2]:
+            continue
+        used = [t[2] for t in h["toks"] if t[:2] == ("id", local) and t[2] not in h["ch"] and t[2] not in h["in_imp"]]
+        if used:
+            return None, [], "imported %s is used by unchanged line %d" % (local, used[0] + 1)
+    return names, sorted(hm - bm), None
+
+
+def _json_leaves(v, path, out):
+    if isinstance(v, dict) and v:
+        for k, x in v.items():
+            _json_leaves(x, path + (str(k),), out)
+    else:
+        out[path] = json.dumps(v, sort_keys=True)
+
+
+def json_entry_change(base_text, head_text):
+    """-> (names, why): the leaf keys whose presence or value differs."""
+    try:
+        base = json.loads(base_text.lstrip("\ufeff"))
+        head = json.loads(head_text.lstrip("\ufeff"))
+    except ValueError as exc:
+        return None, "not JSON (%s)" % str(exc)[:80]
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return None, "the top level is not an object"
+    fb, fh = {}, {}
+    _json_leaves(base, (), fb)
+    _json_leaves(head, (), fh)
+    names = set()
+    for p in set(fb) | set(fh):
+        if p and fb.get(p) != fh.get(p):
+            names.add(".".join(p))
+            names.add(p[-1])
+    names.discard("")
+    return names, None
+
+
+def entry_hub_change(root, rel, hub, base_rev, exists, res):
+    """Read one changed entry hub -> {"file", "kind", "names", "cut",
+    "reason"}; names None means: walk its importers as today."""
+    out = {"file": rel, "kind": hub["kind"], "names": None, "cut": [], "reason": None}
+    try:
+        if not base_rev:
+            raise _Unlexable("no --base, so the changed entries cannot be read")
+        if not exists:
+            raise _Unlexable("the file was deleted")
+        base_text = git_show(root, base_rev, rel)
+        if base_text is None:
+            raise _Unlexable("the file is new")
+        head_text = read_text(root, rel)
+        mods = []
+        if hub["kind"] == "json-keys":
+            names, why = json_entry_change(base_text, head_text)
+        else:
+            if not rel.endswith(TS_EXTS):
+                raise _Unlexable("ts-entries on a file that is not TypeScript or JavaScript")
+            added, removed = changed_lines(root, base_rev, rel)
+            names, mods, why = ts_entry_change(base_text, head_text, removed, added)
+        if names is not None and not names:
+            names, why = None, "no entry name in the change"
+        if names is not None and len(names) > ENTRY_NAME_CAP:
+            names, why = None, "%d entry names changed (more than %d)" % (len(names), ENTRY_NAME_CAP)
+        cut = []
+        for spec in mods if names is not None else ():
+            r = res.resolve(spec, rel) if res else None
+            if isinstance(r, str) and r.startswith("pkg:"):
+                names, why = None, "new import %s resolves only to its whole package" % spec
+                break
+            if isinstance(r, str):
+                cut.append(r)
+        out.update(names=names, cut=cut, reason=why)
+    except (_Unlexable, SelectError) as exc:
+        out["reason"] = str(exc)
+    return out
+
+
+def entry_hub_tests(root, files, is_test, rel, hub, names):
+    """The tests that name a changed entry, the hub's invariant tests and its
+    own colocated tests (its directory or the __tests__ beside it, file name
+    starting with the hub's stem)."""
+    words = [_Word(n) for n in sorted(names)]
+    d, stem = os.path.dirname(rel), os.path.basename(rel).split(".")[0]
+    own_dirs = {d, (d + "/" if d else "") + "__tests__"}
+    inv = hub.get("invariantTests") or []
+    out = set()
+    for f in files:
+        if not is_test(f):
+            continue
+        if (os.path.dirname(f) in own_dirs and os.path.basename(f).startswith(stem + ".")) \
+                or (inv and matches_any(f, inv)):
+            out.add(f)
+        elif any(w.search(read_text(root, f), read_lower(root, f)) for w in words):
+            out.add(f)
+    return out
+
+
 def self_digest():
     try:
         with open(os.path.abspath(__file__), "rb") as fh:
@@ -2229,9 +2761,34 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
 
     # whole_pkgs: package -> why it widened to the whole package.
     starts, unmapped, whole_pkgs, reasons = set(), [], {}, []
+
+    # Entry hubs: a changed one whose entries the reader can name is selected
+    # by those names, not by its importers (see "Entry hubs" above). One it
+    # cannot name stays in `rest` and is walked as today.
+    narrowed, hub_forced, hub_cut, hub_records = set(), set(), set(), []
+    for c in rest:
+        hub = next((h for h in config.get("entryHubs") or [] if matches_any(c, [h["glob"]])), None)
+        if hub is None:
+            continue
+        r = entry_hub_change(root, c, hub, base_rev, c in fileset, res)
+        if r["names"] is None:
+            hub_records.append({"file": c, "kind": hub["kind"], "status": "wide", "names": [],
+                                "tests": None, "reason": r["reason"]})
+            reasons.append("entry hub %s: import walk (%s)" % (c, r["reason"]))
+            continue
+        got = entry_hub_tests(root, files, is_test, c, hub, r["names"])
+        narrowed.add(c)
+        hub_forced |= got
+        hub_cut |= set(r["cut"])
+        hub_records.append({"file": c, "kind": hub["kind"], "status": "entries",
+                            "names": sorted(r["names"]), "tests": len(got), "reason": None})
+        reasons.append("entry hub %s: %d entry name(s), %d test(s)" % (c, len(r["names"]), len(got)))
+    walk_cut = (hub_cut, narrowed) if hub_cut else None
     go_changed = []
     go_mod_dirs = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
     for c in rest:
+        if c in narrowed:
+            continue
         if c.endswith(".go"):
             go_changed.append(c)
             continue
@@ -2283,6 +2840,9 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                         starts.add(f)
 
     impact, forced, e2e_unknown = {}, set(), []
+    forced |= hub_forced
+    if hub_records:
+        impact["entryHubs"] = hub_records
     if db_changed:
         d = db_reach(root, files, db_changed, config, base_rev, res, is_test)
         impact["db"] = d
@@ -2300,7 +2860,8 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
     # starts. The contract tests run whenever the backend side is reached.
     runtime = graph.closure_walk()
     far_bound = len(runtime.importers) + len(starts) + 2
-    far = runtime.reach(starts, far_bound) if starts else {}
+    # A narrowed hub is still a changed file to the contract and route stops.
+    far = runtime.reach(starts | narrowed, far_bound) if starts or narrowed else {}
     contracts = config.get("contracts") or []
     backend_globs = [g for k in contracts for g in k["backend"]]
     impact["contracts"] = []
@@ -2333,7 +2894,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         # (header, "--closure"). A config at distance 0 or 1 is the config
         # itself or a file it names; any test of its package is then reached.
         walk = graph.closure_walk()
-        reached = walk.reach(starts, len(walk.importers) + len(starts) + 1)
+        reached = walk.reach(starts, len(walk.importers) + len(starts) + 1, walk_cut)
         for cfg_file, cfg_tests in graph.fanout.items():
             if reached.get(cfg_file, 2) <= 1:
                 for t in cfg_tests:
@@ -2343,7 +2904,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                 # test of the package: one test of it still runs the setup.
                 reached.setdefault(sorted(cfg_tests)[0], 2)
     else:
-        reached = graph.reach(starts, depth)
+        reached = graph.reach(starts, depth, walk_cut)
     e2e_specs = {f for r in config.get("routes") or [] for f in files if matches_any(f, r.get("e2e") or [])}
     tests = {n for n in reached if n in fileset and is_test(n)} | forced
     tests -= e2e_specs   # browser specs are selected by route, below, never by import
@@ -2377,10 +2938,10 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         # A UI file no import graph reads (.vue, .svelte, .mdx, a stylesheet,
         # an HTML shell) is still a route root: its page, its layout, the shell,
         # or - reaching none of them - @smoke.
-        ui_roots = set(starts) | {c for c in rest if c.startswith(apps) and c in fileset
+        ui_roots = starts | narrowed | {c for c in rest if c.startswith(apps) and c in fileset
                                   and c.endswith(PAGE_EXTS + UI_ASSET_EXTS) and not is_test(c)
                                   and c not in e2e_specs}
-        for s in sorted(starts):
+        for s in sorted(starts | narrowed):
             if is_test(s) or s in e2e_specs or not s.endswith(LINT_EXTS + (".vue", ".svelte")):
                 continue
             if s.startswith(apps) or matches_any(s, backend_globs):
