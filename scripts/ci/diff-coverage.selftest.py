@@ -260,6 +260,69 @@ def cases(root, tmp):
     check("T1: a pure move fails nothing; only the edited and the new lines are uncovered",
           rc == 1 and unc == {"packages/foo/src/edited.ts": ["3", "7", "11"], "packages/foo/src/fresh.ts": ["1-2"]}, res)
 
+    # #46256: TypeScript erases interfaces, type aliases and annotations. The
+    # coverage report lists only lines that emit JavaScript, and a type-only
+    # module is never loaded (`import type` is erased), so it is absent from
+    # the report. Its changed lines must not count; a runtime file's must.
+    erased = os.path.join(tmp, "erased")
+    os.makedirs(erased)
+    git(erased, "init", "-q")
+    mixed_base = ("export interface K {\n  a: string;\n}\n\n"
+                  "export function f(k: K): string {\n  return k.a;\n}\n")
+    write(erased, {
+        ".github/ci-select.yml": "version: 1\ndiffCoverage:\n  enabled: true\n",
+        "packages/tok/package.json": '{"name": "@fx/tok"}\n',
+        "packages/tok/src/mixed.ts": mixed_base,
+    })
+    git(erased, "add", "-A")
+    git(erased, "commit", "-qm", "base")
+    git(erased, "tag", "base")
+    write(erased, {
+        # Nested braces inside interface members and a type alias body: the
+        # shape that read as code before (the outer `{` held a collapsed `{}`).
+        "packages/tok/src/ports.ts": (
+            "/** Ports. */\n"
+            "import type { J } from './j.js';\n"
+            "export interface Source {\n"
+            "  /** Optional. */\n"
+            "  freshen?(): Promise<void>;\n"
+            "  resolve(kid: string): Promise<J | undefined>;\n"
+            "}\n"
+            "export interface QueryPort {\n"
+            "  query<R>(sql: string, params?: readonly unknown[]): Promise<{ readonly rows: readonly R[] }>;\n"
+            "}\n"
+            "export type FetchPort = (url: string, init: { headers: Record<string, string> }) => Promise<{\n"
+            "  readonly status: number;\n"
+            "  readonly headers: { get(name: string): string | null };\n"
+            "}>;\n"),
+        # The same nested shapes beside one runtime statement: real code.
+        "packages/tok/src/runtime.ts": (
+            "export interface QueryPort {\n"
+            "  query<R>(sql: string): Promise<{ readonly rows: readonly R[] }>;\n"
+            "}\n"
+            "export const LIMIT = { rows: [1, 2] };\n"),
+        # Line 3 is an interface member (erased); lines 6-7 are runtime.
+        "packages/tok/src/mixed.ts": ("export interface K {\n  a: string;\n  b?: number;\n}\n\n"
+                                      "export function f(k: K): string {\n  const v = k.a;\n  return v;\n}\n"),
+    })
+    git(erased, "add", "-A")
+    git(erased, "commit", "-qm", "head")
+    edir = os.path.join(tmp, "erased-cov")
+    # v8 lists the runtime lines of the loaded file only: 6, 7 (0 hits), 8.
+    lcov(os.path.join(edir, "0", "report", "lcov.info"), {"src/mixed.ts": {6: 1, 7: 0, 8: 1}})
+    with open(os.path.join(edir, "0", "package"), "w", encoding="utf-8") as fh:
+        fh.write("packages/tok\n")
+    rc, res, out = run(erased, edir, targets=[{"package": "packages/tok", "tool": "vitest", "files": ["src/a.test.ts"]}])
+    unc = {e["file"]: e["lines"] for e in res.get("uncovered", [])}
+    skipped = {s["file"]: s["why"] for s in res.get("skipped", [])}
+    check("type-erased: a type-only module with nested braces in its members is skipped, not counted",
+          skipped.get("packages/tok/src/ports.ts") == "type-only module" and "packages/tok/src/ports.ts" not in unc, res)
+    check("type-erased: a runtime file no test loaded still counts its uncovered changed lines",
+          unc.get("packages/tok/src/runtime.ts") == ["1-2", "4"], res)
+    check("type-erased: a mixed file counts only its runtime lines (the interface member is not counted)",
+          rc == 1 and unc.get("packages/tok/src/mixed.ts") == ["7"]
+          and res["checked_lines"] == 3 + 2 and res["covered_lines"] == 1, res)
+
     os.makedirs(os.path.join(tmp, "empty", "0"))
     rc, res, out = run(root, os.path.join(tmp, "empty"))
     check("error: a coverage directory holding no report is an error", rc == 1 and res["status"] == "error", res)
