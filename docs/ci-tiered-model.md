@@ -163,6 +163,10 @@ goTags:                        # Go build tags for `go list` and `go test`
 textReaders:                   # tests that read named files as text (1.3.4)
   - test: "apps/api/src/routes-doc.test.ts"
     reads: ["apps/api/src/routes/**", "docs/api.md"]
+entryHubs:                     # list-shaped files: selected by changed entry (1.5.0)
+  - glob: "apps/api/src/actions-registry.ts"
+    kind: ts-entries           # or json-keys
+    invariantTests: ["apps/api/src/actions-registry.*.test.ts"]
 ```
 
 Globs are repository-relative with `/` separators: `*` stays inside one path
@@ -188,6 +192,25 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
 - **`hubs`** is for files whose change genuinely reaches everything — a shared
   test server that boots every route, a global setup. Listing one is cheaper
   than raising `depth` for the whole repository.
+- **`entryHubs`** is for a list-shaped file nearly every test imports (an
+  action registry, a message bundle) whose edits change a few ENTRIES. For a
+  changed one the selection is: the tests whose text names a changed entry,
+  its `invariantTests` and its own tests (its directory or `__tests__`, file
+  name starting with its stem) — in place of the import walk from that file.
+  `json-keys`: the leaf keys added, removed or changed between the parsed base
+  and head, by dotted path and by last segment. `ts-entries`: each hunk must be
+  whole elements of a top-level list or object map, each naming itself (an
+  `id`/`name`/`key`/`action`/`actionId`/`route`/`path` string property, a bare
+  identifier, a string, a map key, a call's string first argument); import
+  edits may only drop bindings or import a module the file did not load before
+  (that module's edge into the hub is then not walked). **Anything else is
+  today's walk for that file, with the reason in `reason` and
+  `impact.entryHubs`**: no `--base`, a file that does not parse, a body-only
+  edit, a `...spread`, a changed export, an import now pointing elsewhere, a
+  dropped module, an empty name set, or more than 100 names. Measured on
+  IntegrateIT #46340: two moved registry entries and three message strings
+  had kept 2293 of 2539 and 1335 of 1541 tests. Contracts and `e2e` still see
+  the hub as changed. A hub listed in `hubs` too is `full`.
 - **`goTags`** is for Go packages whose every file sits behind a build tag
   (`//go:build integration`). Without the tag `go list` does not see the
   package, so a change there is `full`. With it, the package is selected and
@@ -271,7 +294,8 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
   1.4.0, #1904), `impact.contracts[]` (`status`
   `equal|ops|all`, `operations`, `consumers`) and `e2e` (`mode`
   `none|routes|smoke|full`, `routes`, `specs`, `grep`) — `null` when `routes`
-  is not declared. E2E specs are never unit-test targets.
+  is not declared — and `impact.entryHubs[]` (selector 1.5.0: `file`, `kind`,
+  `status` `entries|wide`, `names`, `tests`, `reason`). E2E specs are never unit-test targets.
 - **`--closure` keeps the same stops**, so a narrowed T2 never crosses an
   unchanged contract either.
 - **`e2e` is `full` on every `full` verdict, selector errors included**; it is
