@@ -96,7 +96,7 @@ usage() { sed -n '2,12p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 #
 # Emits one record per line, tab-separated and positionally fixed:
 #
-#   #FINDING<TAB>id<TAB>severity<TAB>package<TAB>version<TAB>fix<TAB>state
+#   #FINDING<TAB>id<TAB>severity<TAB>package<TAB>version<TAB>fix<TAB>state<TAB>path
 #   #EXPIRED<TAB>id<TAB>expiry<TAB>reason
 #   #OFFDISTRO<TAB>id<TAB>package<TAB>type — one per DISTINCT pair, for the baseline
 #   #COUNT<TAB>total<TAB>blocking<TAB>ignored<TAB>expired<TAB>offdistro<TAB>distro_covered
@@ -307,7 +307,11 @@ for m in matches:
             state = "blocking"
             blocking += 1
 
-    out("#FINDING", vid, sev, art.get("name") or "-", art.get("version") or "-", fixed_in, state)
+    # The file grype matched it in (#1688). Without it the carrier of an
+    # off-distro pair can only be guessed from its version.
+    locations = art.get("locations") or [{}]
+    path = str((locations[0] or {}).get("path") or "-").replace("\t", " ").replace("\n", " ")
+    out("#FINDING", vid, sev, art.get("name") or "-", art.get("version") or "-", fixed_in, state, path)
 
 for (vid, pkg), pair_types in offdistro_pairs.items():
     out("#OFFDISTRO", vid, pkg, ",".join(pair_types) or "non-distro")
@@ -501,12 +505,12 @@ run() {
     done <<< "$stale_pairs"
   fi
 
-  local _ id sev pkg ver fix state expiry reason
+  local _ id sev pkg ver fix state path expiry reason
   while IFS=$'\t' read -r _ id expiry reason; do
     echo "::error::[VULN2] the ignore for $id expired on $expiry — re-affirm it with a new date in a pull request, or fix the finding. Reason on file: $reason"
   done < <(printf '%s\n' "$records" | grep '^#EXPIRED' || true)
 
-  while IFS=$'\t' read -r _ id sev pkg ver fix state; do
+  while IFS=$'\t' read -r _ id sev pkg ver fix state path; do
     case "$state" in
       blocking) echo "::error::[VULN1] $sev $id in $pkg $ver — fixed in $fix. The image could have picked this up and did not." ;;
       ignored)  echo "  ignored  $sev $id in $pkg $ver (fixed in $fix)" ;;
@@ -514,7 +518,7 @@ run() {
       # the only reason it does not block is that grype matched it off a binary
       # rather than through the distro. Rendering it as an ordinary report would
       # hide exactly the distinction this state exists to make.
-      offdistro) echo "  off-distro $sev $id in $pkg $ver (fixed in $fix) — matched outside deb/rpm/apk package metadata; not blocking" ;;
+      offdistro) echo "  off-distro $sev $id in $pkg $ver (fixed in $fix) at $path — matched outside deb/rpm/apk package metadata; not blocking" ;;
       distro-covered) echo "  distro-covered $sev $id in $pkg $ver (upstream fix: $fix) — covered by an installed OS package in this scan; distro verdict applies" ;;
       *)        echo "  reported $sev $id in $pkg $ver (fix: $fix)" ;;
     esac
@@ -910,6 +914,11 @@ selftest() {
     > "$tmp/new-vendored.json"
   check "a genuinely new vendored module alongside distro packages still blocks as VULN3" 1 "VULN3.*GHSA-new-vendored github.com/example/vendored (matched as go-module" \
     --report "$tmp/new-vendored.json" --offdistro-baseline "$tmp/base-nokern.txt" --today 2026-01-01
+
+  # ── the carrier is named (#1688) ───────────────────────────────────────────
+  printf '{"matches":[{"vulnerability":{"id":"GHSA-x","severity":"critical","fix":{"state":"fixed","versions":["0.31.0"]}},"artifact":{"name":"golang.org/x/crypto","version":"v0.23.0","type":"go-module","locations":[{"path":"/usr/bin/carrier"}]}}]}\n' > "$tmp/located.json"
+  check "an off-distro finding names the file that carries it" 0 "v0.23.0 (fixed in 0.31.0) at /usr/bin/carrier" \
+    --report "$tmp/located.json" --offdistro-baseline "$tmp/base-fixtures.txt" --today 2026-01-01
 
   # ── CRLF resilience on Windows checkouts (#1495) ──────────────────────────
   printf '# header with CRLF\r\n\r\nGHSA-x golang.org/x/crypto expires=2026-12-31 crlf note\r\n' > "$tmp/base-crlf.txt"

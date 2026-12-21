@@ -517,6 +517,61 @@ else
 fi
 rm -f "$_tvmut"
 
+# ---- the scanners stay out of the scan AND out of the image ------------------
+#
+# syft and grype run from /tmp, which the scan excludes, so the gate no longer
+# sees them (#1688). That is only honest while all of this holds: both are
+# pinned and checksum-verified, they are the only thing installed there, the
+# excluded paths did not grow, and the build deletes them and fails if either is
+# left. The last part runs the template's own lines against a planted file.
+SCAN_EXCLUDES="./dev/** ./opt/ci-cache/** ./opt/ci-images/** ./proc/** ./run/** ./sys/** ./tmp/** ./var/lib/docker/**"
+scanner_problems() { # <template> -> one word per broken rule
+  local t="$1" out="" got root check verify b
+  for b in syft grype; do
+    verify="echo '\${var.${b}_sha256}  $b.tgz' | sha256sum -c -"
+    grep -qF "$verify" "$t" || out="$out $b-unverified"
+    grep -qF "/releases/download/v\${var.${b}_version}/" "$t" || out="$out $b-unpinned"
+  done
+  got="$(grep -v '^ *#' "$t" | grep -oE 'install [^"]*/tmp/ci-scanners[^"]*' | LC_ALL=C sort | tr '\n' '|')"
+  [ "$got" = 'install -d -m 0755 /tmp/ci-scanners|install -m 0755 syft grype /tmp/ci-scanners/|' ] || out="$out install"
+  got="$(grep -oE -- "--exclude '[^']+'" "$t" | sed "s/^--exclude '//; s/'\$//" | LC_ALL=C sort | tr '\n' ' ')"
+  [ "${got% }" = "$SCAN_EXCLUDES" ] || out="$out excludes"
+  grep -qF '"rm -rf /tmp/ci-scanners",' "$t" || out="$out not-removed"
+  check="$(grep -E '^ *"(left=|if \[ -n \\"\$left)' "$t" | sed -E 's/^ *"//; s/",$//; s/\\"/"/g')"
+  root="$(mktemp -d)"
+  mkdir -p "$root/usr/local/bin"
+  check="${check//find \/ /find $root }"
+  if [ -z "$check" ] || ! sh -euc "$check" >/dev/null 2>&1; then out="$out clean-refused"; fi
+  for b in syft grype; do
+    : >"$root/usr/local/bin/$b"
+    if sh -euc "$check" >/dev/null 2>&1; then out="$out $b-left-accepted"; fi
+    rm -f "$root/usr/local/bin/$b"
+  done
+  rm -rf "$root"
+  printf '%s' "$out"
+}
+problems="$(scanner_problems "$PKR")"
+if [ -z "$problems" ]; then
+  ok "the scanners are pinned, verified, removed, and a leftover one fails the build"
+else
+  bad "the image scanners break a rule:$problems"
+fi
+scanner_mutation() { # <label> <expected word> <sed expression>
+  local m
+  m="$(mktemp)"
+  sed -E "$3" "$PKR" >"$m"
+  case "$(scanner_problems "$m") " in
+    *" $2 "*) ok "mutation caught: $1" ;;
+    *) bad "mutation '$1' was not caught" ;;
+  esac
+  rm -f "$m"
+}
+scanner_mutation "grype not checksum-verified" grype-unverified '/var.grype_sha256\}  grype.tgz/d'
+scanner_mutation "another tool put beside the scanners" install 's#install -m 0755 syft grype /tmp#install -m 0755 syft grype gh /tmp#'
+scanner_mutation "another path excluded from the scan" excludes "s#--exclude './tmp/#--exclude './usr/**' --exclude './tmp/#"
+scanner_mutation "the scanners not deleted" not-removed '/"rm -rf .tmp.ci-scanners",/d'
+scanner_mutation "a leftover scanner only reported" syft-left-accepted '/a scanner is still in the image/s/; exit 1;/;/'
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "image-guard selftest: all checks passed"

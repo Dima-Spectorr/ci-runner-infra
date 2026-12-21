@@ -48,8 +48,10 @@ rv_image_ref "$IMAGE" >/dev/null || die "'$IMAGE' is not a ci-runner-host-g<sha>
 case "$FROM" in '' | *[!a-z0-9-]*) die "build project '$FROM' is not a project id" ;; esac
 [ -n "$OWNER" ] || die "cannot tell the repository owner (set RV_OWNER)"
 [ -r "$PINS" ] || die "no pins file at $PINS"
-gcloud compute images describe "$IMAGE" --project="$FROM" --format='value(name)' >/dev/null 2>&1 ||
-  die "$IMAGE does not exist in $FROM -- has the build finished?"
+# The copy is stored where the source is (#1729). Left out, gcloud picks the
+# nearest multi-region, which a pool project's resourceLocations policy refuses.
+location="$(gcloud compute images describe "$IMAGE" --project="$FROM" --format='value(storageLocations[0])' 2>/dev/null | tr -d '\r')"
+[ -n "$location" ] || die "$IMAGE does not exist in $FROM, or names no storage location -- has the build finished?"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -73,6 +75,7 @@ while IFS=$'\t' read -r repo branch path var; do
   else
     run gcloud compute images create "$IMAGE" --project="$proj" \
       --source-image="$IMAGE" --source-image-project="$FROM" \
+      --storage-location="$location" \
       --labels="copied-from=$FROM,component=ci-runner-host-pool" || { echo "  FAIL: copy"; rc=1; continue; }
   fi
 
@@ -92,8 +95,13 @@ Opened by \`ci-runner-infra/scripts/ci/propagate-host-image.sh\`. The hourly app
   if ! {
     base_sha="$(gh api "repos/$OWNER/$repo/git/ref/heads/$branch" -q .object.sha)" &&
       gh api -X POST "repos/$OWNER/$repo/git/refs" -f ref="refs/heads/$head" -f sha="$base_sha" >/dev/null &&
-      gh api -X PUT "repos/$OWNER/$repo/contents/$path" -f message="$title" -f branch="$head" \
-        -f sha="$(jq -r .sha <<<"$meta" | tr -d '\r')" -f content="$(base64 -w0 <"$f")" >/dev/null &&
+      # A file, not an argument: a root's tfvars overflows the Windows
+      # command line (#1729).
+      base64 -w0 <"$f" >"$f.b64" &&
+      jq -n --arg message "$title" --arg branch "$head" \
+        --arg sha "$(jq -r .sha <<<"$meta" | tr -d '\r')" --rawfile content "$f.b64" \
+        '{message: $message, branch: $branch, sha: $sha, content: $content}' >"$f.json" &&
+      gh api -X PUT "repos/$OWNER/$repo/contents/$path" --input "$f.json" >/dev/null &&
       gh pr create -R "$OWNER/$repo" --base "$branch" --head "$head" --title "$title" --body "$body"
   }; then
     echo "  FAIL: could not open the PR"

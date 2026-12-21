@@ -923,6 +923,13 @@ build {
   # leftovers by that standard, and 13 removes them.
 
   # 9. Pinned scanners, checksum-verified. See the syft_/grype_ variables.
+  #
+  #    In /tmp, which the scan excludes, and NOT in /usr/local/bin. They never
+  #    ship (step 13 deletes them), but from /usr/local/bin the scan catalogued
+  #    its own tools: syft and grype were the only two carriers of the brotli
+  #    finding whose expired exception blocked every build (#1688). Only these
+  #    two binaries live there, and step 13 fails the build if either is still
+  #    on the disk.
   provisioner "shell" {
     inline_shebang = "/bin/bash -e"
     inline = [
@@ -933,9 +940,10 @@ build {
       "curl -fsSL -o grype.tgz \"https://github.com/anchore/grype/releases/download/v${var.grype_version}/grype_${var.grype_version}_linux_amd64.tar.gz\"",
       "echo '${var.grype_sha256}  grype.tgz' | sha256sum -c -",
       "tar xzf syft.tgz syft && tar xzf grype.tgz grype",
-      "install -m 0755 syft grype /usr/local/bin/",
+      "install -d -m 0755 /tmp/ci-scanners",
+      "install -m 0755 syft grype /tmp/ci-scanners/",
       "rm -f syft grype syft.tgz grype.tgz",
-      "syft version && grype version",
+      "/tmp/ci-scanners/syft version && /tmp/ci-scanners/grype version",
     ]
     execute_command = "sudo -E bash -c '{{ .Vars }} {{ .Path }}'"
   }
@@ -969,6 +977,12 @@ build {
       "set -euxo pipefail",
       "D=/tmp/ci-image-scan",
       "mkdir -p $D",
+      "export PATH=/tmp/ci-scanners:$PATH",
+
+      # The installed revision behind the pyjwt line in image-vuln-offdistro.txt:
+      # Ubuntu fixed CVE-2026-102268 in 2.7.0-1ubuntu0.3, which grype cannot see
+      # from the python metadata. This line in the build log is the evidence.
+      "dpkg-query -W python3-jwt || echo 'python3-jwt is not installed'",
 
       # WHAT IS EXCLUDED, AND WHY IT IS NOT A LOOPHOLE.
       #
@@ -985,7 +999,8 @@ build {
       # becomes noise. The cache has its own controls: the seal in 6b, and
       # cache_master_is_hostile() at boot.
       #
-      # /tmp is excluded because this scan is running out of it.
+      # /tmp is excluded because this scan is running out of it: its scratch tree
+      # and the two scanner binaries, all deleted by step 13.
       "syft scan dir:/ -o spdx-json=$D/sbom.spdx.json -o syft-json=$D/sbom.syft.json --exclude './proc/**' --exclude './sys/**' --exclude './dev/**' --exclude './run/**' --exclude './tmp/**' --exclude './var/lib/docker/**' --exclude './opt/ci-cache/**' --exclude './opt/ci-images/**'",
 
       # The DB cache lands under /tmp, not under root's home, so step 12 removing
@@ -1045,15 +1060,19 @@ build {
     destination = "../image-scan/"
   }
 
-  # 13. Un-ship the scanners. They were installed after the cleanup step, so
+  # 13. Un-ship the scanners, and prove it. They were installed after the cleanup, so
   #     without this the image carries syft, grype and the scan's scratch tree —
   #     two root-owned binaries that nothing at runtime needs and that would
   #     themselves age out of support unnoticed.
   provisioner "shell" {
     inline = [
       "set -eux",
-      "rm -f /usr/local/bin/syft /usr/local/bin/grype",
+      "rm -rf /tmp/ci-scanners",
       "rm -rf /tmp/ci-image-scan /tmp/image-vuln-verdict.sh /tmp/image-vuln-ignores.txt /tmp/image-vuln-offdistro.txt",
+      # The scan does not see these two, so nothing else would notice one left
+      # behind. Any syft or grype file on the root disk means no image.
+      "left=$(find / -xdev -type f '(' -name syft -o -name grype ')')",
+      "if [ -n \"$left\" ]; then echo \"a scanner is still in the image: $left\" >&2; exit 1; fi",
     ]
     execute_command = "sudo -E bash -c '{{ .Vars }} {{ .Path }}'"
   }
