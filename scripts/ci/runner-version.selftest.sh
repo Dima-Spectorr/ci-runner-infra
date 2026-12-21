@@ -188,4 +188,53 @@ mutate "title and parser drift" 's/bake runner %s (was %s)/bake GitHub runner %s
 mutate "body forgets the rollout" 's/^\*\*Merging it changes no host\.\*\*/Merging it rebuilds the image./'
 mutate "short sha accepted" 's/\[ "\${#v}" -ge 7 \] || return 1/:/'
 [ "$mrc" = 0 ] && echo "ok: every mutation was caught"
+
+# --- propagate-host-image.sh, against stub gcloud and gh (#1729) ----------------
+# The copy must carry the source's storage location, and the root's new content
+# must travel in a file: as an argument it overflowed the command line.
+P="$TOP/propagate"
+mkdir -p "$P/bin"
+printf 'pool-root\tmain\tterraform/terraform.tfvars\thost_image\n' >"$P/pins.tsv"
+printf 'host_image = "projects/pool-project/global/images/ci-runner-host-g1111111"\n' >"$P/tfvars"
+cat >"$P/bin/gcloud" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "gcloud $*" >>"$P/calls"
+case "$*" in
+  *"images describe"*--project=build-project*) echo test-region1 ;;
+  *"images describe"*) exit 1 ;;
+esac
+STUB
+cat >"$P/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "gh $*" >>"$P/calls"
+case "$*" in
+  *"-X PUT"*) while [ $# -gt 0 ]; do [ "$1" = --input ] && cp "$2" "$P/put.json"; shift; done ;;
+  *"/contents/"*) jq -n --arg c "$(base64 -w0 <"$P/tfvars")" '{sha: "abc", content: $c}' ;;
+  *"git/ref/heads"*) echo base-sha ;;
+esac
+exit 0
+STUB
+chmod +x "$P/bin/gcloud" "$P/bin/gh"
+propagate() {
+  : >"$P/calls"
+  P="$P" PATH="$P/bin:$PATH" RV_OWNER=o RV_PINS_FILE="$P/pins.tsv" \
+    bash "$ROOT/scripts/ci/propagate-host-image.sh" ci-runner-host-g2222222 build-project "$@" >"$P/out" 2>&1
+}
+expect() { # <label> <command...>
+  local label="$1"
+  shift
+  if "$@"; then echo "ok: $label"; else echo "FAIL: $label"; sed 's/^/  /' "$P/out"; mrc=1; fi
+}
+absent() { ! grep -qE -- "$1" "$2"; }
+propagate
+expect "the plan changes nothing" absent 'images create|-X (PUT|POST)|pr create' "$P/calls"
+expect "the plan shows the storage location" grep -q -- '--storage-location=test-region1' "$P/out"
+propagate --apply
+prc=$?
+expect "apply succeeds" [ "$prc" -eq 0 ]
+expect "apply opens the pull request" grep -q 'pr create' "$P/calls"
+expect "the copy keeps the source storage location" grep -q 'images create.*--storage-location=test-region1' "$P/calls"
+jq -r .content "$P/put.json" 2>/dev/null | tr -d '\r' | base64 -d >"$P/sent" 2>/dev/null
+expect "the new pin is sent in a file" grep -q 'images/ci-runner-host-g2222222' "$P/sent"
+expect "no file content is passed as an argument" absent 'content=' "$P/calls"
 exit "$mrc"
