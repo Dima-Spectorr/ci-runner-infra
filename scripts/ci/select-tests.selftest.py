@@ -1312,6 +1312,108 @@ HUB_READ_ACTIONS = {
 }
 
 
+# The entry feed (selector 1.7.0): a registry that uses a handler in every
+# shape seen in a real one, and tests that call an entry by every spelling.
+FEED_REGISTRY = """import { runRead } from './read-handler';
+import { runWrite } from './write-handler';
+import { listAction } from './list-action';
+import type { Ctx } from './ctx';
+import { audit } from './audit';
+
+const LIMITS = { max: 5 };
+
+// Handler annotates an exported declaration too: a type is not a use.
+type Handler = (ctx: Ctx) => unknown;
+const guarded: Handler = async (ctx) => runWrite(ctx, LIMITS);
+export const idle: Handler = () => null;
+
+const LIST: readonly unknown[] = [
+  { id: 'doc.read', handler: async (ctx: Ctx) => runRead(ctx) },
+  { id: 'doc.write', handler: (ctx: Ctx) => guarded(ctx) },
+  { id: 'doc.ping', handler: async () => 'runRead' },
+  listAction,
+];
+
+export const ALL = LIST.map((a) => a);
+
+export function dispatch(id: string) {
+  audit(id);
+  return ALL.find((a) => a === id);
+}
+"""
+FEED = {
+    A + "registry.ts": FEED_REGISTRY,
+    A + "deep.ts": "export const deep = () => 1;\n",
+    A + "read-handler.ts": "import { deep } from './deep';\nexport const runRead = (c: unknown) => deep();\n",
+    A + "write-handler.ts": "export const runWrite = (c: unknown, l: unknown) => l;\n",
+    A + "list-core.ts": "export const listCore = () => [];\n",
+    A + "list-action.ts": "import { listCore } from './list-core';\nexport const listAction = {\n  id: 'doc.list',\n  handler: async () => listCore(),\n};\n",
+    A + "ctx.ts": "export interface Ctx { org: string }\n",
+    A + "audit.ts": "export const audit = (s: string) => s;\n",
+    A + "server.ts": "import { ALL, dispatch } from './registry';\nexport const server = { ALL, dispatch };\n",
+    A + "ids.ts": "export const DOC_READ = 'doc.read';\n",
+    A + "test-support/call-read.ts": "import { server } from '../server';\nexport const callIt = () => call(server, 'doc.read');\n",
+    A + "f-read.test.ts": "import { server } from './server';\ntest('r', () => call(server, 'doc.read'));\n",
+    A + "f-url.test.ts": "import { server } from './server';\ntest('u', () => post(server, '/orgs/1/platform-actions/doc.read'));\n",
+    A + "f-tool.test.ts": "import { server } from './server';\ntest('t', () => tool(server, 'mcp__x__platform__doc_read'));\n",
+    A + "f-const.test.ts": "import { server } from './server';\nimport { DOC_READ } from './ids';\ntest('c', () => call(server, DOC_READ));\n",
+    A + "f-harness.test.ts": "import { callIt } from './test-support/call-read';\ntest('h', () => callIt());\n",
+    A + "f-write.test.ts": "import { server } from './server';\ntest('w', () => call(server, 'doc.write'));\n",
+    A + "f-list.test.ts": "import { server } from './server';\ntest('l', () => call(server, 'doc.list'));\n",
+    A + "f-ping.test.ts": "import { server } from './server';\ntest('p', () => call(server, 'doc.ping'));\n",
+    A + "f-longer.test.ts": "import { server } from './server';\ntest('x', () => call(server, 'doc.read_all'));\n",
+}
+
+
+def feed_cases(root):
+    T = lambda *names: [A + "f-%s.test.ts" % n for n in names]
+    every = T("read", "url", "tool", "const", "harness", "write", "list", "ping", "longer")
+    own = [A + "registry.test.ts", A + "actions.invariants.test.ts"]
+
+    def feed(changed, registry=None):
+        # The fixture is committed first, so only `changed` is in the diff.
+        git(root, "checkout", "-q", "-B", "feed-base", "base")
+        write(root, dict(FEED, **({A + "registry.ts": registry} if registry else {})))
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "feed fixture")
+        return select(root, [A + changed], config=os.path.join(root, "hub-config.yml"), closure=True)
+
+    def status(rec):
+        return next((h for h in rec["impact"].get("entryHubs", []) if h["file"] == A + "registry.ts"), {})
+
+    rec = feed("deep.ts")
+    expect("entry feed: a handler two imports below the hub selects every test calling its action, and no other",
+           rec, "targets", must=own + T("read", "url", "tool", "const", "harness"),
+           must_not=T("write", "list", "ping", "longer"))
+    check("entry feed: the record names the fed action", status(rec).get("names") == ["doc.read"], rec)
+    rec = feed("write-handler.ts")
+    expect("entry feed: a use inside a local helper reaches the entry that calls the helper", rec, "targets",
+           must=own + T("write"), must_not=T("read", "list", "ping"))
+    rec = feed("list-core.ts")
+    expect("entry feed: an entry listed by a bare identifier is named by its definition's id", rec, "targets",
+           must=own + T("list"), must_not=T("read", "write", "ping"))
+
+    R = FEED_REGISTRY
+    imp = "import { runRead } from './read-handler';"
+    for why, changed, reg in (
+            ("used outside every entry", "audit.ts", None),
+            ("namespace import", "deep.ts", R.replace(imp, "import * as r from './read-handler';").replace("runRead(ctx)", "r.runRead(ctx)")),
+            ("side effect", "deep.ts", R.replace(imp, imp + "\nimport './read-handler';")),
+            ("no static import", "deep.ts", R.replace(imp, "").replace("runRead(ctx)", "(await import('./read-handler')).runRead(ctx)")),
+            ("no static import", "deep.ts", R.replace(imp, "export { runRead } from './read-handler';").replace("runRead(ctx)", "ctx")),
+            ("feeds no entry", "deep.ts", R.replace("runRead(ctx)", "ctx")),
+            ("shows no id", "deep.ts", R.replace("{ id: 'doc.read',", "{ id: makeId('read'),")),
+            ("shows no id", "deep.ts", R.replace("{ id: 'doc.read',", "{ id: 'doc.' + verb,")),
+            ("shows no id", "deep.ts", R.replace("  listAction,\n", "  ...makeAll(runRead),\n")),
+            ("used outside every entry", "deep.ts", R + "\nfor (const x of [runRead]) {\n  start(x);\n}\n"),
+            ("used outside every entry", "deep.ts", R + "\nexport { runRead };\n"),
+            ("line break inside a string", "deep.ts", R + "\nconst broken = 'x;\n")):
+        rec = feed(changed, reg)
+        expect("entry feed: %s walks through the hub (%s)" % (why, changed), rec, "targets", must=every)
+        check("entry feed: the record says why (%s)" % why,
+              status(rec).get("status") == "wide" and why in status(rec).get("reason", ""), dict(rec, reason=str(status(rec))))
+
+
 def hub_cases(root):
     git(root, "tag", "base")
     named = [A + "read-object.test.ts", A + "ddm.test.ts", A + "actions.invariants.test.ts", A + "registry.test.ts"]
@@ -1403,11 +1505,15 @@ def hub_cases(root):
     expect("entryHubs (e): without the key a hub's dependency walks to every test behind it", wide, "targets",
            must=behind)
     rec = scenario(root, dep, config="hub-config.yml", closure=True)
-    expect("entryHubs (e): a changed dependency of a hub stops the walk at the hub", rec, "targets",
-           must=[A + "registry.test.ts", A + "actions.invariants.test.ts"], must_not=behind)
+    fed = [A + "read-object.test.ts", A + "ddm.test.ts", A + "other.test.ts"]
+    unfed = [A + "users.test.ts", A + "orders.test.ts", A + "billing.test.ts", A + "routes-a.test.ts"]
+    expect("entryHubs (e): a changed dependency stops at the hub and selects the tests of the entries it feeds",
+           rec, "targets", must=fed + [A + "registry.test.ts", A + "actions.invariants.test.ts"], must_not=unfed)
     hubs = {h["file"]: h for h in rec["impact"].get("entryHubs", [])}
     check("entryHubs (e): the record says the walk stopped",
-          hubs.get(A + "registry.ts", {}).get("status") == "stopped" and hubs[A + "registry.ts"]["tests"] == 2, rec)
+          hubs.get(A + "registry.ts", {}).get("status") == "stopped"
+          and hubs[A + "registry.ts"]["names"] == ["estate.list_ddm_classifications", "estate.other", "estate.read_object"]
+          and hubs[A + "registry.ts"]["tests"] == 5, rec)
     print("entryHubs stop replay: %d tests selected without the stop, %d with" % (len(selected(wide)), len(selected(rec))))
     rec = scenario(root, dep, config="hub-config.yml")
     expect("entryHubs (e): the depth walk stops at the hub too", rec, "targets",
@@ -1417,8 +1523,7 @@ def hub_cases(root):
     rec = scenario(root, dict(dep, **{A + "registry.ts": HUB_REGISTRY.replace("Refuses when", "Declines when")}),
                    config="hub-config.yml", closure=True)
     expect("entryHubs (f): a changed hub and its dependency: entry tests, no walk past the hub", rec, "targets",
-           must=[A + "read-object.test.ts", A + "actions.invariants.test.ts"],
-           must_not=[A + "users.test.ts", A + "ddm.test.ts", A + "routes-a.test.ts"])
+           must=fed + [A + "actions.invariants.test.ts"], must_not=unfed)
     # (g) a chain with no hub on it is walked as before.
     rec = scenario(root, {A + "server.ts": "import { PLATFORM_ACTIONS } from './registry';\n"
                                            "export const server = [...PLATFORM_ACTIONS];\n"},
@@ -1447,6 +1552,8 @@ def hub_cases(root):
     hubs = {h["file"]: h for h in rec["impact"].get("entryHubs", [])}
     check("entryHubs (i): the record says it was walked through",
           hubs.get(A + "server.ts", {}).get("status") == "wide", rec)
+
+    feed_cases(root)
 
     for bad in ("entryHubs:\n  - glob: x.ts\n    kind: yaml-keys\n",
                 "entryHubs:\n  - kind: ts-entries\n",

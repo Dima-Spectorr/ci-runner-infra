@@ -214,14 +214,29 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   **A declared hub also stops the walk from a changed file it imports**
   (selector 1.6.0, #1933): reached by the import walk (depth or `--closure`),
   it is not walked past, and its `invariantTests` and own tests run in place
-  of every test behind it (`impact.entryHubs[].status` `stopped`). A hub with
+  of the tests behind it (`impact.entryHubs[].status` `stopped`). A hub with
   no such test to run is walked through (`wide`); a changed hub the reader
-  could not narrow is walked as before. `kind: harness` declares a file with
-  no entries to read — a test route server, a server bootstrap every route
-  test boots through — only to stop the walk there; its own change is always
-  the import walk. Contracts and `e2e` still walk past every hub. Measured on
-  IntegrateIT: a handler change (#46499) selected 658 tests through the action
-  registry, 18 with the walk stopped there.
+  could not narrow is walked as before. Contracts and `e2e` still walk past
+  every hub.
+  **A `ts-entries` hub stops the walk only when the entries the change feeds
+  can be named** (selector 1.7.0). Each import the walk reached is followed
+  from its bindings, through the hub's own helpers, to the entries that use
+  them; their ids are in `names`. Of the tests behind the hub, the ones that
+  hold a fed id - as written, inside a URL, or as a tool name with its dots as
+  underscores - run too, and so do the ones that load, without passing the
+  hub, a file holding it (a constant, a shared harness, a caller). The hub is
+  walked through, with the reason in the record, when an import is a
+  namespace, side-effect, dynamic, type-only or re-exported one, is used in an
+  exported declaration or a top-level statement, or feeds no entry; when a fed
+  entry shows no literal `id`/`action`/`actionId`/`route`; when more than 100
+  are fed; and when the file does not parse. **Not seen:** a test that builds
+  the id at run time (`'doc.' + verb`) or loops over the whole action list;
+  the second kind belongs in `invariantTests`.
+  `kind: harness` declares a file with no entries to read - a test route
+  server, a server bootstrap - only to stop the walk there; its own change is
+  always the import walk. **It has no entries to follow, so tests behind it
+  that call the changed code are not selected**: declare one only where a
+  later full run covers them.
 - **`goTags`** is for Go packages whose every file sits behind a build tag
   (`//go:build integration`). Without the tag `go list` does not see the
   package, so a change there is `full`. With it, the package is selected and
