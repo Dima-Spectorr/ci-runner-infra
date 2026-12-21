@@ -3068,6 +3068,11 @@ has_baked_tool_cache() { # <file>
   matches "$code" '^Environment=RUNNER_TOOL_CACHE=\$c/\$TOOL_CACHE_NAME$' || return 1
   ! matches "$code" 'RUNNER_TOOL_CACHE=.*SLOT_ROOT'                       || return 1
   ! matches "$code" 'RUNNER_TOOL_CACHE=.*_work'                           || return 1
+  #    ...and corepack is pointed INTO that tree, where the image's
+  #    `corepack v1 pnpm` row seeds the pinned pnpm. Left at its default
+  #    ($HOME/.cache/node/corepack, replaced at every job) every job fetches pnpm
+  #    from the registry, which is what failed six jobs at once on 2026-12-21.
+  matches "$code" '^Environment=COREPACK_HOME=\$c/\$TOOL_CACHE_NAME/corepack$' || return 1
 
   # 2. THE MARKER. @actions/tool-cache's find() tests for
   #    `<tool>/<version>/<arch>` AND a sibling `<arch>.complete`, and treats a
@@ -3188,6 +3193,23 @@ else
   bad "packer's tool_cache_node_sha256 default is not a 64-character hex digest, so the baked archive is verified against nothing and a version bumped without its digest fails the image build as what looks like a network error."
 fi
 
+# The pnpm pin, the same two checks: corepack resolves `packageManager: pnpm@X.Y.Z`
+# as a directory NAME, and the digest is what the bake compares corepack's own
+# recorded hash against. And the row: the seeder lands an archive at
+# `<tools>/<tool>/<version>/<arch>`, so only `corepack v1 pnpm` puts it where
+# corepack reads `$COREPACK_HOME/v1/pnpm/<version>`.
+_ppin=$(sed -n '/variable "tool_cache_pnpm_version"/,/^}/p' "$_pkr" | sed -n 's/^  default     = "\(.*\)"$/\1/p')
+_psha=$(sed -n '/variable "tool_cache_pnpm_sha512"/,/^}/p' "$_pkr" | sed -n 's/^  default     = "\(.*\)"$/\1/p')
+if printf '%s' "$_ppin" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
+   && printf '%s' "$_psha" | grep -qE '^[0-9a-f]{128}$' \
+   && grep -qF 'corepack\tv1\tpnpm\t%s' "$_pkr" \
+   && grep -qF 'tar -C \"$T/home/v1\"' "$_pkr" \
+   && grep -qF 'COREPACK_ENABLE_NETWORK=0 corepack \"pnpm@$P\" --version' "$_pkr"; then
+  ok
+else
+  bad "packer's pnpm bake is mis-wired: tool_cache_pnpm_version '${_ppin:-<unreadable>}' is not X.Y.Z, tool_cache_pnpm_sha512 is not 128 hex, the MANIFEST row is not 'corepack v1 pnpm', the archive is not rooted at v1/pnpm, or the bake no longer proves pnpm runs with the network off. Any of those ships an image whose jobs still fetch pnpm from the registry (#1911)."
+fi
+
 # --- mutation cases: prove the checks above can actually fail ------------------
 mutate "tool cache back inside the swept _work" \
   's|^TOOL_CACHE_MASTER="/opt/ci-tool-cache"$|TOOL_CACHE_MASTER="/opt/ci/slots/_work/_tool"|' has_baked_tool_cache
@@ -3221,6 +3243,8 @@ mutate "slot-chosen names go into the log raw" \
   's@safe "\\\$t_tool"@printf %s "\\\$t_tool"@' has_baked_tool_cache
 mutate "the two caches may collide on one directory" \
   's@\[ "\$d" = "\$TOOL_CACHE_NAME" \]@false@' has_baked_tool_cache
+mutate "corepack left at its per-job default home" \
+  's@^Environment=COREPACK_HOME=.*$@# corepack uses its default@' has_baked_tool_cache
 mutate "a tool cache problem takes the host down" \
   's@^  provision_tool_cache .*$@  provision_tool_cache || die "no tool cache"@' has_baked_tool_cache
 
