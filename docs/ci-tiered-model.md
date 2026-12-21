@@ -179,7 +179,9 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
 - **`textReaders`** is for a test that reads particular files as TEXT
   (another module's source, a document) instead of importing them. It runs,
   beside the `alwaysRun` tests, only when a changed (or deleted) file matches
-  its `reads` globs. A test that walks the tree stays in `alwaysRun`: it can
+  its `reads` globs. One the import graph also reaches is recorded under
+  `tests`, not `always_run`: it loads the changed module, so a caller that
+  runs `always_run` without coverage still measures it. A test that walks the tree stays in `alwaysRun`: it can
   be affected by a file nobody named. Measured on IntegrateIT (2026-12-19):
   181 `alwaysRun` tests, about 860 s of work on every pull request and a
   large share of why a small change still planned 16 test shards.

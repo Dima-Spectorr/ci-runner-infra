@@ -285,6 +285,16 @@ def ts_cases(root):
     rec = select(root, [A + "routes/users.ts"], config=tr)
     check("textReaders: it does not run when nothing it reads changed",
           A + "lazy.test.ts" not in selected(rec), rec)
+    # A text reader the import graph also reaches is listed under `tests`, not
+    # `always_run`: it loads the changed module, so its run is measured for
+    # changed-line coverage (IntegrateIT #46269 - a caller runs `always_run`
+    # without coverage, and every changed line of the module it imports read as
+    # loaded by no test).
+    write(root, {"tr-config.yml": "version: 1\ndepth: 2\ntextReaders:\n  - test: " + A + "routes/users.test.ts\n"
+                 "    reads:\n      - " + A + "routes/users.ts\n"})
+    rec = select(root, [A + "routes/users.ts"], config=tr)
+    check("textReaders: one the import graph also reaches is under `tests`, not `always_run`",
+          A + "routes/users.test.ts" in rec["tests"] and A + "routes/users.test.ts" not in rec["always_run"], rec)
     write(root, {"tr-config.yml": "version: 1\ntextReaders:\n  - test: " + A + "lazy.test.ts\n"})
     rec = select(root, [A + "server.ts"], config=tr)
     check("textReaders: an entry without `reads` is `full`", rec["verdict"] == "full", rec)

@@ -17,7 +17,8 @@
 #                    "package": "<dir, repo-relative, '.' for the root>",
 #                    "files": ["<relative to package>", ...]}],
 #       "tests": ["<repo-relative test file>", ...],
-#       "always_run": ["<repo-relative test file>", ...],
+#       "always_run": ["<repo-relative test file>", ...],   (alwaysRun/textReaders
+#                    tests the import graph did NOT reach; disjoint from "tests")
 #       "lint": [{"package": "...", "files": [...]}],
 #       "unmapped": ["<changed file no adapter could place>", ...],
 #       "t2_whole_packages": [{"tool": ..., "package": ..., "reason": ...}],
@@ -2460,8 +2461,12 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         reason="; ".join([("full import closure" if closure else "depth-%d import graph" % depth)
                           + " from %d changed file(s)" % len(changed)] + reasons),
         targets=out_targets,
-        tests=sorted(tests - always),
-        always_run=sorted(always),
+        # A test the import graph reached is under `tests` even when alwaysRun or
+        # a text reader also names it: it loads the changed module, and a caller
+        # that runs `always_run` without coverage would otherwise report every
+        # changed line of that module as loaded by no test (IntegrateIT #46269).
+        tests=sorted(tests),
+        always_run=sorted(always - tests),
         lint=[{"package": k or ".", "files": sorted(v)} for k, v in sorted(lint.items())],
         unmapped=sorted(unmapped),
         t2_whole_packages=deferred,
