@@ -250,6 +250,30 @@ after its scan passes, stage-scripts deletes any archive the checkout brought,
 and `publish-snapshot` (not allowed to fail) dies on a missing archive. The
 self-test holds those together.
 
+### The git seed and the action archives (#1930)
+
+From the release carrying #1930, the `dependencies` step ships the same two layers the workflow
+publisher does: `action-archives/` whenever the checkout has a `.github`
+directory, and `git-seed/` once it has **unshallowed** the checkout (Cloud
+Build fetches the source at depth 1; a seed needs full history, #1876). The
+unshallow fetches `https://github.com/<owner>/<repo>.git` with no credential
+prompt and a 900 s bound. A private repository needs a credential the build may
+not hold; then the snapshot ships without `git-seed/` and the log says so.
+
+Before it the warmer shipped neither, and every warm replaced a pool's
+seeded snapshot with an unseeded one. Measured 2026-12-21 on one pool: every
+host boot for five days reported both `absent`, and every job fetched the whole
+repository and every action through the estate egress path.
+
+`publish-cache-snapshot.sh` now records the layers a snapshot carries
+(`ci-cache-layers` object metadata) and **refuses to move the pointer from a
+snapshot that carries a layer to one that does not** (`layers: refusing to
+replace …`). So a warmer that cannot unshallow never takes the seed away; its
+build goes red instead, while a pool that never had a seed publishes as before.
+There is no setting that waives it: to stop shipping a layer on purpose, delete
+`cache/<pool>/current` once. The fleet alert `CI runners / git seed or action
+archives gone from a pool that had them` covers the host side.
+
 ### Cadence
 
 Because a warm with nothing changed is now a replay plus a few metadata reads,
@@ -290,7 +314,10 @@ warmed in the current 12-hour slot is skipped too.
 For a repository already publishing snapshots by workflow:
 
 1. Add this module. Run one warm by hand and confirm `cache/<pool>/current`
-   moved and `turbo/<owner>/<repo>/` filled.
+   moved and `turbo/<owner>/<repo>/` filled. If the workflow shipped a git seed
+   or action archives, also confirm the warm's log says `layers carried:
+   git-seed action-archives` — otherwise the layer ratchet refuses its publish,
+   and deleting the workflow leaves the pool with a seed that only ages.
 2. Delete the scheduled workflow from your repository.
 3. Remove the `ci-runner-cache-publisher` module. Its account, its grants and its
    federation binding go with it — that is the point of removing it, and leaving

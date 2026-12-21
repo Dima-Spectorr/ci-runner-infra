@@ -330,5 +330,110 @@ prep_line=$(grep -nF 'timeout -k 30 "$CACHE_PREPARE_TIMEOUT"' <<<"$PUB_CODE" | c
 if [ -n "$stage_line" ] && [ -n "$prep_line" ] && [ "$stage_line" -lt "$prep_line" ]; then ok; else
   bad "the publisher stages the seed BEFORE the prepare command runs (seed line '$stage_line', prepare line '$prep_line')"; fi
 
+
+# --- 3. THE LAYER RATCHET (#1930) ----------------------------------------------
+#
+# A second publisher of the same pool, never asked for the seed, replaced the
+# pointer with a seedless snapshot every hour for five days; hosts fail open, so
+# nothing turned red. The publisher now records the layers a snapshot carries
+# and refuses to move the pointer off a snapshot that carries one onto a
+# snapshot that does not. The real functions are lifted out and run against a
+# stubbed Cloud Storage, then run again MUTATED to prove the cases bite.
+RATCHET_FNS="$(grep -m1 -E '^RATCHET_LAYERS=' "$PUBSH")
+$(grep -m1 -E '^LAYERS_KEY=' "$PUBSH")
+$(extract_fn "$PUBSH" snapshot_layers)
+$(extract_fn "$PUBSH" listed_layers)
+$(extract_fn "$PUBSH" layer_ratchet)"
+
+# ratchet_case <functions> <gen> <mine> <pointer body> <snapshot metadata body> [<snapshot archive>]
+# Runs layer_ratchet in a subshell; prints its output; returns its status.
+# shellcheck disable=SC2034  # read by the eval'd functions
+ratchet_case() {
+  ( set -euo pipefail
+    CACHE_BUCKET=b; CACHE_POOL=p; ENC_POINTER='cache%2Fp%2Fcurrent'
+    RC_POINTER=$4 RC_META=$5 RC_ARCHIVE=${6:-/nonexistent}
+    die() { printf 'DIE: %s\n' "$*"; exit 1; }
+    log() { printf 'LOG: %s\n' "$*"; }
+    gcs_curl() {
+      case "$*" in
+        *'current?alt=media&ifGenerationMatch='*) printf '%s\n' "$RC_POINTER" ;;
+        *'?fields=name,metadata'*) printf '%s\n' "$RC_META" ;;
+        *'.tar.gz?alt=media'*) cat "$RC_ARCHIVE" ;;
+        *) printf 'unexpected request: %s\n' "$*" >&2; return 1 ;;
+      esac
+    }
+    eval "$1"
+    layer_ratchet "$2" "$3" ) 2>&1
+}
+
+SNAPN=20261221T032900Z-0123456789abcdef.tar.gz
+META_BOTH='{ "name": "cache/p/'$SNAPN'", "metadata": { "ci-cache-layers": "git-seed action-archives" } }'
+META_NONE='{ "name": "cache/p/'$SNAPN'", "metadata": { "ci-cache-layers": "none" } }'
+META_LEGACY='{ "name": "cache/p/'$SNAPN'" }'
+META_404='{ "error": { "code": 404, "message": "No such object" } }'
+PTR_ERR='{ "error": { "code": 412, "message": "conditionNotMet" } }'
+
+out=$(ratchet_case "$RATCHET_FNS" 7 'action-archives' "$SNAPN" "$META_BOTH") \
+  && bad "ratchet: a seedless snapshot replaced one that had a seed" \
+  || { case "$out" in *'carries git-seed'*) ok ;; *) bad "ratchet: refused, but without naming the lost layer: $out" ;; esac; }
+out=$(ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" "$META_BOTH") \
+  && bad "ratchet: a snapshot with neither layer replaced one with both" \
+  || { case "$out" in *'git-seed, action-archives'*) ok ;; *) bad "ratchet: both lost layers are named: $out" ;; esac; }
+ratchet_case "$RATCHET_FNS" 7 'git-seed action-archives' "$SNAPN" "$META_BOTH" >/dev/null \
+  && ok || bad "ratchet: a snapshot that keeps both layers was refused"
+ratchet_case "$RATCHET_FNS" 7 'git-seed' "$SNAPN" "$META_NONE" >/dev/null \
+  && ok || bad "ratchet: gaining a layer over a snapshot that had none was refused"
+ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" "$META_NONE" >/dev/null \
+  && ok || bad "ratchet: a pool that never had the layers cannot publish"
+ratchet_case "$RATCHET_FNS" 0 'none' '' '' >/dev/null \
+  && ok || bad "ratchet: the first publish into an empty prefix was refused"
+# A snapshot with no record is LISTED: the legacy publisher is the very one
+# whose seed this protects. Built the way the publisher packs (top-level dirs).
+LEG="$TMP/legacy"; mkdir -p "$LEG/seeded/git-seed" "$LEG/seeded/action-archives/o_r" "$LEG/seeded/npm" "$LEG/plain/git-seed" "$LEG/plain/action-archives" "$LEG/plain/npm"
+: >"$LEG/seeded/git-seed/seed.ref"; : >"$LEG/seeded/action-archives/o_r/x.tar.gz"; : >"$LEG/seeded/npm/a"; : >"$LEG/plain/npm/a"
+tar -c -C "$LEG/seeded" npm action-archives git-seed | gzip -n >"$LEG/seeded.tar.gz"
+tar -c -C "$LEG/plain" npm action-archives git-seed | gzip -n >"$LEG/plain.tar.gz"
+out=$(ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" "$META_LEGACY" "$LEG/seeded.tar.gz") \
+  && bad "ratchet: a seedless snapshot replaced an unrecorded snapshot that has a seed" \
+  || { case "$out" in *'carries git-seed, action-archives'*) ok ;; *) bad "ratchet: the listed layers are named: $out" ;; esac; }
+ratchet_case "$RATCHET_FNS" 7 'git-seed action-archives' "$SNAPN" "$META_LEGACY" "$LEG/seeded.tar.gz" >/dev/null \
+  && ok || bad "ratchet: keeping both layers over an unrecorded seeded snapshot was refused"
+ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" "$META_LEGACY" "$LEG/plain.tar.gz" >/dev/null \
+  && ok || bad "ratchet: an unrecorded snapshot with empty layer directories blocks a pool that never had them"
+ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" "$META_LEGACY" "$LEG/missing.tar.gz" >/dev/null \
+  && bad "ratchet: an unrecorded snapshot that could not be listed was treated as carrying nothing" || ok
+ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" "$META_404" >/dev/null \
+  && ok || bad "ratchet: a pointer naming an expired snapshot blocks the publish that would repair it"
+ratchet_case "$RATCHET_FNS" 7 'git-seed action-archives' "$PTR_ERR" "$META_BOTH" >/dev/null \
+  && bad "ratchet: an unreadable pointer was treated as nothing to compare against" || ok
+ratchet_case "$RATCHET_FNS" 7 'none' "$SNAPN" '{ "error": { "code": 403 } }' >/dev/null \
+  && bad "ratchet: an unreadable snapshot record was treated as nothing to compare against" || ok
+
+# snapshot_layers reads the tree, and an EMPTY directory is not a layer: the
+# publisher ships both directories empty when it was not asked for them.
+LT="$TMP/layers"; mkdir -p "$LT/git-seed" "$LT/action-archives" "$LT/npm"
+eq none "$( (eval "$RATCHET_FNS"; snapshot_layers "$LT") )" "snapshot_layers: empty layer directories count as none"
+: >"$LT/git-seed/seed.ref"
+eq git-seed "$( (eval "$RATCHET_FNS"; snapshot_layers "$LT") )" "snapshot_layers: a populated git-seed/ counts"
+mkdir -p "$LT/action-archives/o_r"
+eq 'git-seed action-archives' "$( (eval "$RATCHET_FNS"; snapshot_layers "$LT") )" "snapshot_layers: both populated"
+
+# MUTATED: the comparison that records a lost layer is removed. The refusal case
+# above must then pass, or the cases are not testing the rule.
+MUT_FNS=$(printf '%s\n' "$RATCHET_FNS" | sed 's@\* ) lost="${lost:+$lost, }$layer" ;;@* ) : ;;@')
+[ "$MUT_FNS" != "$RATCHET_FNS" ] || bad "ratchet mutation did not apply (stale anchor)"
+ratchet_case "$MUT_FNS" 7 'action-archives' "$SNAPN" "$META_BOTH" >/dev/null \
+  && ok || bad "ratchet mutation not detected: a ratchet that records no lost layer still refused"
+
+# Wiring: the layers are read from the VERIFIED tree, recorded on the snapshot
+# object, and checked both before the upload and against the swap's generation.
+grep -qxF 'SNAP_LAYERS=$(snapshot_layers "$VERIFY")' <<<"$PUB_CODE" && ok || bad "the layers are read from the verified tree"
+grep -qF '\"metadata\":{\"${LAYERS_KEY}\":\"${SNAP_LAYERS}\"}' <<<"$PUB_CODE" && ok || bad "the upload records the layers as object metadata"
+grep -qxF 'layer_ratchet "$(pointer_generation)" "$SNAP_LAYERS"' <<<"$PUB_CODE" && ok || bad "the ratchet is asked before the upload"
+swap_check=$(grep -nxF 'layer_ratchet "$gen" "$SNAP_LAYERS"' <<<"$PUB_CODE" | cut -d: -f1)
+swap_line=$(grep -nF 'ifGenerationMatch=${gen}") || true' <<<"$PUB_CODE" | cut -d: -f1)
+if [ -n "$swap_check" ] && [ -n "$swap_line" ] && [ "$swap_check" -lt "$swap_line" ]; then ok; else
+  bad "the ratchet is asked against the generation the swap is conditioned on, before the swap (check '$swap_check', swap '$swap_line')"; fi
+
 echo "git-seed: $PASS cases pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

@@ -1476,5 +1476,89 @@ mutate "a warmer step hardcodes cloud-sdk:slim instead of var.gcloud_image" "$MA
   '0,/name   = var\.gcloud_image/ s|name   = var\.gcloud_image|name   = "gcr.io/google.com/cloudsdktool/cloud-sdk:slim"|' \
   uses_the_gcloud_image_variable
 
+# --- THE WARMER PUBLISHES THE GIT SEED AND THE ACTION ARCHIVES (#1930) --------
+#
+# The warmer set neither CACHE_GIT_SEED_REPO nor CACHE_ACTION_ARCHIVES_REPO, so
+# every warm replaced the pool's pointer with a snapshot that had neither, and
+# for five days every host boot of one pool reported both absent. Structural
+# first: the dependencies step (the BUILD phase) runs the layer preamble, and
+# the credentialed publish step does not. Then BEHAVIOUR: the preamble's own
+# text is lifted out of main.tf and run against a real depth-1 clone.
+warm_layers_text() { # <main.tf> -> the warm_layers shell, unescaped from HCL
+  awk '/^  warm_layers = join\("", \[$/ { on = 1; next } on && /^  \]\)$/ { exit } on { print }' "$1" \
+    | sed -e 's/^ *"//' -e 's/",$//' -e 's/\\n$//' -e 's/\\"/"/g' -e 's/\\\\/\\/g'
+}
+
+publishes_the_seed_layers() { # <main.tf>
+  local code deps pub layers
+  code=$(code_of "$1")
+  deps=$(step_block "$code" dependencies)
+  pub=$(step_block "$code" publish-snapshot)
+  matches "$deps" 'script[[:space:]]*=[[:space:]]*local\.run_dependencies$' || return 1
+  matches "$pub" 'script[[:space:]]*=[[:space:]]*local\.run_publish$' || return 1
+  matches "$code" 'run_dependencies = replace\(local\.run_publish, "exec \$\{local\.staged_dir\}/publish-cache-snapshot\.sh\\n", "\$\{local\.warm_layers\}exec \$\{local\.staged_dir\}/publish-cache-snapshot\.sh\\n"\)$' || return 1
+  matches "$code" '\$\{local\.ensure_scan_allow\}exec \$\{local\.staged_dir\}/publish-cache-snapshot\.sh\\n"$' || return 1
+  ! matches "$(printf '%s\n' "$code" | grep -E '^  run_publish = ')" 'warm_layers' || return 1
+  matches "$code" 'length\(local\.run_dependencies\),' || return 1
+  layers=$(warm_layers_text "$1")
+  matches "$layers" 'CACHE_ACTION_ARCHIVES_REPO="\$PWD"; export CACHE_ACTION_ARCHIVES_REPO' || return 1
+  matches "$layers" 'git fetch --quiet --no-tags --unshallow ' || return 1
+  matches "$layers" 'is-shallow-repository\)" = false \]; then CACHE_GIT_SEED_REPO="\$PWD"; export CACHE_GIT_SEED_REPO' || return 1
+  matches "$layers" 'GIT_TERMINAL_PROMPT=0 timeout [0-9]+ git fetch'
+}
+
+if publishes_the_seed_layers "$MAIN"; then ok; else
+  bad "the warmer's build phase no longer sets CACHE_GIT_SEED_REPO (after unshallowing) and CACHE_ACTION_ARCHIVES_REPO, or sets them in the publish phase — its snapshot then replaces the pool's seeded one hourly (#1930)"
+fi
+
+mutate "the warmer's dependencies step runs the plain publish wrapper again" "$MAIN" \
+  's@script        = local\.run_dependencies@script        = local.run_publish@' \
+  publishes_the_seed_layers
+mutate "the seed exported from a checkout that may still be shallow" "$MAIN" \
+  's@is-shallow-repository)\\" = false \]; then CACHE_GIT_SEED_REPO@is-shallow-repository)\\" != x ]; then CACHE_GIT_SEED_REPO@' \
+  publishes_the_seed_layers
+mutate "the action archives dropped from the warmer" "$MAIN" \
+  's@CACHE_ACTION_ARCHIVES_REPO=\\"\$PWD\\"; export CACHE_ACTION_ARCHIVES_REPO; @@' \
+  publishes_the_seed_layers
+mutate "the unshallow fetch may wait on a credential prompt" "$MAIN" \
+  's@GIT_TERMINAL_PROMPT=0 timeout 900 git fetch@git fetch@' \
+  publishes_the_seed_layers
+
+# BEHAVIOUR, with git. The preamble runs in a depth-1 clone the way Cloud Build
+# leaves /workspace; the source it unshallows from is a local repository.
+if command -v git >/dev/null 2>&1; then
+  WL="$(mktemp -d)"
+  ( set -e
+    export HOME="$WL/home" GIT_CONFIG_NOSYSTEM=1; mkdir -p "$HOME"
+    git config --global user.name t; git config --global user.email t@invalid
+    git config --global init.defaultBranch main; git config --global protocol.file.allow always
+    git init -q "$WL/src"
+    for i in 1 2 3 4; do echo "$i" >"$WL/src/f"; git -C "$WL/src" add f; git -C "$WL/src" commit -qm "c$i"; done
+    mkdir -p "$WL/src/.github/workflows"; : >"$WL/src/.github/workflows/w.yml"
+    git -C "$WL/src" add .github; git -C "$WL/src" commit -qm c5
+  ) >/dev/null 2>&1 || bad "warm layers behaviour: fixture setup failed"
+  run_layers() { # <clone dir> <source url> -> "seed=<v> archives=<v>"
+    local text
+    text=$(warm_layers_text "$MAIN" \
+      | sed -e "s#'https://github.com/\${var.github_owner}/\${var.github_repo}.git'#'$2'#" -e 's#\${var.branch}#main#')
+    ( cd "$1" && export HOME="$WL/home" GIT_CONFIG_NOSYSTEM=1 && unset CACHE_GIT_SEED_REPO CACHE_ACTION_ARCHIVES_REPO \
+      && sh -eu -c "$text
+echo \"seed=\${CACHE_GIT_SEED_REPO:-} archives=\${CACHE_ACTION_ARCHIVES_REPO:-}\"" 2>/dev/null | tail -n 1 )
+  }
+  HOME="$WL/home" git clone -q --depth 1 "file://$WL/src" "$WL/ok" 2>/dev/null
+  okdir=$(cd "$WL/ok" && pwd)
+  got=$(run_layers "$WL/ok" "file://$WL/src")
+  [ "$got" = "seed=$okdir archives=$okdir" ] && ok \
+    || bad "warm layers behaviour: a reachable source unshallows and exports both (got '$got')"
+  [ "$(cd "$WL/ok" && HOME="$WL/home" git rev-parse --is-shallow-repository)" = false ] && ok \
+    || bad "warm layers behaviour: the checkout is full history after the preamble"
+  HOME="$WL/home" git clone -q --depth 1 "file://$WL/src" "$WL/no" 2>/dev/null
+  nodir=$(cd "$WL/no" && pwd)
+  got=$(run_layers "$WL/no" "file://$WL/nowhere")
+  [ "$got" = "seed= archives=$nodir" ] && ok \
+    || bad "warm layers behaviour: an unreachable source leaves the seed unset, keeps the archives, and does not abort (got '$got')"
+  rm -rf "$WL"
+fi
+
 printf 'cache-warmer selftest: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

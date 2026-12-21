@@ -125,6 +125,9 @@ case "$DRAIN_GRACE" in ''|*[!0-9]*) echo "--drain-grace-seconds must be a whole 
 # resource names, which never need more than this.
 MUTE_FILTER=""
 MUTE_NOTE=""
+# The same mute for the one PromQL condition (cachelayers): a label matcher per
+# muted pool, appended inside each selector. Same character class, same reason.
+MUTE_PROMQL=""
 #
 # MUTED_POOLS is an ARRAY and is iterated quoted, which is not stylistic. Held as
 # a space-joined string it would be re-split here, so ONE argument containing a
@@ -142,6 +145,7 @@ if [ "${#MUTED_POOLS[@]}" -gt 0 ]; then
         echo "--muted-pool must be a pool name of [A-Za-z0-9._-]: '$muted_pool'" >&2; exit 2 ;;
     esac
     MUTE_FILTER="$MUTE_FILTER AND metric.labels.pool!=\\\"$muted_pool\\\""
+    MUTE_PROMQL="$MUTE_PROMQL,pool!=\\\"$muted_pool\\\""
     muted_list="${muted_list:+$muted_list, }$muted_pool"
   done
   MUTE_NOTE="MUTED POOLS: $muted_list. This policy no longer pages for them -- their series are excluded in the condition filters below. Nothing else about those pools changed, so they are unwatched until the mute is removed; take it out as soon as whatever it is waiting on is proven. "
@@ -438,6 +442,15 @@ fi
 # one bad boot in the window is enough, because one bad boot is already the
 # whole population.
 policy_json() {  # <key> -> a full alertPolicy body on stdout
+  # layer_promql <metric> -> the PromQL for one seed-layer series, JSON-escaped
+  # (cachelayers). Per pool: in 6h, more than 3 boots did not install the layer
+  # AND the pool installed it at least once in 7 days -- or more than 3 boots
+  # REFUSED it outright. `unsupported` is what every Windows host reports.
+  layer_promql() {
+    local sel="{\\\"__name__\\\"=\\\"custom.googleapis.com/ci/$1\\\",\\\"monitored_resource\\\"=\\\"generic_node\\\"$MUTE_PROMQL"
+    printf '(sum by (pool) (count_over_time(%s,verdict!~\\"installed|unsupported\\"}[6h])) > 3 and on (pool) sum by (pool) (count_over_time(%s,verdict=\\"installed\\"}[7d])) > 0) or (sum by (pool) (count_over_time(%s,verdict!~\\"installed|absent|unsupported\\"}[6h])) > 3)' \
+      "$sel" "$sel" "$sel"
+  }
   case "$1" in
     heartbeat) cat <<EOF
 { "displayName": "CI runners / controller dead (no heartbeat 10m)",
@@ -574,6 +587,28 @@ EOF
     "conditionThreshold": { "comparison": "COMPARISON_GT", "thresholdValue": 0.0, "duration": "0s",
       "filter": "metric.type=\"custom.googleapis.com/ci/ci_cache_hydrate_verdict\" AND resource.type=\"generic_node\"${MUTE_FILTER} AND metric.labels.verdict!=\"hydrated\" AND metric.labels.verdict!=\"not-configured\"",
       "aggregations": [ { "alignmentPeriod": "3600s", "perSeriesAligner": "ALIGN_SUM" } ] } } ],
+  "notificationChannels": [ "$channel" ] }
+EOF
+    ;;
+    # The git seed and the action archives (#1859) fail OPEN on a host: a
+    # snapshot without them boots fine, every job fetches again, and nothing is
+    # red. On 2026-12-21 one pool had reported both `absent` on every boot for
+    # five days (#1930). `absent` alone cannot be the trigger -- it is the
+    # correct steady state for every pool that never ships these layers -- so
+    # the condition is "absent here, after this pool HAD the layer": more than 3
+    # non-installed boots in 6h on a pool that installed it within 7 days. A
+    # REFUSED layer (anything but installed, absent or Windows' unsupported) pages
+    # on any pool. PromQL, because a threshold condition cannot join one series
+    # against another series' history; a PromQL condition must stand alone in
+    # its policy, which is why this is not a third condition on cachefail.
+    cachelayers) cat <<EOF
+{ "displayName": "CI runners / git seed or action archives gone from a pool that had them",
+  "combiner": "OR",
+  "documentation": { "mimeType": "text/markdown", "content":
+    "${MUTE_NOTE}Hosts of this pool are booting without the git object seed or the action-archive cache that the same pool installed within the last week, or a host refused one. Both layers fail open, so jobs stay green and simply fetch the whole repository and every action from GitHub again -- through the egress path the layers exist to keep them off, and in a pool that size that is the cause of checkout stalls, not a symptom of them (#1930). Causes, in order: a publisher of this pool that does not ship the layer replaced the pointer (more than one writer to cache/<pool>/current; publish-cache-snapshot.sh now refuses that and logs 'layers: refusing to replace'); the publisher's checkout was shallow (a seed needs full history); the action downloads all failed at publish time. Read the 'layers:' lines of the last publish run and /var/log/ci-runner-startup.log on a recent host ('git seed' / 'action archives'). The verdict label on ci_cache_git_seed / ci_cache_action_archives names a refusal reason when it is not absent." },
+  "conditions": [ { "displayName": "ci_cache_git_seed / ci_cache_action_archives not installed > 3 in 6h on a pool that installed them within 7d",
+    "conditionPrometheusQueryLanguage": { "duration": "0s", "evaluationInterval": "300s",
+      "query": "$(layer_promql ci_cache_git_seed) or $(layer_promql ci_cache_action_archives)" } } ],
   "notificationChannels": [ "$channel" ] }
 EOF
     ;;
@@ -1005,7 +1040,7 @@ no_such_metric() {
 }
 
 deferred=""
-for key in heartbeat blind idle heldpool queue drain slowtick cachestale cachefail slotsmissing parked parkeddenied applystale hostvanished egressdenied unverifiedkeep slotreset runnerfastexit; do
+for key in heartbeat blind idle heldpool queue drain slowtick cachestale cachefail cachelayers slotsmissing parked parkeddenied applystale hostvanished egressdenied unverifiedkeep slotreset runnerfastexit; do
   policy_json "$key" >"$tmp/p.json"
   # Neither of these ends in `| head -1`, and that is deliberate. This script
   # runs `set -euo pipefail`; under both options a reader that stops early sends

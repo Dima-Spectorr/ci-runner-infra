@@ -611,6 +611,45 @@ locals {
   EOT
 
   run_publish = "#!/bin/sh\nset -eu\n${local.skip_guard}echo '${local.publish_sha}  ${local.staged_dir}/publish-cache-snapshot.sh\n${local.scan_sha}  ${local.staged_dir}/scan-cache-credentials.sh' | sha256sum -c -\n${local.ensure_getcap}${local.ensure_scan_allow}exec ${local.staged_dir}/publish-cache-snapshot.sh\n"
+
+  # THE BUILD PHASE PUBLISHES WHAT THE WORKFLOW PUBLISHER PUBLISHES (#1930).
+  #
+  # The git seed and the action archives keep a pool's checkouts and action
+  # downloads off the network path every job otherwise crosses (#1859). The
+  # warmer used to set neither variable, so every warm replaced the pool's
+  # pointer with a snapshot that had neither — measured 2026-12-21 on one pool:
+  # every host boot for five days reported both `absent`, because this build
+  # overwrote the full publish 24 minutes after it, every day.
+  #
+  # Action archives need only the checkout's `.github` and an anonymous download
+  # (from Cloud Build, never through a customer's egress path). The seed needs
+  # FULL history, and Cloud Build fetches the source at depth 1, so the checkout
+  # is unshallowed first. Whether that can succeed depends on the repository: a
+  # private one needs a credential this build may not hold. When it cannot, the
+  # snapshot ships without a seed and publish-cache-snapshot.sh's layer ratchet
+  # refuses to let it replace a snapshot that has one — the build goes red and
+  # the pool keeps its seed — while a pool that never had a seed publishes as
+  # before. A seed is never staged from a shallow store: the publisher and the
+  # host both refuse one (#1876).
+  #
+  # The fetch has no credential prompt to hang on and a time bound of its own.
+  warm_layers = join("", [
+    "if [ -d .github ]; then CACHE_ACTION_ARCHIVES_REPO=\"$PWD\"; export CACHE_ACTION_ARCHIVES_REPO; fi\n",
+    "if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then\n",
+    "  if [ \"$(git rev-parse --is-shallow-repository)\" = true ]; then\n",
+    "    echo '[warm] git seed: unshallowing the checkout (Cloud Build fetched it at depth 1)'\n",
+    "    GIT_TERMINAL_PROMPT=0 timeout 900 git fetch --quiet --no-tags --unshallow 'https://github.com/${var.github_owner}/${var.github_repo}.git' 'refs/heads/${var.branch}' \\\n",
+    "      || echo '[warm] git seed: the checkout could not be unshallowed (a private repository needs a credential this build does not hold?) - this snapshot ships no git-seed/' >&2\n",
+    "  fi\n",
+    "  if [ \"$(git rev-parse --is-shallow-repository)\" = false ]; then CACHE_GIT_SEED_REPO=\"$PWD\"; export CACHE_GIT_SEED_REPO; fi\n",
+    "else\n",
+    "  echo '[warm] git seed: no git, or the source is not a git checkout - this snapshot ships no git-seed/' >&2\n",
+    "fi\n",
+  ])
+  # The publish wrapper itself, with the layers inserted before its exec — one
+  # wrapper, so its digest checks, getcap and allowlist cannot drift between the
+  # two steps that run the publisher.
+  run_dependencies = replace(local.run_publish, "exec ${local.staged_dir}/publish-cache-snapshot.sh\n", "${local.warm_layers}exec ${local.staged_dir}/publish-cache-snapshot.sh\n")
   run_turbo   = "#!/bin/sh\nset -eu\n${local.skip_guard}echo '${local.turbo_sha}  ${local.staged_dir}/warm-turbo.sh' | sha256sum -c -\n${local.ensure_zstd}exec ${local.staged_dir}/warm-turbo.sh\n"
 
   # zstd, so warm-turbo.sh can decode every artifact before it uploads it and
@@ -883,7 +922,7 @@ locals {
     length(local.stage_script),
     length(local.claim_script),
     length(local.mark_script),
-    length(local.run_publish),
+    length(local.run_dependencies),
     length(local.build_step_script),
     length(local.run_turbo),
     length(local.run_publish),
@@ -1132,7 +1171,7 @@ resource "google_cloudbuild_trigger" "warm" {
     step {
       id            = "dependencies"
       name          = var.build_image
-      script        = local.run_publish
+      script        = local.run_dependencies
       allow_failure = true
       env = [
         "CACHE_PREPARE=${local.prepare_command}",

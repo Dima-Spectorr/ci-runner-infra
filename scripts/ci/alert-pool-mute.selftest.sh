@@ -111,6 +111,13 @@ want "every generic_node condition carries the exclusion" "$scoped_plain" "$excl
 leftover=$(printf '%s\n' "$muted" | grep -c 'resource\.type=\\"generic_node\\"[^ ]' || true)
 want "no generic_node condition was left unmuted" "0" "$leftover"
 
+# The PromQL condition (cachelayers) spells its scope as a label matcher, so it
+# is counted the same way in its own spelling: every selector, muted.
+pq_plain=$(printf '%s\n' "$plain" | grep -o 'monitored_resource\\"=\\"generic_node\\"' | wc -l | tr -d ' ')
+pq_muted=$(printf '%s\n' "$muted" | grep -o 'monitored_resource\\"=\\"generic_node\\",pool!=\\"pool-broken\\"' | wc -l | tr -d ' ')
+[ "$pq_plain" -gt 0 ] && ok || bad "the PromQL layer policy was not rendered"
+want "every PromQL selector carries the exclusion" "$pq_plain" "$pq_muted"
+
 # The log-based egress policy keys on gce_instance and carries no pool label, so
 # there is nothing to exclude on. Asserted rather than assumed: a future edit
 # that gives it a pool label should make this line fail and be reconsidered,
@@ -187,6 +194,9 @@ while i < len(raw):
     obj, i = dec.raw_decode(raw, i)
     n += 1
     for c in obj.get("conditions", []):
+        if "conditionPrometheusQueryLanguage" in c:
+            if not c["conditionPrometheusQueryLanguage"].get("query"): raise SystemExit("PromQL condition without a query")
+            continue
         t = c.get("conditionThreshold") or c.get("conditionAbsent") or {}
         if "filter" not in t: raise SystemExit("condition without a filter")
 sys.exit(0 if n else "no policies parsed")

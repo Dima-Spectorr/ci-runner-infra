@@ -312,6 +312,34 @@ symlinks, no extra nesting, no other names, at least one archive.
 repository is written in a different case from GitHub's canonical name misses
 the cache (the runner looks it up by the resolved name) and downloads as before.
 
+## Once a pool has a layer, a publish cannot drop it (#1930)
+
+The publish phase records which of `git-seed/` and `action-archives/` a snapshot
+actually carries — read from the verified archive, a layer counts only when its
+directory is non-empty — as the `ci-cache-layers` metadata of the snapshot
+object. Before the upload, and again against the generation the pointer swap is
+conditioned on, it reads the snapshot `current` names and **refuses to replace
+one that carries a layer with one that does not**:
+
+```
+publish-cache-snapshot: layers: refusing to replace <snap>, which carries git-seed, with a snapshot that carries 'action-archives'. …
+```
+
+Why: both layers fail open on the host, so a second publisher of the same pool
+that was never asked for them took them away every hour for five days without
+one red run (#1930). A snapshot without the record (published before it, or by
+a publisher pinned to an older script) is listed instead — streamed from Cloud
+Storage and read as a member list, nothing extracted. A pointer naming an
+expired snapshot and the first publish into an empty prefix are not compared.
+An unreadable pointer, snapshot record or listing refuses (nothing is
+swapped). There is no variable that waives the rule: to stop shipping a layer on
+purpose, delete `gs://<bucket>/cache/<pool>/current` once.
+
+The host side is watched by the fleet alert `CI runners / git seed or action
+archives gone from a pool that had them` (`ensure-alert-policies.sh`): more than
+3 boots in 6 h without the layer on a pool that installed it within 7 days, or
+more than 3 refusals on any pool.
+
 ## A Windows pool
 
 A Windows pool publishes into the **same bucket, the same way, with the same
