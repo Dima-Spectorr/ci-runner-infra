@@ -183,6 +183,47 @@ variable "tool_cache_node_sha256" {
   default     = "6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff"
 }
 
+variable "tool_cache_pnpm_version" {
+  type        = string
+  description = <<-EOT
+    The EXACT pnpm pre-installed into every slot's corepack home, or "" to bake
+    none. Repositories pin it in package.json's `packageManager` field
+    (`pnpm@X.Y.Z`); corepack resolves that pin to
+    `$COREPACK_HOME/v1/pnpm/<X.Y.Z>/.corepack` and goes to the network only when
+    that file is absent.
+
+    WHY THE IMAGE BAKES IT. Every slot's tool cache, COREPACK_HOME included, is
+    replaced from the image at every job boundary (seed-tool-cache.sh), so a pnpm
+    a job downloaded never reaches the next job: each job fetched
+    `pnpm-<version>.tgz` from registry.npmjs.org again through the fleet's one
+    egress path. Measured on IntegrateIT pr-check, 2026-12-20 07:38Z and
+    2026-12-21 07:13Z: 6 jobs on 6 different hosts, slots 1-4, logged
+    `corepack could not fetch pnpm@9.15.0` at the same minute and 5 of them
+    failed in setup after three 90 s attempts, while the estate egress firewall
+    was congested (#1911). Baked, activating the pin is a local file read.
+
+    A repository pinning a different version keeps today's behaviour: corepack
+    downloads it into the same slot-writable home, for that one job.
+  EOT
+  # 9.15.0 because that is what IntegrateIT's package.json pins today.
+  # Moving this means moving tool_cache_pnpm_sha512 in the same commit.
+  default     = "9.15.0"
+}
+
+variable "tool_cache_pnpm_sha512" {
+  type        = string
+  description = <<-EOT
+    SHA-512, as 128 hex characters, of `pnpm-<tool_cache_pnpm_version>.tgz` as
+    published on the npm registry (its `dist.integrity`, base64-decoded). This is
+    the value corepack records as `sha512.<hex>` in the install's `.corepack`
+    file, and the bake refuses an install whose recorded hash differs. Pinned
+    here for the reason tool_cache_node_sha256 is: a digest reviewed in a pull
+    request is the only moment the artefact is vouched for. corepack also checks
+    the registry signature at install time.
+  EOT
+  default     = "76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c"
+}
+
 variable "node_major" {
   type        = string
   description = <<-EOT
@@ -602,6 +643,70 @@ build {
       "chmod 0755 \"$D\"",
       "chmod 0444 \"$D/$A\" \"$D/SHA256SUMS\" \"$D/MANIFEST\"",
       "echo \"tool cache: baked node v$V ($(du -h \"$D/$A\" | cut -f1))\"",
+    ]
+    execute_command = "sudo -E bash -c '{{ .Vars }} {{ .Path }}'"
+  }
+
+  # 5c. The pinned pnpm, baked into the same tool cache as a corepack install.
+  #
+  #     corepack keeps an install at `$COREPACK_HOME/v1/pnpm/<version>/` with a
+  #     `.corepack` file naming its bin and hash, and an exact pin that finds
+  #     that file never touches the network. So this layer installs the pin once
+  #     here, archives `pnpm/<version>`, and appends ONE row to the tool cache's
+  #     MANIFEST: `corepack  v1  pnpm  <archive>`. The seeder treats it like any
+  #     other row — verified against SHA256SUMS, extracted with
+  #     --strip-components=1 into `<tools>/corepack/v1/pnpm/`, re-seeded at every
+  #     job boundary — which lands it at `<tools>/corepack/v1/pnpm/<version>/`,
+  #     the path corepack reads when COREPACK_HOME is `<tools>/corepack`, and
+  #     tool_cache_env() in host-startup.sh sets exactly that. No second seeder,
+  #     no second digest list, no second re-seed rule.
+  #
+  #     After 5b, which writes MANIFEST and SHA256SUMS from scratch; this layer
+  #     only appends to them.
+  provisioner "shell" {
+    inline_shebang = "/bin/bash -e"
+    inline = [
+      "set -euxo pipefail",
+      "D=/opt/ci-tool-cache",
+      "P='${var.tool_cache_pnpm_version}'",
+      "H='${var.tool_cache_pnpm_sha512}'",
+      "if [ -z \"$P\" ]; then echo 'tool cache: no pnpm pinned — this image bakes none'; exit 0; fi",
+      "[ -n \"$H\" ] || { echo 'tool_cache_pnpm_version is set but tool_cache_pnpm_sha512 is empty — a version moved without its digest' >&2; exit 1; }",
+      # X.Y.Z for the reason the node pin is: corepack looks the version up as a
+      # directory name, so anything else bakes a tree no pin ever finds.
+      "case \"$P\" in ''|*[!0-9.]*|*..*|.*|*.) echo \"tool_cache_pnpm_version must be X.Y.Z, got '$P'\" >&2; exit 1 ;; esac",
+      "case \"$H\" in *[!0-9a-f]*) echo 'tool_cache_pnpm_sha512 must be lowercase hex' >&2; exit 1 ;; esac",
+      "[ \"$(printf '%s' \"$H\" | wc -c)\" -eq 128 ] || { echo 'tool_cache_pnpm_sha512 must be 128 hex characters' >&2; exit 1 ;}",
+      "T=$(mktemp -d)",
+      # The image build is the one place this download is allowed to happen. It
+      # is retried, and bounded, because it is a network fetch on a build VM.
+      "ok=0; for i in 1 2 3; do if COREPACK_HOME=\"$T/home\" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 timeout 120 corepack install -g \"pnpm@$P\"; then ok=1; break; fi; sleep $((i * 10)); done",
+      "[ \"$ok\" = 1 ] || { echo \"corepack could not install pnpm@$P at bake time\" >&2; exit 1; }",
+      # THE PIN, checked against what corepack itself recorded: the hash it
+      # computed over the tarball it actually extracted.
+      "got=$(node -e 'process.stdout.write(String(JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).hash))' \"$T/home/v1/pnpm/$P/.corepack\")",
+      "[ \"$got\" = \"sha512.$H\" ] || { echo \"pnpm@$P installed with hash $got, the pin says sha512.$H\" >&2; exit 1; }",
+      # AND THAT IT RUNS WITH THE NETWORK OFF, which is the property the whole
+      # layer is for; a tree that still needs a fetch would fail here, not in CI.
+      "v=$(cd \"$T\" && COREPACK_HOME=\"$T/home\" COREPACK_ENABLE_NETWORK=0 corepack \"pnpm@$P\" --version)",
+      "[ \"$v\" = \"$P\" ] || { echo \"offline pnpm@$P reports '$v'\" >&2; exit 1; }",
+      # The seeder refuses a staged tree holding a setuid file or an absolute
+      # symlink, and that refusal drops the WHOLE slot cache, node included. So
+      # the same content is refused here, where it fails one image build instead.
+      "bad=$(find \"$T/home/v1/pnpm/$P\" \\( -type l -o -perm /6000 \\) -printf '%y %M %p\\n' -quit)",
+      "[ -z \"$bad\" ] || { echo \"pnpm@$P holds a link or a setuid entry: $bad\" >&2; exit 1; }",
+      "A=\"corepack-pnpm-$P.tar.gz\"",
+      # Top-level directory `pnpm`, so the seeder's --strip-components=1 into
+      # `<tools>/corepack/v1/pnpm` yields `<tools>/corepack/v1/pnpm/<version>`.
+      "tar -C \"$T/home/v1\" --owner=0 --group=0 --numeric-owner -czf \"$D/$A\" \"pnpm/$P\"",
+      "rm -rf \"$T\"",
+      # 5b leaves MANIFEST 0444; root ignores that, and the modes are put back below.
+      "printf '%s  %s\n' \"$(sha256sum \"$D/$A\" | cut -d' ' -f1)\" \"$A\" >>\"$D/SHA256SUMS\"",
+      "printf 'corepack\tv1\tpnpm\t%s\n' \"$A\" >>\"$D/MANIFEST\"",
+      "chown -Rh root:root \"$D\"",
+      "chmod 0755 \"$D\"",
+      "chmod 0444 \"$D/$A\" \"$D/SHA256SUMS\" \"$D/MANIFEST\"",
+      "echo \"tool cache: baked pnpm $P for corepack ($(du -h \"$D/$A\" | cut -f1))\"",
     ]
     execute_command = "sudo -E bash -c '{{ .Vars }} {{ .Path }}'"
   }

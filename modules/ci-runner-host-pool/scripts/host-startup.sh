@@ -5948,6 +5948,14 @@ provision_tool_cache() {
 # job that reads it directly rather than asking the runner would otherwise be told
 # a different directory than the one the runner is using, which is a disagreement
 # rather than a fallback and the kind that is discovered late.
+#
+# COREPACK_HOME points corepack at `corepack/` inside the same tree, where the
+# image's `corepack v1 pnpm` MANIFEST row seeds the pinned pnpm (packer step 5c).
+# Without it corepack uses $HOME/.cache/node/corepack, which the reset replaces
+# from the template at every job, so every job fetched pnpm from the registry and
+# a congested egress failed jobs in setup (IntegrateIT pr-check, 2026-12-20 and
+# 2026-12-21: `corepack could not fetch pnpm@9.15.0`, five hosts in one minute). A
+# job that sets its own COREPACK_HOME still wins: a step's env overrides the unit's.
 tool_cache_env() { # <idx>
   local c="$CACHE_SLOTS/$1"
   # The marker, not the directory, and for the reason cache_env gives: $c/tools is
@@ -5958,6 +5966,7 @@ tool_cache_env() { # <idx>
   cat <<EOF
 Environment=RUNNER_TOOL_CACHE=$c/$TOOL_CACHE_NAME
 Environment=AGENT_TOOLSDIRECTORY=$c/$TOOL_CACHE_NAME
+Environment=COREPACK_HOME=$c/$TOOL_CACHE_NAME/corepack
 EOF
 }
 
