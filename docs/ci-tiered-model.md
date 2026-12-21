@@ -165,7 +165,7 @@ textReaders:                   # tests that read named files as text (1.3.4)
     reads: ["apps/api/src/routes/**", "docs/api.md"]
 entryHubs:                     # list-shaped files: selected by changed entry (1.5.0)
   - glob: "apps/api/src/actions-registry.ts"
-    kind: ts-entries           # or json-keys
+    kind: ts-entries           # or json-keys, or harness (1.6.0)
     invariantTests: ["apps/api/src/actions-registry.*.test.ts"]
 ```
 
@@ -211,6 +211,17 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   IntegrateIT #46340: two moved registry entries and three message strings
   had kept 2293 of 2539 and 1335 of 1541 tests. Contracts and `e2e` still see
   the hub as changed. A hub listed in `hubs` too is `full`.
+  **A declared hub also stops the walk from a changed file it imports**
+  (selector 1.6.0, #1933): reached by the import walk (depth or `--closure`),
+  it is not walked past, and its `invariantTests` and own tests run in place
+  of every test behind it (`impact.entryHubs[].status` `stopped`). A hub with
+  no such test to run is walked through (`wide`); a changed hub the reader
+  could not narrow is walked as before. `kind: harness` declares a file with
+  no entries to read — a test route server, a server bootstrap every route
+  test boots through — only to stop the walk there; its own change is always
+  the import walk. Contracts and `e2e` still walk past every hub. Measured on
+  IntegrateIT: a handler change (#46499) selected 658 tests through the action
+  registry, 18 with the walk stopped there.
 - **`goTags`** is for Go packages whose every file sits behind a build tag
   (`//go:build integration`). Without the tag `go list` does not see the
   package, so a change there is `full`. With it, the package is selected and
@@ -295,7 +306,7 @@ diffCoverage:                  # read by diff-coverage.py after T1's tests
   `equal|ops|all`, `operations`, `consumers`) and `e2e` (`mode`
   `none|routes|smoke|full`, `routes`, `specs`, `grep`) — `null` when `routes`
   is not declared — and `impact.entryHubs[]` (selector 1.5.0: `file`, `kind`,
-  `status` `entries|wide`, `names`, `tests`, `reason`). E2E specs are never unit-test targets.
+  `status` `entries|wide|stopped` (1.6.0), `names`, `tests`, `reason`). E2E specs are never unit-test targets.
 - **`--closure` keeps the same stops**, so a narrowed T2 never crosses an
   unchanged contract either.
 - **`e2e` is `full` on every `full` verdict, selector errors included**; it is
