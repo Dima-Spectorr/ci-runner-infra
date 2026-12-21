@@ -444,14 +444,32 @@ build {
       "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'",
       "$v = '${var.powershell_version}'",
       "$msi = \"$env:TEMP\\PowerShell-$v-win-x64.msi\"",
+      "$log = \"$env:TEMP\\PowerShell-$v-install.log\"",
+      # What the base image already carries. Every build since 2026-12-11 died
+      # here on exit 1603, which is msiexec's word for "failed" and names no
+      # cause; a preinstalled newer version is one the MSI would refuse.
+      "$old = \"$env:ProgramFiles\\PowerShell\\7\\pwsh.exe\"",
+      "if (Test-Path -LiteralPath $old) { Write-Output \"base image pwsh: $((Get-Item -LiteralPath $old).VersionInfo.ProductVersion)\" } else { Write-Output 'base image pwsh: none' }",
+      "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'PowerShell*' } | ForEach-Object { Write-Output \"base image product: $($_.DisplayName) $($_.DisplayVersion)\" }",
       # Bounded, like every call a host in this fleet makes: an unbounded fetch
       # in a build is an image build that hangs until Cloud Build's own timeout.
       "Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri \"https://github.com/PowerShell/PowerShell/releases/download/v$v/PowerShell-$v-win-x64.msi\" -OutFile $msi",
       "$got = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash",
       "if ($got -ne '${var.powershell_sha256}') { throw \"PowerShell $v installer hash mismatch. expected ${var.powershell_sha256}, got $got\" }",
-      "$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', $msi, '/quiet', '/norestart', 'ADD_PATH=1')",
-      "if ($p.ExitCode -ne 0) { throw \"PowerShell 7 install failed with $($p.ExitCode)\" }",
-      "Remove-Item -LiteralPath $msi -Force",
+      "$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', $msi, '/quiet', '/norestart', 'ADD_PATH=1', '/l*v', $log)",
+      # The verbose log dies with the VM, so its end is printed before the throw.
+      # The action that failed is the one above "Return value 3", which can be
+      # far from the end, so those lines are printed first.
+      "if ($p.ExitCode -ne 0) {",
+      "  if (Test-Path -LiteralPath $log) {",
+      "    Write-Output '--- installer log: the failing lines ---'",
+      "    Select-String -LiteralPath $log -Pattern 'Return value 3','newer version','Error [0-9]+' -Context 3,0 | Select-Object -First 10 | ForEach-Object { Write-Output $_.ToString() }",
+      "    Write-Output '--- installer log: the end ---'",
+      "    Get-Content -LiteralPath $log -Tail 60 | ForEach-Object { Write-Output $_ }",
+      "  } else { Write-Output 'the installer wrote no log' }",
+      "  throw \"PowerShell 7 install failed with $($p.ExitCode)\"",
+      "}",
+      "Remove-Item -LiteralPath $msi, $log -Force",
     ]
   }
 
