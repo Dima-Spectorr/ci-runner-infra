@@ -101,6 +101,7 @@
 # commit SHA and checked by sha256, exactly like lane-decision.sh.
 # =============================================================================
 
+import bisect
 import hashlib
 import json
 import os
@@ -109,7 +110,7 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.6.0"
+SELECTOR_VERSION = "1.7.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -2173,6 +2174,16 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
 # 691, 76 with the test route server and the server bootstrap declared too.
 # A hub with no invariant or own test to run in its place is walked through,
 # as before. A changed hub is never a stop for its own walk.
+#
+# A `ts-entries` hub stops the walk only when the entries the change FEEDS can
+# be named (selector 1.7.0): each import of the hub the walk reached is
+# followed from its local bindings, through the hub's own helpers, to the list
+# elements that use them. Of the tests behind the hub, those that name a fed
+# entry - or load, without passing the hub, a file that names one (a constant,
+# a shared harness, a caller) - are selected too. Anything else is the import
+# walk: a namespace, side-effect, dynamic, type-only or re-exported import, a
+# use in an exported declaration or a top-level statement, an entry whose id
+# cannot be read, an import that feeds no entry, a hub that does not parse.
 # ---------------------------------------------------------------------------
 ENTRY_HUB_KEYS = {"glob": "string", "kind": "string", "invariantTests": "globs"}
 ENTRY_HUB_KINDS = ("json-keys", "ts-entries", "harness")
@@ -2674,6 +2685,274 @@ def entry_hub_tests(root, files, is_test, rel, hub, names):
     return out
 
 
+_TS_CONTINUES = {"as", "satisfies", "from", "of", "in", "extends", "implements", "is", "instanceof",
+                 "else", "catch", "finally", "while"}
+_TS_MODIFIERS = {"export", "default", "declare", "async", "abstract"}
+_TS_OPENS_DECL = _TS_MODIFIERS | {"const", "let", "var", "type", "function", "class", "new", "await",
+                                  "return", "typeof", "import", "interface", "enum"}
+# The keys that make a list element an entry a caller names. The looser
+# ENTRY_ID_KEYS (`name`, `key`, `path`) also describe a helper's table.
+ENTRY_FEED_KEYS = ("id", "action", "actionId", "route")
+
+
+def ts_statements(toks):
+    """The top-level statements as token ranges [a, b): a `;`, or a line that
+    opens with a word after something that ended an expression."""
+    out, d, a = [], 0, 0
+    for i, (k, v, ln) in enumerate(toks):
+        if i > a and d == 0 and k == "id" and ln > toks[i - 1][2] and v not in _TS_CONTINUES:
+            pk, pv = toks[i - 1][:2]
+            if (pk == "id" and pv not in _TS_OPENS_DECL) or pk in ("str", "num", "re") \
+                    or (pk == "p" and pv in ")]}"):
+                out.append((a, i))
+                a = i
+        if k == "p":
+            d += v in "([{"
+            d -= v in ")]}"
+            if d == 0 and v == ";":
+                out.append((a, i + 1))
+                a = i + 1
+    if a < len(toks):
+        out.append((a, len(toks)))
+    return out
+
+
+def ts_close(toks, i, b):
+    """The index of the bracket closing the one at token i (b when none does)."""
+    d = 0
+    for j in range(i, b):
+        if toks[j][0] == "p":
+            d += toks[j][1] in "([{"
+            d -= toks[j][1] in ")]}"
+            if d == 0:
+                return j
+    return b
+
+
+def ts_statement(toks, a, b):
+    """-> {"kind", "exported", "names", "value"}: kind is erased (types and
+    static imports), decl, or other; value is the token after a const's `=`."""
+    i, out = a, {"kind": "other", "exported": False, "names": set(), "value": None}
+    while i < b and toks[i][0] == "id" and toks[i][1] in _TS_MODIFIERS:
+        out["exported"] |= toks[i][1] == "export"
+        i += 1
+    if i >= b or toks[i][0] != "id":
+        return out
+    word, nxt = toks[i][1], toks[i + 1][:2] if i + 1 < b else (None, None)
+    if (word in ("type", "interface") and nxt[0] == "id") \
+            or (word == "import" and nxt not in (("p", "("), ("p", "."))):
+        out["kind"] = "erased"
+    elif word in ("function", "class", "enum") or (word == "const" and nxt == ("id", "enum")):
+        ids = [t[1] for t in toks[i + 1:b] if t[0] == "id" and t[1] != "enum"][:1]
+        out.update(kind="decl", names=set(ids))
+    elif word in ("const", "let", "var"):
+        # The bound names: the word after the keyword or after a comma between
+        # declarators, or every word of a `{ ... }` / `[ ... ]` pattern. A type
+        # annotation is skipped: its words are used all over the file.
+        d, angle, j, names, start = 0, 0, i + 1, set(), True
+        while j < b:
+            k, v, _ = toks[j]
+            if start and k == "id":
+                names.add(v)
+            elif start and k == "p" and v in "{[":
+                close = ts_close(toks, j, b)
+                names |= {t[1] for t in toks[j:close] if t[0] == "id"}
+                j, start = close + 1, False
+                continue
+            start = False
+            if k == "p":
+                d += v in "([{"
+                d -= v in ")]}"
+                if out["value"] is None:
+                    angle += v == "<"
+                    angle -= v == ">" and toks[j - 1][:2] != ("p", "=")
+                    if v == "=" and d == 0 and angle <= 0 and j + 1 < b and toks[j + 1][:2] != ("p", ">"):
+                        out["value"] = j + 1
+                if v == "," and d == 0 and angle <= 0 and j + 2 < b:
+                    n1, n2 = toks[j + 1], toks[j + 2]
+                    start = n1[0] == "id" and n2[:2] in (("p", "="), ("p", ":"), ("p", ","), ("p", ";")) \
+                        or n1[:2] in (("p", "{"), ("p", "["))
+            j += 1
+        out.update(kind="decl", names=names)
+    return out
+
+
+def ts_elements(toks, i):
+    """The elements of the list or object literal opening at token i -> [(a, b)]."""
+    out, d, a = [], 0, i + 1
+    for j in range(i, len(toks)):
+        k, v, _ = toks[j]
+        if k != "p":
+            continue
+        d += v in "([{"
+        d -= v in ")]}"
+        if (v == "," and d == 1) or d == 0:
+            if j > a:
+                out.append((a, j))
+            a = j + 1
+            if d == 0:
+                break
+    return out
+
+
+def _ts_feed_ids(toks, a, b):
+    """The ids an entry literal at [a, b) shows: an object's own `id`-like
+    string, or the string first argument of `defineX('a.b', ...)`; the object
+    may be the first argument of one call (`defineX({ id: ... })`)."""
+    if b - a > 2 and toks[a][0] == "id" and toks[a + 1][:2] == ("p", "("):
+        if toks[a + 2][0] == "str":
+            return {toks[a + 2][1]} - {None, ""}
+        a += 2
+    if a >= b or toks[a][:2] != ("p", "{"):
+        return set()
+    got, d = set(), 0
+    for x in range(a, min(b, len(toks) - 3)):
+        k, v, _ = toks[x]
+        if k == "p":
+            d += v in "([{"
+            d -= v in ")]}"
+            if d == 0:
+                break
+        elif d == 1 and k == "id" and v in ENTRY_FEED_KEYS and toks[x + 1][:2] == ("p", ":") \
+                and toks[x + 2][0] == "str" and toks[x + 2][1] \
+                and toks[x + 3][:2] in (("p", ","), ("p", "}")):
+            got.add(toks[x + 2][1])
+    return got
+
+
+def _ts_const_ids(toks, name):
+    """The entry ids of the top-level const `name` of one file."""
+    for a, b in ts_statements(toks):
+        st = ts_statement(toks, a, b)
+        if name in st["names"] and st["value"] is not None:
+            return _ts_feed_ids(toks, st["value"], b)
+    return set()
+
+
+def entry_hub_feed(root, rel, res, reached):
+    """The ids of the hub's entries that use something imported from `reached`
+    (the hub's direct imports the walk arrived through). Raises _Unlexable
+    with the reason when any of them is not wholly accounted for by entries."""
+    toks, _ = ts_tokens(read_text(root, rel))
+    ts_layout(toks, toks[-1][2] + 1 if toks else 0)
+    imports, _ = ts_import_spans(toks)
+    import_lines = {L for imp in imports for L in range(imp["lines"][0], imp["lines"][1] + 1)}
+    came_from, by_file = {}, {}
+    for imp in imports:
+        f = res.resolve(imp["module"], rel)
+        by_file.setdefault(f, []).append(imp)
+        for local, (imported, _t) in imp["bindings"].items():
+            came_from[local] = (f, imported)
+    ranges = ts_statements(toks)
+    stmts = [ts_statement(toks, a, b) for a, b in ranges]
+    firsts = [a for a, _ in ranges]
+
+    uses = {}
+    for i, (k, v, ln) in enumerate(toks):
+        if k != "id" or ln in import_lines:
+            continue
+        prev = toks[i - 1][:2] if i else None
+        spread = i > 2 and toks[i - 2][:2] == ("p", ".") and toks[i - 3][:2] == ("p", ".")
+        if prev == ("p", ".") and not spread:
+            continue                                # a property read
+        if prev in (("p", "{"), ("p", ",")) and i + 1 < len(toks) and toks[i + 1][:2] == ("p", ":"):
+            continue                                # an object key or a parameter
+        uses.setdefault(v, []).append(i)
+
+    entries = {}                                    # statement -> its elements
+    for n, st in enumerate(stmts):
+        v = st["value"]
+        if v is None or toks[v][0] != "p" or toks[v][1] not in "[{":
+            continue
+        els = ts_elements(toks, v)
+        if toks[v][1] == "[":
+            if any(_ts_feed_ids(toks, a, b) for a, b in els):
+                entries[n] = els
+        elif st["exported"] and all(bisect.bisect_right(firsts, u) - 1 == n
+                                    for x in st["names"] for u in uses.get(x, ())):
+            entries[n] = els                        # a map only its readers index
+
+    def ids_of(n, a, b):
+        if toks[stmts[n]["value"]][1] == "{":
+            return _ts_element_names(toks[a:b], "{")
+        got = _ts_feed_ids(toks, a, b)
+        if got or b - a != 1 or toks[a][0] != "id":
+            return got
+        local = toks[a][1]                          # a bare identifier: read its definition
+        if local not in came_from:
+            return _ts_const_ids(toks, local)
+        f, imported = came_from[local]
+        if not isinstance(f, str) or f.startswith("pkg:"):
+            return set()
+        return _ts_const_ids(ts_tokens(read_text(root, f))[0], imported)
+
+    def follow(names):
+        """The entry elements a binding reaches. An entry list used as a table
+        by other entries is followed on (strict False); where that ends at an
+        export or a statement it is the list being registered."""
+        found, seen, todo = set(), set(), [(x, True) for x in names]
+        while todo:
+            x, strict = todo.pop()
+            if (x, strict) in seen:
+                continue
+            seen.add((x, strict))
+            for u in uses.get(x, ()):
+                n = bisect.bisect_right(firsts, u) - 1
+                st = stmts[n]
+                if st["kind"] == "erased":
+                    continue
+                el = next(((a, b) for a, b in entries.get(n, ()) if a <= u < b), None)
+                if el is not None:
+                    found.add((n,) + el)
+                    todo += [(y, False) for y in st["names"]]
+                    continue
+                if strict and (st["exported"] or st["kind"] != "decl"):
+                    raise _Unlexable("%s is used outside every entry, line %d" % (x, toks[u][2] + 1))
+                todo += [(y, strict) for y in st["names"]]
+        return found
+
+    names = set()
+    for f in sorted(reached):
+        imps = by_file.get(f)
+        if not imps:
+            raise _Unlexable("%s reaches it by no static import" % f)
+        locals_ = set()
+        for imp in imps:
+            if imp["side_effect"]:
+                raise _Unlexable("%s is imported for its side effect" % f)
+            for local, (imported, t_only) in imp["bindings"].items():
+                if t_only:
+                    continue
+                if imported == "*":
+                    raise _Unlexable("%s is a namespace import" % f)
+                locals_.add(local)
+        found = follow(locals_)
+        if not found:
+            raise _Unlexable("%s feeds no entry" % f)
+        for n, a, b in found:
+            got = ids_of(n, a, b)
+            if not got:
+                raise _Unlexable("the entry at line %d shows no id" % (toks[a][2] + 1))
+            names |= got
+    if len(names) > ENTRY_NAME_CAP:
+        raise _Unlexable("%d entries are fed (more than %d)" % (len(names), ENTRY_NAME_CAP))
+    return names
+
+
+def feed_matcher(root, names):
+    """file -> whether its text holds an id: whole (`a.b_c`, also inside a
+    URL), or with its dots as underscores behind any prefix (`x__a_b_c`)."""
+    words = [_Word(n) for n in sorted(names)]
+    flat = sorted({n.replace(".", "_").lower() for n in names if "." in n})
+    rx = re.compile(r"(?<![A-Za-z0-9$])(?:%s)(?![\w$])" % "|".join(map(re.escape, flat)), re.I) if flat else None
+
+    def hit(f):
+        text, low = read_text(root, f), read_lower(root, f)
+        return any(w.search(text, low) for w in words) or bool(
+            rx and any(n in low for n in flat) and rx.search(text))
+    return hit
+
+
 def self_digest():
     try:
         with open(os.path.abspath(__file__), "rb") as fh:
@@ -2920,27 +3199,49 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
             if h is not None:
                 hub_stops[f] = h
 
+    def fed_tests(g, bound, got, f, live):
+        """(ids, tests): the entries of ts-entries hub f the walk feeds, and
+        the tests behind f that name one or load a file that does."""
+        reached = {n for n in got if (n in starts or n not in live)
+                   and not (walk_cut and n in walk_cut[0] and f in walk_cut[1])
+                   and any(i == f for i, _ in g.importers.get(n, ()))}
+        names = entry_hub_feed(root, f, res, reached)
+        hit = feed_matcher(root, names)
+        behind = {n for n in g.reach({f}, bound - got[f], walk_cut, set(live)) if n in fileset and is_test(n)}
+        naming = {n for n in files if n != f and n.endswith(TS_EXTS) and (n in behind or not is_test(n)) and hit(n)}
+        return names, behind & set(g.reach(naming, bound, walk_cut, set(live)))
+
     def stopped_reach(g, bound):
         live, through = dict(hub_stops), {}
         while True:
             got = g.reach(starts, bound, walk_cut, set(live))
-            hit = {f: entry_hub_tests(root, files, is_test, f, live[f], ())
-                   for f in sorted(live) if f in got and f not in starts}
-            empty = [f for f, t in hit.items() if not t]
-            if not empty:
+            hit, wide = {}, {}
+            for f in sorted(live):
+                if f not in got:
+                    continue
+                names, t = set(), entry_hub_tests(root, files, is_test, f, live[f], ())
+                if not t:
+                    wide[f] = "no invariant or own test"
+                elif live[f]["kind"] == "ts-entries" and got[f] < bound:
+                    try:
+                        names, fed = fed_tests(g, bound, got, f, live)
+                        t |= fed
+                    except _Unlexable as exc:
+                        wide[f] = str(exc)
+                hit[f] = (names, t)
+            if not wide:
                 break
-            for f in empty:
-                through[f] = live.pop(f)
-        for f, h in sorted(through.items()):
-            if f in got:
-                hub_records.append({"file": f, "kind": h["kind"], "status": "wide", "names": [], "tests": None,
-                                    "reason": "reached from a changed import; no invariant or own test, walked through"})
-                reasons.append("entry hub %s: walked through (no invariant or own test)" % f)
-        for f, t in hit.items():
+            for f, why in wide.items():
+                through[f] = (live.pop(f), why)
+        for f, (h, why) in sorted(through.items()):
+            hub_records.append({"file": f, "kind": h["kind"], "status": "wide", "names": [], "tests": None,
+                                "reason": "reached from a changed import; walked through: " + why})
+            reasons.append("entry hub %s: walked through (%s)" % (f, why))
+        for f, (names, t) in hit.items():
             forced.update(t)
-            hub_records.append({"file": f, "kind": live[f]["kind"], "status": "stopped", "names": [],
+            hub_records.append({"file": f, "kind": live[f]["kind"], "status": "stopped", "names": sorted(names),
                                 "tests": len(t), "reason": "reached from a changed import; the walk stops here"})
-            reasons.append("entry hub %s: walk stops, %d test(s)" % (f, len(t)))
+            reasons.append("entry hub %s: walk stops, %d fed entry name(s), %d test(s)" % (f, len(names), len(t)))
         if hub_records:
             impact["entryHubs"] = hub_records
         return got
