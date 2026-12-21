@@ -912,6 +912,18 @@ that image a real answer is separate work, not a line in this one.
   resolves a version as a directory *name*: `"24"` bakes a tree nothing ever
   finds.
 
+  **pnpm rides the same tree.** `tool_cache_pnpm_version` + `tool_cache_pnpm_sha512`
+  bake one corepack install of the pinned pnpm as a `corepack v1 pnpm` MANIFEST
+  row, so the seeder lands it at `<tools>/corepack/v1/pnpm/<version>` and the
+  agent unit sets `COREPACK_HOME=<tools>/corepack`. A `packageManager:
+  pnpm@<pin>` then activates from disk with no registry fetch. Before this every
+  job re-downloaded pnpm, because corepack's default home is under `$HOME`, which
+  the reset replaces per job; on 2026-12-20/21 a congested egress (#1911) made six
+  IntegrateIT jobs on six hosts log `corepack could not fetch pnpm@9.15.0`, and
+  five of them failed in setup. The bake checks corepack's recorded hash against the pin and runs
+  `pnpm --version` with `COREPACK_ENABLE_NETWORK=0`, so a tree that still needs
+  the network fails the image build, not CI.
+
   **This reaches a pool only when that pool recycles.** It is an image change, so
   it takes effect on hosts built from a template created after the apply; it
   cannot speed up a host that is already running.
