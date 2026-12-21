@@ -274,7 +274,9 @@ GHSA-p77j-4mvh-x3m3 google.golang.org/grpc
 
 # ── reviewed 2026-12-21 against build e103222e (#1688) ───────────────────────
 # The 35 dated lines from 2026-11-05 and 2026-11-12 had all expired. 31 were no
-# longer in the scan and were removed; if one returns, VULN3 names it as new.
+# longer reported as off-distro and were removed. One that returns blocks as a
+# new VULN3 pair, unless the distro feed already judges it (a kernel or certifi
+# finding, say): that is printed as distro-covered and does not block.
 # The brotli line went too: its only carriers were the build's own syft and
 # grype, now outside the scanned paths and never in the image. These three stay,
 # each because it does not apply to this image, with staggered end dates.

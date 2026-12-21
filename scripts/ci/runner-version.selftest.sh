@@ -192,7 +192,7 @@ mutate "short sha accepted" 's/\[ "\${#v}" -ge 7 \] || return 1/:/'
 # --- propagate-host-image.sh, against stub gcloud and gh (#1729) ----------------
 # The copy must carry the source's storage location, and the root's new content
 # must travel in a file: as an argument it overflowed the command line.
-P="$TOP/propagate"
+export P="$TOP/propagate" # the stubs below read it
 mkdir -p "$P/bin"
 printf 'pool-root\tmain\tterraform/terraform.tfvars\thost_image\n' >"$P/pins.tsv"
 printf 'host_image = "projects/pool-project/global/images/ci-runner-host-g1111111"\n' >"$P/tfvars"
@@ -217,7 +217,7 @@ STUB
 chmod +x "$P/bin/gcloud" "$P/bin/gh"
 propagate() {
   : >"$P/calls"
-  P="$P" PATH="$P/bin:$PATH" RV_OWNER=o RV_PINS_FILE="$P/pins.tsv" \
+  PATH="$P/bin:$PATH" RV_OWNER=o RV_PINS_FILE="$P/pins.tsv" \
     bash "$ROOT/scripts/ci/propagate-host-image.sh" ci-runner-host-g2222222 build-project "$@" >"$P/out" 2>&1
 }
 expect() { # <label> <command...>
@@ -225,6 +225,7 @@ expect() { # <label> <command...>
   shift
   if "$@"; then echo "ok: $label"; else echo "FAIL: $label"; sed 's/^/  /' "$P/out"; mrc=1; fi
 }
+# shellcheck disable=SC2317,SC2329 # called through expect's "$@"
 absent() { ! grep -qE -- "$1" "$2"; }
 propagate
 expect "the plan changes nothing" absent 'images create|-X (PUT|POST)|pr create' "$P/calls"

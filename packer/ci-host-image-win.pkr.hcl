@@ -450,7 +450,9 @@ build {
       # cause; a preinstalled newer version is one the MSI would refuse.
       "$old = \"$env:ProgramFiles\\PowerShell\\7\\pwsh.exe\"",
       "if (Test-Path -LiteralPath $old) { Write-Output \"base image pwsh: $((Get-Item -LiteralPath $old).VersionInfo.ProductVersion)\" } else { Write-Output 'base image pwsh: none' }",
-      "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'PowerShell*' } | ForEach-Object { Write-Output \"base image product: $($_.DisplayName) $($_.DisplayVersion)\" }",
+      # Caught: this only informs, and one malformed registry entry must not end
+      # the build before the install.
+      "try { Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'PowerShell*' } | ForEach-Object { Write-Output \"base image product: $($_.DisplayName) $($_.DisplayVersion)\" } } catch { Write-Output \"base image products: could not be listed: $_\" }",
       # Bounded, like every call a host in this fleet makes: an unbounded fetch
       # in a build is an image build that hangs until Cloud Build's own timeout.
       "Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri \"https://github.com/PowerShell/PowerShell/releases/download/v$v/PowerShell-$v-win-x64.msi\" -OutFile $msi",
