@@ -109,7 +109,7 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.5.0"
+SELECTOR_VERSION = "1.6.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -634,14 +634,18 @@ class Graph:
         if dep != importer:
             self.importers.setdefault(dep, set()).add((importer, weight))
 
-    def reach(self, starts, depth, cut=None):
+    def reach(self, starts, depth, cut=None, stops=None):
         """Importers reachable from `starts` within `depth`. `cut` is a pair
-        (sources, targets): an edge from a source into a target is not walked."""
+        (sources, targets): an edge from a source into a target is not walked.
+        A node in `stops` that is not itself a start is reached but not walked
+        past (a declared entry hub, #1933)."""
         best = {s: 0 for s in starts}
         dq = deque(starts)
         while dq:
             cur = dq.popleft()
             d = best[cur]
+            if stops and cur in stops and cur not in starts:
+                continue
             for nxt, w in self.importers.get(cur, ()):
                 if cut and cur in cut[0] and nxt in cut[1]:
                     continue
@@ -2157,9 +2161,21 @@ def route_scope(root, files, entries, walk, starts, unknown, changed, is_test, s
 #               (all it gives the hub is used on changed lines, which the
 #               names cover, and its load runs in every invariant test).
 #               Anything else widens.
+#   harness     a file with no entries to read - a test route server, a
+#               server bootstrap every route test boots through. Its own
+#               change is always the import walk.
+#
+# A declared hub also STOPS the import walk from a changed file it imports
+# (#1933): reached from a changed dependency, it is not walked past, and in
+# place of every test behind it the selection gains its invariant and own
+# tests. Measured on IntegrateIT: one handler change selected 659 admin-api
+# tests through the action registry, 26 with the walk stopped there; another
+# 691, 76 with the test route server and the server bootstrap declared too.
+# A hub with no invariant or own test to run in its place is walked through,
+# as before. A changed hub is never a stop for its own walk.
 # ---------------------------------------------------------------------------
 ENTRY_HUB_KEYS = {"glob": "string", "kind": "string", "invariantTests": "globs"}
-ENTRY_HUB_KINDS = ("json-keys", "ts-entries")
+ENTRY_HUB_KINDS = ("json-keys", "ts-entries", "harness")
 ENTRY_NAME_CAP = 100      # more names than this is not "a few entries": widen
 ENTRY_ID_KEYS = ("id", "name", "key", "action", "actionId", "route", "path")
 _REGEX_PREV_PUNCT = set("(,=:[!&|?{};+-*%<>~^")
@@ -2602,6 +2618,8 @@ def entry_hub_change(root, rel, hub, base_rev, exists, res):
     "reason"}; names None means: walk its importers as today."""
     out = {"file": rel, "kind": hub["kind"], "names": None, "cut": [], "reason": None}
     try:
+        if hub["kind"] == "harness":
+            raise _Unlexable("a harness has no entries to read")
         if not base_rev:
             raise _Unlexable("no --base, so the changed entries cannot be read")
         if not exists:
@@ -2889,12 +2907,50 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         impact["contracts"].append(entry)
         reasons.append("contract %s: %s" % (entry["name"], why))
 
+    # Entry hubs stop the walk (#1933, "Entry hubs" above): a declared hub the
+    # walk reaches from a changed file it imports is not walked past, and its
+    # invariant and own tests run in place of the tests behind it. A hub with
+    # none of those is walked through, as before; a changed hub that could not
+    # be narrowed is a start, and a start is always walked.
+    hub_specs = config.get("entryHubs") or []
+    hub_stops = {}
+    for f in graph.importers if hub_specs else ():
+        if f in fileset and f not in starts and not is_test(f):
+            h = next((h for h in hub_specs if matches_any(f, [h["glob"]])), None)
+            if h is not None:
+                hub_stops[f] = h
+
+    def stopped_reach(g, bound):
+        live, through = dict(hub_stops), {}
+        while True:
+            got = g.reach(starts, bound, walk_cut, set(live))
+            hit = {f: entry_hub_tests(root, files, is_test, f, live[f], ())
+                   for f in sorted(live) if f in got and f not in starts}
+            empty = [f for f, t in hit.items() if not t]
+            if not empty:
+                break
+            for f in empty:
+                through[f] = live.pop(f)
+        for f, h in sorted(through.items()):
+            if f in got:
+                hub_records.append({"file": f, "kind": h["kind"], "status": "wide", "names": [], "tests": None,
+                                    "reason": "reached from a changed import; no invariant or own test, walked through"})
+                reasons.append("entry hub %s: walked through (no invariant or own test)" % f)
+        for f, t in hit.items():
+            forced.update(t)
+            hub_records.append({"file": f, "kind": live[f]["kind"], "status": "stopped", "names": [],
+                                "tests": len(t), "reason": "reached from a changed import; the walk stops here"})
+            reasons.append("entry hub %s: walk stops, %d test(s)" % (f, len(t)))
+        if hub_records:
+            impact["entryHubs"] = hub_records
+        return got
+
     if closure:
         # Unbounded, with a runner config's fan-out only on a direct change
         # (header, "--closure"). A config at distance 0 or 1 is the config
         # itself or a file it names; any test of its package is then reached.
         walk = graph.closure_walk()
-        reached = walk.reach(starts, len(walk.importers) + len(starts) + 1, walk_cut)
+        reached = stopped_reach(walk, len(walk.importers) + len(starts) + 1)
         for cfg_file, cfg_tests in graph.fanout.items():
             if reached.get(cfg_file, 2) <= 1:
                 for t in cfg_tests:
@@ -2904,7 +2960,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
                 # test of the package: one test of it still runs the setup.
                 reached.setdefault(sorted(cfg_tests)[0], 2)
     else:
-        reached = graph.reach(starts, depth, walk_cut)
+        reached = stopped_reach(graph, depth)
     e2e_specs = {f for r in config.get("routes") or [] for f in files if matches_any(f, r.get("e2e") or [])}
     tests = {n for n in reached if n in fileset and is_test(n)} | forced
     tests -= e2e_specs   # browser specs are selected by route, below, never by import

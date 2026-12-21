@@ -1273,6 +1273,15 @@ HUB = {
                        "  - glob: 'apps/ui/src/i18n/en/*.json'\n    kind: json-keys\n"
                        "    invariantTests: [apps/ui/src/i18n/keys.test.ts]\n"),
     "plain-config.yml": "version: 1\ndepth: 2\n",
+    # #1933: a test route server every route test boots through.
+    A + "test-support/route-server.ts": "import { server } from '../server';\nexport const boot = () => server;\n",
+    A + "test-support/route-server.test.ts": "import { boot } from './route-server';\ntest('boots', () => boot);\n",
+    A + "routes-a.test.ts": "import { boot } from './test-support/route-server';\ntest('a', () => boot);\n",
+    A + "routes-b.test.ts": "import { boot } from './test-support/route-server';\ntest('b', () => boot);\n",
+    "harness-config.yml": ("version: 1\ndepth: 2\nentryHubs:\n"
+                           "  - glob: apps/api/src/test-support/route-server.ts\n    kind: harness\n"),
+    "bare-hub-config.yml": ("version: 1\ndepth: 2\nentryHubs:\n"
+                            "  - glob: apps/api/src/server.ts\n    kind: harness\n"),
 }
 HUB_MOVED = """import type { Pool } from 'pg';
 import {
@@ -1384,6 +1393,60 @@ def hub_cases(root):
     rec = select(root, [A + "registry.ts"], config=os.path.join(root, "hub-config.yml"))
     expect("entryHubs: without --base the entries cannot be read, the walk stays", rec, "targets",
            must=[A + "users.test.ts"])
+
+    # (e) #1933: a hub reached from a changed file it imports stops the walk;
+    # its invariant and own tests run in place of every test behind it.
+    dep = {A + "helpers.ts": "export const keep = 1;\nexport const readObject = (p: unknown) => p;\n"
+                             "export const listDdm = () => [1];\nexport const spare = 2;\n"}
+    behind = bystanders + [A + "read-object.test.ts", A + "ddm.test.ts", A + "routes-a.test.ts"]
+    wide = scenario(root, dep, config="plain-config.yml", closure=True)
+    expect("entryHubs (e): without the key a hub's dependency walks to every test behind it", wide, "targets",
+           must=behind)
+    rec = scenario(root, dep, config="hub-config.yml", closure=True)
+    expect("entryHubs (e): a changed dependency of a hub stops the walk at the hub", rec, "targets",
+           must=[A + "registry.test.ts", A + "actions.invariants.test.ts"], must_not=behind)
+    hubs = {h["file"]: h for h in rec["impact"].get("entryHubs", [])}
+    check("entryHubs (e): the record says the walk stopped",
+          hubs.get(A + "registry.ts", {}).get("status") == "stopped" and hubs[A + "registry.ts"]["tests"] == 2, rec)
+    print("entryHubs stop replay: %d tests selected without the stop, %d with" % (len(selected(wide)), len(selected(rec))))
+    rec = scenario(root, dep, config="hub-config.yml")
+    expect("entryHubs (e): the depth walk stops at the hub too", rec, "targets",
+           must=[A + "actions.invariants.test.ts", A + "registry.test.ts"], must_not=behind)
+    # (f) the hub changed with its dependency: its entries still narrow it, and
+    # the dependency's walk still stops there.
+    rec = scenario(root, dict(dep, **{A + "registry.ts": HUB_REGISTRY.replace("Refuses when", "Declines when")}),
+                   config="hub-config.yml", closure=True)
+    expect("entryHubs (f): a changed hub and its dependency: entry tests, no walk past the hub", rec, "targets",
+           must=[A + "read-object.test.ts", A + "actions.invariants.test.ts"],
+           must_not=[A + "users.test.ts", A + "ddm.test.ts", A + "routes-a.test.ts"])
+    # (g) a chain with no hub on it is walked as before.
+    rec = scenario(root, {A + "server.ts": "import { PLATFORM_ACTIONS } from './registry';\n"
+                                           "export const server = [...PLATFORM_ACTIONS];\n"},
+                   config="hub-config.yml", closure=True)
+    expect("entryHubs (g): a change on no hub's dependency chain walks unchanged", rec, "targets",
+           must=bystanders + [A + "routes-a.test.ts", A + "routes-b.test.ts"])
+    # (h) kind harness: a route server stops the walk from what it boots, and
+    # its own change is the import walk.
+    rec = scenario(root, {A + "server.ts": "import { PLATFORM_ACTIONS } from './registry';\n"
+                                           "export const server = [...PLATFORM_ACTIONS];\n"},
+                   config="harness-config.yml", closure=True)
+    expect("entryHubs (h): a harness stops the walk and runs its own tests", rec, "targets",
+           must=bystanders + [A + "test-support/route-server.test.ts"],
+           must_not=[A + "routes-a.test.ts", A + "routes-b.test.ts"])
+    rec = scenario(root, {A + "test-support/route-server.ts": "import { server } from '../server';\n"
+                                                              "export const boot = () => [server];\n"},
+                   config="harness-config.yml", closure=True)
+    expect("entryHubs (h): a changed harness walks its importers", rec, "targets",
+           must=[A + "routes-a.test.ts", A + "routes-b.test.ts", A + "test-support/route-server.test.ts"])
+    check("entryHubs (h): the reason says a harness has no entries",
+          "a harness has no entries to read" in rec["reason"], rec)
+    # (i) fail safe: a hub with no invariant or own test is walked through.
+    rec = scenario(root, dep, config="bare-hub-config.yml", closure=True)
+    expect("entryHubs (i): a hub with no test to run in its place is walked through", rec, "targets",
+           must=behind)
+    hubs = {h["file"]: h for h in rec["impact"].get("entryHubs", [])}
+    check("entryHubs (i): the record says it was walked through",
+          hubs.get(A + "server.ts", {}).get("status") == "wide", rec)
 
     for bad in ("entryHubs:\n  - glob: x.ts\n    kind: yaml-keys\n",
                 "entryHubs:\n  - kind: ts-entries\n",
