@@ -651,6 +651,108 @@ stage_action_archives() { # <checkout> <dest>
   log "action archives staged: $shipped archive(s), $bytes bytes fetched, $skipped left out"
 }
 
+# --- the layer ratchet (#1930) ------------------------------------------------
+#
+# The git seed and the action archives keep a pool's checkouts and action
+# downloads off the network path every job otherwise crosses, and both FAIL OPEN
+# on the host: a snapshot without them boots fine and every job quietly fetches
+# again. That is how they went missing for five days — a second publisher of the
+# same pool that was never asked for them replaced the pointer 24 minutes after
+# every publish that had them, and nothing turned red.
+#
+# So a publish records which of these layers its snapshot carries, as custom
+# metadata on the snapshot object, and refuses to move the pointer from a
+# snapshot that carries a layer to one that does not. The record lives on the
+# object rather than in the pointer because a host reads the pointer as one name
+# and nothing else.
+#
+# There is no setting that waives it. A pool that wants to stop shipping a layer
+# deletes `cache/<pool>/current` once (a deliberate, visible act); the next
+# publish then has nothing to compare against and starts the record afresh.
+RATCHET_LAYERS="git-seed action-archives"
+LAYERS_KEY="ci-cache-layers"
+
+# snapshot_layers <unpacked tree> -> the ratchet layers it carries, or `none`.
+# A layer counts only when its directory is non-empty: the publisher ships both
+# directories empty when it was not asked for them, which is also what a host
+# reads as `absent`.
+snapshot_layers() {
+  local tree=$1 layer out=""
+  for layer in $RATCHET_LAYERS; do
+    if [ -d "$tree/$layer" ] && [ ! -L "$tree/$layer" ] && [ -n "$(ls -A "$tree/$layer" 2>/dev/null)" ]; then
+      out="${out:+$out }$layer"
+    fi
+  done
+  printf '%s\n' "${out:-none}"
+}
+
+# listed_layers <encoded object name> -> the ratchet layers a published snapshot
+# carries, read from its member list, or `none`. Fails when the listing does.
+# A layer counts when a member sits INSIDE its directory, the same rule
+# snapshot_layers applies to a tree.
+listed_layers() {
+  local members layer out=""
+  members=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${1}?alt=media" \
+    | gzip -dc | tar -t | sed -n 's#^\(\./\)\{0,1\}\([a-z-]*\)/..*#\2#p' | sort -u) || return 1
+  for layer in $RATCHET_LAYERS; do
+    # A case, not `printf | grep -q`: under pipefail an early-exiting reader
+    # turns a match into a failure (check-pipefail-readers.sh, PFR1).
+    case $'\n'"$members"$'\n' in
+      *$'\n'"$layer"$'\n'* ) out="${out:+$out }$layer" ;;
+    esac
+  done
+  printf '%s\n' "${out:-none}"
+}
+
+# layer_ratchet <pointer generation> <this snapshot's layers>
+# Returns when publishing keeps every layer the current snapshot carries; dies
+# otherwise. Reads through gcs_curl, so the token stays out of argv.
+layer_ratchet() {
+  local gen=$1 mine=$2 prev meta theirs layer lost=""
+  if [ "$gen" = 0 ]; then
+    log "layers: no snapshot is published for this pool yet — nothing to compare against"
+    return 0
+  fi
+  # Pinned to the generation the swap will be conditioned on, so the snapshot
+  # compared against is the one this publish replaces.
+  prev=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?alt=media&ifGenerationMatch=${gen}" \
+    | tr -d '\r\n') || prev=""
+  case "$prev" in
+    '' | *[!A-Za-z0-9._-]* )
+      die "layers: the pointer (generation $gen) did not read back as a snapshot name — it may have just changed, or this identity cannot read it — so this run cannot tell whether publishing would drop the git seed or the action archives. Nothing was swapped; re-run." ;;
+  esac
+  meta=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/cache%2F${CACHE_POOL}%2F${prev}?fields=name,metadata" \
+    | tr -d '\r\n') || meta=""
+  case "$meta" in
+    *'"name"'* ) : ;;
+    *'"code": 404'* | *'"code":404'* )
+      log "layers: the pointer names $prev, which no longer exists — nothing to compare against"
+      return 0 ;;
+    * ) die "layers: the snapshot the pointer names ($prev) could not be read, so this run cannot tell whether publishing would drop a layer it carries. Nothing was swapped." ;;
+  esac
+  theirs=$(printf '%s' "$meta" | sed -n "s/.*\"${LAYERS_KEY}\": *\"\([a-z -]*\)\".*/\1/p")
+  if [ -z "$theirs" ]; then
+    # Published before the record existed — or by a publisher still pinned to a
+    # script that does not write it, which is exactly the publisher whose seed
+    # this rule protects. So the snapshot is LISTED instead: a stream from Cloud
+    # Storage, decompressed and read as a member list, nothing extracted. A
+    # listing that does not complete refuses rather than guessing.
+    log "layers: $prev predates the layer record (#1930) — listing it to see what it carries"
+    theirs=$(listed_layers "cache%2F${CACHE_POOL}%2F${prev}") \
+      || die "layers: $prev could not be listed, so this run cannot tell whether publishing would drop a layer it carries. Nothing was swapped; re-run."
+  fi
+  for layer in $theirs; do
+    [ "$layer" != none ] || continue
+    case " $mine " in
+      *" $layer "* ) : ;;
+      * ) lost="${lost:+$lost, }$layer" ;;
+    esac
+  done
+  [ -z "$lost" ] \
+    || die "layers: refusing to replace $prev, which carries $lost, with a snapshot that carries '$mine'. Every host would boot without it and fetch through the network path it exists to keep jobs off (#1930). Set CACHE_GIT_SEED_REPO / CACHE_ACTION_ARCHIVES_REPO on this publisher's build phase (a git seed needs a full-history checkout), or read above why the layer came out empty. To stop shipping a layer on purpose, delete gs://${CACHE_BUCKET}/cache/${CACHE_POOL}/current once. Nothing was swapped."
+  log "layers: this snapshot carries '$mine'; the one it replaces carried '$theirs'"
+}
+
 # The archive is deliberately NOT created here. Creating it before the prepare
 # command runs put an attacker-writable file in a directory that command can
 # simply list: `mktemp` randomises a name against GUESSING, not against `ls`, and
@@ -902,6 +1004,10 @@ gzip -dc "$ARCHIVE" | head -c "$verify_bound" \
   | tar -x -C "$VERIFY" --no-same-owner --no-same-permissions --no-xattrs --no-acls \
   || die "the archive did not unpack — refusing to publish an archive this run cannot inspect"
 scan_or_die "$VERIFY"
+# Read from the bytes that ship, like the scan above — not from what the build
+# phase meant to stage.
+SNAP_LAYERS=$(snapshot_layers "$VERIFY")
+log "layers carried: $SNAP_LAYERS"
 
 # The name is the object's identity forever: the bucket expires it by age and
 # nothing ever replaces it. Timestamp first so a listing sorts chronologically,
@@ -980,9 +1086,30 @@ gcs_curl() { # <curl args...>
     -K <(printf 'header = "Authorization: Bearer %s"\n' "$GCS_TOKEN") "$@"
 }
 
+# The pointer's current generation, or 0 when there is none. Read once for the
+# early layer check and again right before the swap; see the swap for why the
+# parse is anchored and why neither `-f` nor a bare failing assignment appears.
+pointer_generation() {
+  local gen
+  gen=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?fields=generation" \
+    | tr -d ' "' | sed -n 's/^generation:\([0-9][0-9]*\),*$/\1/p' | head -n 1) || true
+  # Whatever came back is about to be interpolated into a URL. Digits or nothing.
+  case "$gen" in
+    '' | *[!0-9]* ) gen=0 ;;
+  esac
+  printf '%s\n' "$gen"
+}
+
 # The response headers, re-used by every call below. Inside ARCHIVE_DIR, so the
 # EXIT trap removes it on every path including a die.
 HDRS=$(mktemp "$ARCHIVE_DIR/hdr.XXXXXX") || die "the response headers could not be staged"
+
+# The layer ratchet, asked BEFORE the upload too, so a publisher that keeps
+# producing a snapshot without a layer the pool has stops at a cheap read rather
+# than writing a write-once object every run. The swap below asks again, against
+# the generation it is conditioned on — a publish that lands in between is what
+# that second ask is for.
+layer_ratchet "$(pointer_generation)" "$SNAP_LAYERS"
 
 log "uploading gs://${CACHE_BUCKET}/${PREFIX}/${SNAP}"
 
@@ -1006,7 +1133,7 @@ code=$(gcs_curl -D "$HDRS" -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -H 'X-Upload-Content-Type: application/gzip' \
   -H "X-Upload-Content-Length: ${size}" \
-  --data "{\"md5Hash\":\"${ARCHIVE_MD5}\"}" \
+  --data "{\"md5Hash\":\"${ARCHIVE_MD5}\",\"metadata\":{\"${LAYERS_KEY}\":\"${SNAP_LAYERS}\"}}" \
   "https://storage.googleapis.com/upload/storage/v1/b/${CACHE_BUCKET}/o?uploadType=resumable&name=${ENC_SNAP}&ifGenerationMatch=0") || true
 SESSION=$(tr -d '\r' <"$HDRS" | sed -n 's/^[Ll]ocation: //p' | tail -n 1)
 [ -n "$SESSION" ] || die "the upload session was refused (HTTP ${code:-none}) — nothing was published, and the pointer still names the previous snapshot"
@@ -1110,12 +1237,8 @@ done
 # The parse is anchored, because `metageneration` also ends in `generation` and
 # an unanchored match would put the wrong number in a precondition — which the
 # service answers with a refusal that reads like a lost race.
-gen=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?fields=generation" \
-  | tr -d ' "' | sed -n 's/^generation:\([0-9][0-9]*\),*$/\1/p' | head -n 1) || true
-# Whatever came back is about to be interpolated into a URL. Digits or nothing.
-case "$gen" in
-  '' | *[!0-9]* ) gen=0 ;;
-esac
+gen=$(pointer_generation)
+layer_ratchet "$gen" "$SNAP_LAYERS"
 
 # mktemp: the pointer's body is the one file in this directory whose CONTENT is
 # what every host resolves a snapshot by, so a fixed name the prepare command
