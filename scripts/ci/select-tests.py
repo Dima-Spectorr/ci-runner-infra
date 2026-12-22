@@ -110,7 +110,7 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.8.0"
+SELECTOR_VERSION = "1.9.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -3054,12 +3054,194 @@ def _ts_const_ids(toks, name):
     return set()
 
 
+# Where the whole list is served (selector 1.9.0): the hub hands its list to a
+# route registration, and a test that GETs that address reads every entry.
+_TS_REGISTRARS = ("get", "all", "route")
+_NO_ADDRESS = "the address of the whole list is not readable: "
+
+
+def _ts_callee(toks, p):
+    """(index of the called word, whether it is a method) for the `(` at p, with
+    `f<T>(` read as `f(`; (None, False) for a bracket that calls nothing."""
+    i = p - 1
+    if i > 0 and toks[i][:2] == ("p", ">"):
+        d = 0
+        while i > 0:
+            if toks[i][:2] == ("p", ">") and toks[i - 1][:2] != ("p", "="):
+                d += 1
+            elif toks[i][:2] == ("p", "<"):
+                d -= 1
+                if d == 0:
+                    break
+            i -= 1
+        i -= 1
+    if i < 0 or toks[i][0] != "id" or (i and toks[i - 1][:2] == ("id", "function")):
+        return None, False
+    return i, bool(i) and toks[i - 1][:2] == ("p", ".")
+
+
+def _ts_get_address(toks, c, p, b):
+    """The address a GET registration `x.get('/path', ...)` or
+    `x.route({ method: 'GET', url: '/path' })` opening at p answers, as a set;
+    empty for a call that registers no GET. Raises _Unlexable when it
+    registers one at an address the text does not show."""
+    where = "a GET registration on line %d" % (toks[c][2] + 1)
+
+    def literal(x, y):
+        if y - x == 1 and toks[x][0] == "id":       # a constant of the same file
+            for m, n in ts_statements(toks):
+                st = ts_statement(toks, m, n)
+                v = st["value"]
+                if toks[x][1] in st["names"] and v is not None and (v + 1 >= n or toks[v + 1][1] in (";", "as")):
+                    x, y = v, v + 1
+                    break
+        if y - x != 1 or toks[x][0] != "str" or not (toks[x][1] or "").startswith("/"):
+            raise _Unlexable(_NO_ADDRESS + where + " shows no path")
+        return {toks[x][1]}
+
+    args = ts_elements(toks, p)
+    if toks[c][1] != "route":
+        # `map.get(key)` takes one argument; a registration has a handler too.
+        return literal(*args[0]) if len(args) > 1 else set()
+    if not args or toks[args[0][0]][:2] != ("p", "{"):
+        raise _Unlexable(_NO_ADDRESS + where + " takes no literal options")
+    opts = {toks[x][1]: (x + 2, y) for x, y in ts_elements(toks, args[0][0])
+            if y - x > 2 and toks[x + 1][:2] == ("p", ":")}
+    x, y = opts.get("method", (0, 0))
+    verbs = {t[1] for t in toks[x:y] if t[1] not in ("[", "]", ",")}
+    if verbs and verbs <= {"POST", "PUT", "PATCH", "DELETE", "OPTIONS"}:
+        return set()
+    return literal(*(opts.get("url") or opts.get("path") or (0, 0)))
+
+
+def _ts_definition(root, res, rel, name, seen):
+    """(file, tokens, first, last) of the top-level declaration `name` of rel,
+    followed through imports and re-exports; None when it is not found."""
+    if (rel, name) in seen:
+        return None
+    seen.add((rel, name))
+    toks, _ = ts_tokens(read_text(root, rel))
+    ranges, onward = ts_statements(toks), []
+    for a, b in ranges:
+        st = ts_statement(toks, a, b)
+        if st["kind"] == "decl" and name in st["names"]:
+            return rel, toks, a, b
+    for imp in ts_import_spans(toks)[0]:
+        if name in imp["bindings"]:
+            onward.append((imp["module"], imp["bindings"][name][0]))
+    for a, b in ranges:
+        if toks[a][:2] != ("id", "export") or a + 1 >= b or toks[a + 1][:2] not in (("p", "{"), ("p", "*")):
+            continue
+        mod = next((toks[j + 1][1] for j in range(a, b - 1)
+                    if toks[j][:2] == ("id", "from") and toks[j + 1][0] == "str"), None)
+        if toks[a + 1][1] == "*":
+            onward += [(mod, name)] if mod else []
+            continue
+        for x, y in ts_elements(toks, a + 1):
+            if toks[y - 1][1] != name:
+                continue
+            inner = toks[x][1] if toks[x][1] != "type" or y - x == 1 else toks[x + 1][1]
+            if mod:
+                onward.append((mod, inner))
+            elif inner != name:
+                return _ts_definition(root, res, rel, inner, seen)
+    for mod, inner in onward:
+        f = res.resolve(mod, rel)
+        if isinstance(f, str) and not f.startswith("pkg:"):
+            got = _ts_definition(root, res, f, inner, seen)
+            if got:
+                return got
+    return None
+
+
+def list_addresses(root, res, rel, toks, sites, seen=None):
+    """The GET addresses that answer with the list, for its uses `sites`
+    [(token, statement first, last)]: the registration a use sits in, or those
+    of the function a use is handed to, followed through its own calls. Raises
+    _Unlexable when a registration, or that function, cannot be read, and when
+    another file's function takes the list and none of them shows a GET."""
+    top = seen is None
+    seen = set() if top else seen
+    out, handed, imports, local = set(), set(), None, None
+    for u, a, b in sites:
+        opened = []
+        for i in range(a, u):
+            if toks[i][0] == "p" and toks[i][1] in "([{":
+                opened.append(i)
+            elif toks[i][0] == "p" and toks[i][1] in ")]}" and opened:
+                opened.pop()
+        for p in opened:
+            c, method = _ts_callee(toks, p) if toks[p][1] == "(" else (None, False)
+            if c is None:
+                continue
+            called = [toks[c][1]]
+            if method:
+                if toks[c][1] in _TS_REGISTRARS:
+                    out |= _ts_get_address(toks, c, p, b)
+                # `app.register(plugin, { actions: LIST })`
+                called = [toks[x][1] for x, y in ts_elements(toks, p) if y - x == 1 and toks[x][0] == "id" and x != u]
+            if imports is None:
+                imports = {n for imp in ts_import_spans(toks)[0] for n, (_, t) in imp["bindings"].items() if not t}
+                local = {n for x, y in ts_statements(toks) for n in ts_statement(toks, x, y)["names"]}
+            for name in called:
+                if (rel, name) in seen or (name not in imports and name not in local):
+                    continue                        # a built-in, or a name of the function itself
+                seen.add((rel, name))
+                try:
+                    found = _ts_definition(root, res, rel, name, set())
+                except _Unlexable as exc:
+                    raise _Unlexable(_NO_ADDRESS + "%s: %s" % (name, exc))
+                if found is None:
+                    if method:
+                        continue                    # a value handed along, not what is called
+                    raise _Unlexable(_NO_ADDRESS + "%s, which is handed the list on line %d, is not found"
+                                     % (name, toks[c][2] + 1))
+                f, ftoks, x, y = found
+                if f != rel:
+                    handed.add(name)
+                body = next((i for i in range(x, y) if ftoks[i][:2] == ("p", "(")), None)
+                if body is None:
+                    continue
+                for i in range(body, y):
+                    fc, fm = _ts_callee(ftoks, i) if ftoks[i][:2] == ("p", "(") else (None, False)
+                    if fm and ftoks[fc][1] in _TS_REGISTRARS:
+                        out |= _ts_get_address(ftoks, fc, i, y)
+                close = ts_close(ftoks, body, y)
+                params = {t[1] for t in ftoks[body:close] if t[0] == "id"}
+                out |= list_addresses(root, res, f, ftoks, [
+                    (i, x, y) for i in range(close, y) if ftoks[i][0] == "id" and ftoks[i][1] in params
+                    and ftoks[i - 1][:2] != ("p", ".")], seen)
+    if top and handed and not out:
+        raise _Unlexable(_NO_ADDRESS + "no GET registration is found in %s, which take(s) the list"
+                         % ", ".join(sorted(handed)))
+    return out
+
+
+def address_matcher(root, addresses):
+    """(file, is it a test) -> whether it holds one of the addresses whole:
+    from its last fixed segment to a quote, a query or a substitution, never
+    `<address>/<entry>`. In a file that is no test only code counts, and only
+    behind a slash: a bare word there is a table key, not a request."""
+    rx = []
+    for path in sorted(addresses):
+        segs = [x for x in path.split("/") if x]
+        fixed = [n for n, x in enumerate(segs) if x[0] not in ":{*"]
+        if not fixed:
+            raise _Unlexable(_NO_ADDRESS + "%s has no fixed segment" % path)
+        tail = "/".join(re.escape(x) if x[0] not in ":{*" else r"[^/\s'\"`]+" for x in segs[fixed[-1]:])
+        rx.append(r"%s(?:/?(?=[?#'\"`]|\s|$)|(?=\$\{))" % tail)
+    in_test, in_code = (re.compile("(?<=[%s])(?:%s)" % (before, "|".join(rx)), re.M) for before in ("/'\"`", "/"))
+    return lambda f, test: bool(in_test.search(read_text(root, f)) if test else
+                                in_code.search(read_text(root, f)) and in_code.search(code_text(root, f)))
+
+
 def entry_hub_feed(root, rel, res, reached, changed=()):
-    """-> (ids, readers, loops): the ids of the hub's entries that use
+    """-> (ids, readers, loops, addresses): the ids of the hub's entries that use
     something imported from `reached` (the hub's direct imports the walk
     arrived through), and the hub's exports computed from a whole imported
     list among those: `loops` are functions, asked about only by the tests that
-    name them, `readers` anything whoever imports it may show. Raises _Unlexable with the reason when any use is not
+    name them, `readers` anything whoever imports it may show; `addresses` are
+    the GET routes that serve the whole list. Raises _Unlexable with the reason when any use is not
     wholly accounted for by entries."""
     toks, _ = ts_tokens(read_text(root, rel))
     ts_layout(toks, toks[-1][2] + 1 if toks else 0)
@@ -3135,12 +3317,15 @@ def entry_hub_feed(root, rel, res, reached, changed=()):
 
     declared = {x for st in stmts if st["kind"] == "decl" for x in st["names"]}
 
+    # A name bound to a value holds the list; a function only uses it.
+    holds = {x: st["value"] is not None for st in stmts if st["kind"] == "decl" for x in st["names"]}
+
     def list_readers(n):
-        """-> (values, loops): the hub's exports computed from the whole list
+        """-> (values, loops, addresses): the hub's exports computed from the whole list
         of statement n, and its exported functions that loop over it: a test of
         one of those checks every entry and may name none. A function that
         looks one entry up is called with its id. A top-level statement hands the list to the objects it calls (`REGISTRY.add(x)`)."""
-        values, loops, seen, todo = set(), set(), set(), list(stmts[n]["names"])
+        values, loops, seen, todo, sites = set(), set(), set(), list(stmts[n]["names"]), []
         while todo:
             x = todo.pop()
             if x in seen:
@@ -3151,6 +3336,8 @@ def entry_hub_feed(root, rel, res, reached, changed=()):
                 st, (a, b) = stmts[k], ranges[k]
                 if st["kind"] == "erased" or any(p <= u < q for p, q in entries.get(k, ())):
                     continue
+                if holds.get(x):
+                    sites.append((u, a, b))
                 if st["kind"] == "other":
                     todo += [toks[i][1] for i in range(a, b - 3) if toks[i][0] == "id" and toks[i][1] in declared
                              and toks[i + 1][:2] == ("p", ".") and toks[i + 2][0] == "id"
@@ -3161,7 +3348,7 @@ def entry_hub_feed(root, rel, res, reached, changed=()):
                 elif st["exported"] and toks[u - 1][:2] == ("id", "of"):
                     loops |= st["names"]
                 todo += st["names"]
-        return values, loops
+        return values, loops, list_addresses(root, res, rel, toks, sites)
 
     def follow(names):
         """The entry elements a binding reaches. An entry list used as a table
@@ -3194,7 +3381,7 @@ def entry_hub_feed(root, rel, res, reached, changed=()):
                 todo += [(y, strict) for y in st["names"]]
         return found
 
-    names, readers, loops = set(), set(), set()
+    names, readers, loops, addresses, listed = set(), set(), set(), set(), {}
     for f in sorted(reached):
         imps = by_file.get(f)
         if not imps:
@@ -3213,19 +3400,40 @@ def entry_hub_feed(root, rel, res, reached, changed=()):
         if not found:
             raise _Unlexable("%s feeds no entry" % f)
         for n, a, b in found:
+            if n not in listed:
+                listed[n] = list_readers(n)
+            values, looped, served = listed[n]
+            addresses |= served
+            loops |= looped
             if a is None:
-                values, looped = list_readers(n)
                 names |= lists[n]
                 readers |= values
-                loops |= looped
                 continue
+            loops |= values                         # an entry of the hub's own: only a test that names the list
             got = ids_of(n, a, b)
             if not got:
                 raise _Unlexable("the entry at line %d shows no id" % (toks[a][2] + 1))
             names |= got
     if len(names) > ENTRY_NAME_CAP:
         raise _Unlexable("%d entries are fed (more than %d)" % (len(names), ENTRY_NAME_CAP))
-    return names, readers, loops
+    return names, readers, loops, addresses
+
+
+def code_text(root, f):
+    """The text of f without its comments and sentences; as written when the
+    reader cannot lex it or it holds JSX text."""
+    text, notes = read_text(root, f), []
+    if f.endswith((".tsx", ".jsx", ".js")):
+        return text
+    try:
+        ts_tokens(text, notes)
+    except _Unlexable:
+        return text
+    out, at = [], 0
+    for a, b in sorted(notes):
+        out += [text[at:a], " "]
+        at = b
+    return "".join(out + [text[at:]])
 
 
 def feed_matcher(root, names):
@@ -3246,18 +3454,9 @@ def feed_matcher(root, names):
         text = read_text(root, f)
         if not names_one(text, read_lower(root, f)):
             return False
-        if test or f.endswith((".tsx", ".jsx", ".js")):
+        if test:
             return True
-        notes = []
-        try:
-            ts_tokens(text, notes)
-        except _Unlexable:
-            return True
-        out, at = [], 0
-        for a, b in sorted(notes):
-            out += [text[at:a], " "]
-            at = b
-        code = "".join(out + [text[at:]])
+        code = code_text(root, f)
         return names_one(code, _fold(code))
     return hit
 
@@ -3510,11 +3709,12 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
 
     def fed_tests(g, bound, got, f, live):
         """(ids, tests): the entries of ts-entries hub f the walk feeds, and
-        the tests behind f that name one or load a file that does."""
+        the tests behind f that name one, load a file that does, or fetch
+        the whole list from its address."""
         reached = {n for n in got if (n in starts or n not in live)
                    and not (walk_cut and n in walk_cut[0] and f in walk_cut[1])
                    and any(i == f for i, _ in g.importers.get(n, ()))}
-        names, readers, loops = entry_hub_feed(root, f, res, reached, starts)
+        names, readers, loops, addresses = entry_hub_feed(root, f, res, reached, starts)
         hit = feed_matcher(root, names)
         behind = {n for n in g.reach({f}, bound - got[f], walk_cut, set(live)) if n in fileset and is_test(n)}
         naming = {n for n in files if n != f and n.endswith(TS_EXTS) and (n in behind or not is_test(n)) and hit(n, is_test(n))}
@@ -3524,6 +3724,20 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
             if any(w.search(text) for w in (shown + asked if is_test(n) else shown)) \
                     or re.search(r"\bexport\s*\*", text):
                 naming.add(n)
+        if addresses:
+            # The code behind the hub that asks for the list, and a helper that
+            # does so over HTTP: one only tests load. Never the registration.
+            fetches = address_matcher(root, addresses)
+            after = g.reach({f}, bound - got[f], walk_cut, set(live))
+
+            def for_tests(n, seen):
+                if is_test(n) or n in seen:
+                    return True
+                seen.add(n)
+                by = [i for i, _ in g.importers.get(n, ())]
+                return bool(by) and all(for_tests(i, seen) for i in by)
+            naming |= {n for n in files if n != f and n.endswith(TS_EXTS) and (n in behind or not is_test(n))
+                       and fetches(n, is_test(n)) and (n in after or for_tests(n, set()))}
         return names, behind & set(g.reach(naming, bound, walk_cut, set(live)))
 
     def stopped_reach(g, bound):
@@ -3793,6 +4007,12 @@ def main(argv):
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text + "\n")
     print(text)
+    for h in (rec.get("impact") or {}).get("entryHubs") or []:
+        # A caller drops stdout and shows the reason of one record at most: a
+        # hub that stopped narrowing says so on stderr, in every run's log.
+        if h["status"] == "wide" and "walked through" in h["reason"]:
+            print(re.sub(r"[\x00-\x1f\x7f%]", " ", "::warning title=test selection::entry hub %s: %s; every test "
+                         "behind it is selected" % (h["file"], h["reason"])), file=sys.stderr)
     if config_broken_here:
         print("::error file=%s,title=test selection::this change leaves %s unreadable, so every later pull "
               "request would run its tests in full: %s" % (cfg_rel, cfg_rel, rec["config_error"]), file=sys.stderr)
