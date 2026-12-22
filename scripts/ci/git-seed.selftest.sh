@@ -87,11 +87,13 @@ for fn in install_git_seed git_seed_build git_seed_env; do
     *) echo "FAIL: $fn was not found in host-startup.sh — every case below would be vacuous"; exit 1 ;;
   esac
 done
-body=$(extract_fn "$PUBSH" stage_git_seed)
-case "$body" in
-  *'}') eval "$body" ;;
-  *) echo "FAIL: stage_git_seed was not found in the publisher"; exit 1 ;;
-esac
+for fn in stage_git_seed verify_git_seed; do
+  body=$(extract_fn "$PUBSH" "$fn")
+  case "$body" in
+    *'}') eval "$body" ;;
+    *) echo "FAIL: $fn was not found in the publisher"; exit 1 ;;
+  esac
+done
 # The host's own bounds, then its directory pointed at the sandbox.
 consts=$(grep -E '^GIT_SEED_(NAME|MAX_AGE_SECONDS|STEP_TIMEOUT)=' "$SCRIPT")
 [ "$(printf '%s\n' "$consts" | grep -c .)" = 3 ] || { echo "FAIL: the host's GIT_SEED_* constants were not found"; exit 1; }
@@ -197,6 +199,15 @@ cp -a "$CO" "$PC"
 git -C "$PC" config extensions.partialclone origin
 ( stage_git_seed "$PC" "$TMP/pc-seed" ) >/dev/null 2>&1 && bad "the publisher must refuse a partial clone" || ok
 ( stage_git_seed "$TMP/not-a-repo" "$TMP/nr-seed" ) >/dev/null 2>&1 && bad "a directory that is no checkout must not be staged" || ok
+
+# A CARRIED seed (#1954): copied byte for byte, verified like a fresh one.
+( stage_git_seed "$GOOD" "$TMP/carried" ) >/dev/null 2>"$TMP/carry.err" && ok \
+  || bad "the publisher stages a seed carried from a published snapshot ($(cat "$TMP/carry.err"))"
+diff -r "$GOOD" "$TMP/carried" >/dev/null 2>&1 && ok || bad "a carried seed is shipped unchanged"
+cp -a "$GOOD" "$TMP/cut"; head -c 5000 "$GOOD/seed.pack" >"$TMP/cut/seed.pack"
+( stage_git_seed "$TMP/cut" "$TMP/cut-out" ) >/dev/null 2>&1 && bad "a truncated carried seed must be refused" || ok
+cp -a "$GOOD" "$TMP/other"; printf '%s\n' "$TIP" >"$TMP/other/seed.ref"
+( stage_git_seed "$TMP/other" "$TMP/other-out" ) >/dev/null 2>&1 && bad "a carried seed that lacks its named commit must be refused" || ok
 
 # --- 2. host: the full-history seed is installed and lent -------------------------
 seed_install "$GOOD"

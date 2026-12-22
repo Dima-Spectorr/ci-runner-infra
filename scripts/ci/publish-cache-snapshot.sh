@@ -117,6 +117,8 @@
 #                     so a host's slots fetch only the commits made since (#1859).
 #                     A shallow or partial checkout is REFUSED: a shallow store
 #                     lent as an alternate broke every depth-1 checkout (#1876).
+#                     Or a directory holding a published snapshot's own `seed.ref`
+#                     and `seed.pack`, shipped again after the same checks (#1954).
 #                     Staged BEFORE the prepare command runs. A host trusts none of
 #                     it: it re-derives every object id and walks the whole history.
 #                     See docs/publishing-a-cache-snapshot.md.
@@ -517,8 +519,23 @@ archive_is_flat() { # <archive>
 # regenerated from the pack's content, a walk of the whole history with no
 # `shallow` file — so a seed every host would refuse fails this run instead of
 # silently costing every boot.
-stage_git_seed() { # <checkout> <dest>
-  local repo="$1" dest="$2" sha check
+#
+# <checkout> may instead be a CARRIED SEED: a directory holding `seed.ref` and
+# `seed.pack` as a published snapshot ships them, for a publisher whose checkout
+# cannot be full history (#1954). Its pack is copied rather than rebuilt, then
+# verified exactly like a fresh one.
+stage_git_seed() { # <checkout | carried seed> <dest>
+  local repo="$1" dest="$2" sha
+  if [ ! -e "$repo/.git" ] && [ -f "$repo/seed.pack" ] && [ ! -L "$repo/seed.pack" ] \
+     && [ -f "$repo/seed.ref" ] && [ ! -L "$repo/seed.ref" ]; then
+    sha=$(head -c 41 "$repo/seed.ref")
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "the carried git seed names no 40-hex commit id"
+    mkdir -p "$dest"
+    printf '%s\n' "$sha" >"$dest/seed.ref"
+    cp -- "$repo/seed.pack" "$dest/seed.pack" || die "the carried git seed could not be copied"
+    verify_git_seed "$sha" "$dest"
+    return 0
+  fi
   sha=$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}') \
     || die "CACHE_GIT_SEED_REPO is not a git checkout with a commit at HEAD: $(safe_path "$repo")"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
@@ -531,6 +548,11 @@ stage_git_seed() { # <checkout> <dest>
   printf '%s\n' "$sha" >"$dest/seed.ref"
   printf '%s\n' "$sha" | GIT_NO_LAZY_FETCH=1 git -C "$repo" pack-objects --revs -q --stdout >"$dest/seed.pack" \
     || die "the git seed could not be packed from $(safe_path "$repo")"
+  verify_git_seed "$sha" "$dest"
+}
+
+verify_git_seed() { # <commit> <staged seed dir>
+  local sha="$1" dest="$2" check
   check=$(mktemp -d "$ARCHIVE_DIR/seedcheck.XXXXXX") || die "the git seed could not be checked"
   if ! { git init -q --bare --template= "$check/r" \
          && git -C "$check/r" index-pack --stdin <"$dest/seed.pack" >/dev/null \

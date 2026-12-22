@@ -375,7 +375,8 @@ has_config_under_the_cliff() { # <file>
   local code
   code=$(code_of "$1")
   matches "$code" 'publish_gz = base64gzip\(file\(' || return 1
-  matches "$code" 'turbo_gz   = base64gzip\(file\(' || return 1
+  matches "$code" 'turbo_gz   = base64gzip\(local\.turbo_text\)' || return 1
+  matches "$code" 'turbo_text = replace\(file\("\$\{path\.module\}/scripts/warm-turbo\.sh"\), ' || return 1
   matches "$code" 'build_config_bytes = sum\(\[' || return 1
   # And a step that runs a STAGED script checks its digest first. /workspace is
   # also where the repository's install and build run, so a step that executes
@@ -383,7 +384,7 @@ has_config_under_the_cliff() { # <file>
   # rewritten — the exact ordering the two-phase split exists to keep.
   matches "$code" 'publish_sha = filesha256\(' || return 1
   matches "$code" 'scan_sha    = filesha256\(' || return 1
-  matches "$code" 'turbo_sha   = filesha256\(' || return 1
+  matches "$code" 'turbo_sha   = sha256\(local\.turbo_text\)' || return 1
   # The library the publisher sources is checked in the same step as the
   # publisher: a snapshot scanned by a rewritten scanner is a snapshot nobody
   # scanned, and it is published either way.
@@ -405,6 +406,12 @@ has_config_under_the_cliff() { # <file>
   # config that never ran.
   [ "$(printf '%s\n' "$code" | grep -cF 'base64gzip(file("${path.module}/../../scripts/ci/publish-cache-snapshot.sh"))')" -eq 1 ]
 }
+
+# warm-turbo.sh ships without its comment lines, so it may hold no heredoc whose
+# text a line-wise strip would eat, and what is left must still parse.
+if ! grep -qE '<<-?[^<]' "$TURBO" && sed -E '/^[ \t]*#( .*)?$/d' "$TURBO" | bash -n; then ok; else
+  bad "warm-turbo.sh holds a heredoc, or does not parse once its comment lines are stripped"
+fi
 
 if has_config_under_the_cliff "$MAIN"; then ok; else
   bad "a script is inlined into the build config again, or the size guard is gone — past ~128 KiB Cloud Build never schedules the build at all, and says nothing about it anywhere"
@@ -978,7 +985,7 @@ pins_the_gcloud_image_default() { # <variables.tf>
 uses_the_gcloud_image_variable() { # <main.tf>
   local code
   code=$(code_of "$1")
-  [ "$(printf '%s\n' "$code" | grep -cE '^[[:space:]]*name[[:space:]]*=[[:space:]]*var\.gcloud_image$')" -eq 5 ] || return 1
+  [ "$(printf '%s\n' "$code" | grep -cE '^[[:space:]]*name[[:space:]]*=[[:space:]]*var\.gcloud_image$')" -eq 6 ] || return 1
   ! matches "$code" 'cloud-sdk:'
 }
 
@@ -1541,7 +1548,8 @@ if command -v git >/dev/null 2>&1; then
   run_layers() { # <clone dir> <source url> -> "seed=<v> archives=<v>"
     local text
     text=$(warm_layers_text "$MAIN" \
-      | sed -e "s#'https://github.com/\${var.github_owner}/\${var.github_repo}.git'#'$2'#" -e 's#\${var.branch}#main#')
+      | sed -e "s#'https://github.com/\${var.github_owner}/\${var.github_repo}.git'#'$2'#" -e 's#\${var.branch}#main#' \
+            -e "s#\${local.carried_dir}#$WL/carried#g")
     # shellcheck disable=SC2031  # as above
     ( cd "$1" && export HOME="$WL/home" GIT_CONFIG_NOSYSTEM=1 && unset CACHE_GIT_SEED_REPO CACHE_ACTION_ARCHIVES_REPO \
       && sh -eu -c "$text
@@ -1559,8 +1567,87 @@ echo \"seed=\${CACHE_GIT_SEED_REPO:-} archives=\${CACHE_ACTION_ARCHIVES_REPO:-}\
   got=$(run_layers "$WL/no" "file://$WL/nowhere")
   if [ "$got" = "seed= archives=$nodir" ]; then ok; else
     bad "warm layers behaviour: an unreachable source leaves the seed unset, keeps the archives, and does not abort (got '$got')"; fi
+
+  # carry-seed, run with stubs: git answers as for a private repository, curl
+  # serves one published snapshot. What it leaves is what the preamble carries.
+  mkdir -p "$WL/bin" "$WL/snap/git-seed" "$WL/snap/npm"
+  echo ref >"$WL/snap/git-seed/seed.ref"; echo pack >"$WL/snap/git-seed/seed.pack"; echo x >"$WL/snap/npm/x"
+  tar -czf "$WL/snap.tgz" -C "$WL/snap" .
+  printf '#!/bin/sh\nexit "${STUB_LS:-128}"\n' >"$WL/bin/git"
+  printf '#!/bin/sh\necho token\n' >"$WL/bin/gcloud"
+  printf '#!/bin/sh\nfor a; do u=$a; done\ncase "$u" in *%%2Fcurrent\\?alt=media) echo s1.tar.gz ;; *%%2Fs1.tar.gz\\?alt=media) cat "$STUB_SNAP" ;; *) exit 22 ;; esac\n' >"$WL/bin/curl"
+  chmod +x "$WL/bin/"*
+  awk '/^  carry_script = <<-EOT$/ { on = 1; next } on && /^  EOT$/ { exit } on { print }' "$MAIN" \
+    | sed -e 's/^    //' -e "s#\${local.carried_dir}#$WL/carried#g" -e 's#^\${local.skip_guard}$##' \
+          -e 's#\${replace(local.cache_prefix, "/", "%2F")}#cache%2Fp%2F#' -e 's#\${var\.[a-z_]*}#v#g' >"$WL/carry.sh"
+  carry() { rm -rf "$WL/carried"; PATH="$WL/bin:$PATH" STUB_SNAP="$1" STUB_LS="$2" bash "$WL/carry.sh" >/dev/null 2>&1; }
+  # shellcheck disable=SC2016  # a literal terraform interpolation
+  if [ -s "$WL/carry.sh" ] && ! grep -qF '${' "$WL/carry.sh"; then ok; else
+    bad "carry-seed behaviour: the script was not lifted out of main.tf whole"; fi
+  if carry "$WL/snap.tgz" 128 && [ "$(cat "$WL/carried/git-seed/seed.pack")" = pack ] && [ ! -e "$WL/carried/npm" ]; then ok; else
+    bad "carry-seed behaviour: a private repository's warm takes the current snapshot's seed, and only that"; fi
+  got=$(run_layers "$WL/no" "file://$WL/nowhere")
+  if [ "$got" = "seed=$WL/carried/git-seed archives=$nodir" ]; then ok; else
+    bad "warm layers behaviour: an unreachable source carries the current snapshot's seed (got '$got')"; fi
+  if carry "$WL/snap.tgz" 0 && [ ! -e "$WL/carried" ]; then ok; else
+    bad "carry-seed behaviour: a repository that reads without a credential downloads nothing"; fi
+  rm -r "$WL/snap/git-seed"; tar -czf "$WL/bare.tgz" -C "$WL/snap" .
+  if carry "$WL/bare.tgz" 128 && [ ! -e "$WL/carried" ]; then ok; else
+    bad "carry-seed behaviour: a snapshot without a seed leaves nothing to carry and does not fail the warm"; fi
   rm -rf "$WL"
 fi
+# The step runs before `dependencies`, which is the first to run repository code.
+carries_before_the_install() { # <main.tf>
+  local ids
+  ids=$(code_of "$1" | sed -n 's/^      id  *= "\(.*\)"$/\1/p' | tr '\n' ' ')
+  matches "$ids" '^stage-scripts claim carry-seed dependencies build ' || return 1
+  matches "$(step_block "$(code_of "$1")" carry-seed)" 'script = local\.carry_script$'
+}
+if carries_before_the_install "$MAIN"; then ok; else
+  bad "carry-seed no longer runs between the claim and the install (#1954)"
+fi
+mutate "the carry step removed" "$MAIN" 's@id     = "carry-seed"@id     = "other"@' carries_before_the_install
+
+# --- `build` RUNS FIRST, THEN THE WHOLE LIST (#1954) --------------------------
+#
+# The rendered text is RUN with a stub npx that logs its arguments and the slot
+# share, so the order, both concurrencies and which exit code counts are measured.
+builds_first() { # <main.tf>
+  local code text t got rc=0
+  code=$(code_of "$1")
+  matches "$code" 'build_first_concurrency = max\(local\.turbo_concurrency, min\(4, 2 \* local\.turbo_concurrency\)\)$' || return 1
+  matches "$(printf '%s\n' "$code" | grep -A1 -F '"${local.install_full};",')" '^ *local\.build_first,$' || return 1
+  text=$(printf '%s\n' "$code" | sed -n -e 's/^  build_first  *= "\(.*\)"$/\1/p' -e 's/^    "\(npx .*\)",$/\1/p' \
+    | sed -e 's/\\"/"/g' -e 's/\${local\.turbo_task_args}/$WARM_TASKS/g' -e 's/\${local\.turbo_cache_dir_arg}/d/g' \
+          -e 's/\${local\.build_first_concurrency}/4/g' -e 's/\${local\.turbo_concurrency}/2/g')
+  t=$(mktemp -d)
+  printf '#!/bin/sh\necho 32\n' >"$t/nproc"
+  # Fails when its task list is exactly $STUB_FAIL.
+  printf '#!/bin/sh\nshift 3\necho "$CI_SLOT_VCPUS $*" | sed "s/ --cont.*--conc/ --conc/" >>"$STUB_LOG"\ncase "$* " in "${STUB_FAIL:-none} --"*) exit 1 ;; esac\n' >"$t/npx"
+  chmod +x "$t/nproc" "$t/npx"
+  run_build() { # <tasks> <failing list> -> the calls, `/`-joined, and the exit code
+    : >"$t/log"
+    PATH="$t:$PATH" CI_SLOT_VCPUS=16 STUB_LOG="$t/log" WARM_TASKS="$1" STUB_FAIL="$2" bash -c "$text" 2>/dev/null
+    printf 'rc=%s %s' "$?" "$(paste -sd/ "$t/log")"
+  }
+  got=$(run_build "build typecheck lint" "")
+  [ "$got" = "rc=0 8 build --concurrency=4/16 build typecheck lint --concurrency=2" ] || rc=1
+  got=$(run_build "build typecheck lint" build)
+  [ "$got" = "rc=0 8 build --concurrency=4/16 build typecheck lint --concurrency=2" ] || rc=1
+  got=$(run_build "build typecheck lint" "build typecheck lint")
+  [ "${got%% *}" = "rc=1" ] || rc=1
+  got=$(run_build "typecheck lint" "")
+  [ "$got" = "rc=0 16 typecheck lint --concurrency=2" ] || rc=1
+  rm -rf "$t"
+  return "$rc"
+}
+if builds_first "$MAIN"; then ok; else
+  bad "the default build no longer runs \`build\` first and then every task at turbo_concurrency — a pull request's builds wait behind every lint of the warm (#1954)"
+fi
+mutate "the build-first pass dropped" "$MAIN" 's@^    local\.build_first,$@@' builds_first
+mutate "a failed build-first pass fails the warm" "$MAIN" \
+  "s@ || echo '\[warm\] a build failed in the build-first pass[^']*' >&2 ;; esac;@ || exit 1 ;; esac;@" builds_first
+mutate "the build-first pass sized without the bound" "$MAIN" 's@min(4, 2 \* local@max(4, 2 * local@' builds_first
 
 printf 'cache-warmer selftest: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
