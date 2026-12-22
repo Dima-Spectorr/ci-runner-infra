@@ -122,7 +122,14 @@ of `--base` and `HEAD`, or a list), prints one JSON document:
 3. **A file no adapter can place widens, never vanishes.** A fixture or
    template is attached to every source file that names its basename; one that
    nothing names selects its whole package; one outside any package is listed
-   in `unmapped` and left to T2.
+   in `unmapped` and left to T2. A document (`.md`) is attached only to code
+   that can read it (selector 1.10.0): a mention in a comment, a link or a
+   message, or of another document with the same file name, is dropped. A bare
+   name such as `README.md` counts when a file joined to it by imports reads
+   files and supplies the folder. Code that lists the document's folder for
+   `.md` files is attached without a mention. A mention that cannot be shown
+   to be one of these stays a reader, and so does any file that cannot be read
+   as code. Other file types keep the plain rule.
 4. **T1 never runs a package whole (#1904).** Whatever widens a package to
    "whole" (an unresolved migration statement, a file nothing reads), T1 runs
    only the files selected in it by name — the migration and security tests,
