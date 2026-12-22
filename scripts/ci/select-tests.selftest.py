@@ -1426,6 +1426,265 @@ def feed_cases(root):
               status(rec).get("status") == "wide" and why in status(rec).get("reason", ""), dict(rec, reason=str(status(rec))))
 
 
+# Another file's entry list taken in by the hub (selector 1.8.0): `STAGES` is
+# written `gate([...])`, reshaped by `toAction`, and registered by a loop.
+LISTED_REGISTRY = """import { STAGES, StageError } from './stages';
+import { audit } from './audit';
+
+interface Action { id: string }
+
+const LIST: readonly Action[] = [
+  { id: 'doc.ping', handler: async () => 'pong' },
+];
+
+function toAction(decl: Stage): Action {
+  const { handler, ...rest } = decl;
+  return {
+    ...rest,
+    ...(decl.reach !== undefined ? { reach: decl.reach } : {}),
+    handler: async (ctx) => {
+      try {
+        return await handler({ ...ctx, caller: { id: ctx.org } });
+      } catch (err) {
+        if (err instanceof StageError) {
+          return null;
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+const STAGE_ACTIONS: readonly Action[] = STAGES.map(toAction);
+
+const REGISTRY = makeRegistry();
+for (const area of [{ area: 'doc', actions: LIST }, { area: 'stage', actions: STAGE_ACTIONS }]) {
+  REGISTRY.register(area);
+}
+const ALL = REGISTRY.list();
+
+export const SCOPES = new Map(ALL.map((a) => [a.id, a.scope]));
+
+export function offered(caller: string) {
+  const out = [];
+  for (const a of REGISTRY.list()) {
+    out.push(a);
+  }
+  return out;
+}
+
+export function dispatch(id: string) {
+  audit(id);
+  return REGISTRY.get(id);
+}
+"""
+LISTED_STAGES = """import { load } from './load';
+
+export class StageError extends Error {}
+
+function gate(decls: readonly Stage[]): readonly Stage[] {
+  return decls.map((decl) => ({
+    ...decl,
+    handler: (ctx: Ctx) => decl.handler(ctx),
+  }));
+}
+
+export const STAGES: readonly Stage[] = gate([
+  { id: 'stage.start', scope: 'w', handler: async () => load() },
+  {
+    id: 'stage.stop',
+    handler: async () => null,
+  },
+]);
+"""
+LISTED_HELP = "'Load a file with stage.start; then stop it.'"
+LISTED = {
+    A + "registry.ts": LISTED_REGISTRY,
+    A + "stages.ts": LISTED_STAGES,
+    A + "load.ts": "export const load = () => 1;\n",
+    A + "audit.ts": "export const audit = (s: string) => s;\n",
+    A + "server.ts": "import { dispatch } from './registry';\n// `stage.start` is one of them.\nexport const server = { dispatch };\nexport const HELP = " + LISTED_HELP + ";\n",
+    A + "wiring.ts": "import { offered } from './registry';\nexport const wiring = { offered };\n",
+    A + "scope-page.ts": "import { SCOPES } from './registry';\nexport const page = () => [...SCOPES];\n",
+    A + "caller.ts": "import { server } from './server';\nexport const startIt = () => call(server, `/orgs/1/platform-actions/stage.start`);\n",
+    A + "l-start.test.ts": "import { server } from './server';\ntest('s', () => call(server, 'stage.start'));\n",
+    A + "l-stop.test.ts": "import { server } from './server';\ntest('t', () => call(server, 'stage.stop'));\n",
+    A + "l-caller.test.ts": "import { startIt } from './caller';\ntest('c', () => startIt());\n",
+    A + "l-scopes.test.ts": "import { SCOPES } from './registry';\ntest('m', () => SCOPES.size);\n",
+    A + "l-page.test.ts": "import { page } from './scope-page';\ntest('p', () => page());\n",
+    A + "l-offered.test.ts": "import { offered } from './registry';\ntest('o', () => offered('x').length);\n",
+    A + "l-ping.test.ts": "import { server } from './server';\ntest('g', () => call(server, 'doc.ping'));\n",
+    A + "l-wiring.test.ts": "import { wiring } from './wiring';\ntest('w', () => wiring);\n",
+}
+
+
+def listed_cases(root):
+    T = lambda *names: [A + "l-%s.test.ts" % n for n in names]
+    fed, others = T("start", "stop", "caller", "scopes", "page", "offered"), T("ping", "wiring")
+    own = [A + "registry.test.ts", A + "actions.invariants.test.ts"]
+    reg, stg, srv = A + "registry.ts", A + "stages.ts", A + "server.ts"
+
+    def listed(changed, path=None, old=None, new=None):
+        mods = dict(LISTED)
+        if path:
+            assert old in mods[path], "the fixture has no %r" % old
+            mods[path] = mods[path].replace(old, new)
+        git(root, "checkout", "-q", "-B", "listed-base", "base")
+        write(root, mods)
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "listed fixture")
+        rec = select(root, [A + changed], config=os.path.join(root, "hub-config.yml"), closure=True)
+        return rec, next((h for h in rec["impact"].get("entryHubs", []) if h["file"] == reg), {})
+
+    rec, hub = listed("load.ts")
+    expect("imported list: a change behind it selects the tests of its entries and of the whole list, and no other",
+           rec, "targets", must=own + fed, must_not=others)
+    check("imported list: the record names every entry of the list", hub.get("names") == ["stage.start", "stage.stop"], rec)
+    for why, path, old, new in (
+            ("a function that takes the id by name", reg, "    ...rest,\n", "    id: decl.id,\n"),
+            ("an arrow in place", reg, "STAGES.map(toAction)", "STAGES.map((s) => ({ id: s.id, handler: s.handler }))")):
+        rec, _ = listed("load.ts", path, old, new)
+        expect("imported list: %s narrows too" % why, rec, "targets", must=own + fed, must_not=others)
+
+    # A sentence about an entry is no call; the id as a value is.
+    for text in ("'stage.start'", "'run doc now --id stage.start'", "'{ \"id\" : \"stage.start\" }'",
+                 "`the action ${kind}stage.start for me`", "'one two\\n stage.start'"):
+        rec, _ = listed("load.ts", srv, LISTED_HELP, text)
+        expect("imported list: a file holding %s counts as a caller" % text, rec, "targets", must=own + fed + T("ping"))
+
+    # Whatever is not proven to hand every id on is walked through.
+    outside, body = "used outside every entry", "    ...decl,\n"
+    ret = "  return {\n    ...rest,\n"
+    for why, changed, path, old, new in (
+            ("is itself changed", "stages.ts", None, None, None),
+            (outside, "audit.ts", None, None, None),
+            (outside, "load.ts", stg, "id: 'stage.stop'", "id: makeId('stop')"),
+            (outside, "load.ts", stg, "  {\n    id: 'stage.stop'", "  ...more,\n  {\n    id: 'stage.stop'"),
+            (outside, "load.ts", stg, "]);\n", "].filter(on));\n"),
+            (outside, "load.ts", stg, "]);\n", "], 'x.');\n"),
+            (outside, "load.ts", stg, "]);\n", "]).filter(on);\n"),
+            (outside, "load.ts", stg, body, body + "    id: 'x.' + decl.id,\n"),
+            (outside, "load.ts", stg, body, body + "    ...rename(decl),\n"),
+            (outside, "load.ts", stg, body, body + "    [key]: 1,\n"),
+            (outside, "load.ts", stg, body, body + "    get id() { return 'x'; },\n"),
+            (outside, "load.ts", stg, "return decls.map(", "return decls.filter(on).map("),
+            (outside, "load.ts", stg, "function gate(", "import { gate } from './gate';\nfunction other("),
+            (outside, "load.ts", reg, ret, ret + "    id: `x.${decl.id}`,\n"),
+            (outside, "load.ts", reg, ret, ret + "    ...(decl.old ? { id: decl.old } : {}),\n"),
+            (outside, "load.ts", reg, "{ handler, ...rest }", "{ handler, id, ...rest }"),
+            (outside, "load.ts", reg, ret, "  if (decl.off) {\n    return OFF;\n  }\n" + ret),
+            (outside, "load.ts", reg, ret, "  decl.id = next();\n" + ret),
+            (outside, "load.ts", reg, ret, "  decl = other(decl);\n" + ret),
+            (outside, "load.ts", reg, "STAGES.map(toAction)", "STAGES.map(toAction).filter(on)"),
+            (outside, "load.ts", reg, "STAGES.map(toAction)", "STAGES.map(shared)"),
+            (outside, "load.ts", reg, "const STAGE_ACTIONS", "export const STAGE_ACTIONS"),
+            (outside, "load.ts", reg, "const REGISTRY =", "if (STAGES.length > 3) {\n  start();\n}\nconst REGISTRY ="),
+            (outside, "load.ts", reg, "const REGISTRY =", "export const first = () => STAGES[0];\nconst REGISTRY =")):
+        rec, hub = listed(changed, path, old, new)
+        what = "%s: %s" % (changed, (new or "").strip().replace("\n", " "))
+        expect("imported list: walks through the hub (%s)" % what, rec, "targets", must=own + fed + others)
+        check("imported list: the record says why (%s)" % what,
+              hub.get("status") == "wide" and why in hub.get("reason", ""), dict(rec, reason=str(hub)))
+
+
+# Where the whole list is served (selector 1.9.0): the hub hands it to another
+# package file's registration, through an index, inside an options object.
+SERVED = dict(LISTED, **{
+    A + "registry.ts": LISTED_REGISTRY.replace(
+        "import { audit } from './audit';\n", "import { audit } from './audit';\nimport { registerRoutes } from './routes';\n")
+    + "\nexport function register(app: App) {\n  registerRoutes<Action>(app, {\n    actions: ALL,\n"
+      "    allowed: (id) => ALL.some((a) => a.id === id),\n  });\n}\n",
+    A + "routes/index.ts": "export { type Hooks, registerCore as registerRoutes } from './core';\n",
+    A + "routes/core.ts": "export interface Hooks { actions: readonly unknown[] }\n"
+                          "export function registerCore<T>(app: App, hooks: Hooks): void {\n"
+                          "  const known = new Map(hooks.actions.map((a) => [a.id, a]));\n"
+                          "  app.get<{ Params: P }>('/orgs/:orgId/actions', async () => hooks.actions);\n"
+                          "  app.post('/orgs/:orgId/actions/:actionId', async (req) => known.get(req.params.actionId));\n"
+                          "}\n",
+    A + "test-support/fetch-all.ts": "import { server } from '../server';\n"
+                                     "export const fetchAll = (org: string) => server.inject({ method: 'GET', url: `/orgs/${org}/actions` });\n",
+    A + "client.ts": "import { server } from './server';\nexport const client = () => server.fetch('/orgs/1/actions');\n",
+    A + "l-fetch.test.ts": "import { server } from './server';\ntest('f', () => server.inject({ method: 'GET', url: `/orgs/${ORG}/actions` }));\n",
+    A + "l-query.test.ts": "import { server } from './server';\ntest('q', () => fetch(`${base}/orgs/1/actions?limit=5`));\n",
+    A + "l-helper.test.ts": "import { fetchAll } from './test-support/fetch-all';\ntest('h', () => fetchAll('1'));\n",
+    A + "l-one.test.ts": "import { server } from './server';\ntest('n', () => server.post('/orgs/1/actions/doc.ping'));\n",
+    A + "call-one.ts": "import { server } from './server';\nexport const callOne = (id: string) => server.post(`/orgs/1/actions/${id}`);\n",
+    A + "l-any.test.ts": "import { callOne } from './call-one';\ntest('y', () => callOne('doc.ping'));\n",
+    A + "l-near.test.ts": "import { server } from './server';\ntest('e', () => server.get('/orgs/1/transactions'));\n",
+    A + "table.ts": "import { server } from './server';\n// GET /orgs/1/actions lists them.\n"
+                    "export const table = { 'actions': 'read', server };\n",
+    A + "l-table.test.ts": "import { table } from './table';\ntest('b', () => table);\n",
+    A + "l-client.test.ts": "import { client } from './client';\ntest('k', () => client());\n",
+})
+
+
+def served_cases(root):
+    T = lambda *names: [A + "l-%s.test.ts" % n for n in names]
+    fetch, others = T("fetch", "query", "helper", "client"), T("one", "any", "near", "table", "ping", "wiring")
+    own = [A + "registry.test.ts", A + "actions.invariants.test.ts"]
+    reg, core = A + "registry.ts", A + "routes/core.ts"
+
+    def served(changed, path=None, old=None, new=None):
+        mods = dict(SERVED)
+        if path:
+            assert old in mods[path], "the fixture has no %r" % old
+            mods[path] = mods[path].replace(old, new)
+        git(root, "checkout", "-q", "-B", "served-base", "base")
+        write(root, mods)
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "served fixture")
+        args = dict(config=os.path.join(root, "hub-config.yml"), closure=True)
+        rec = select(root, [A + changed], **args)
+        return rec, next((h for h in rec["impact"].get("entryHubs", []) if h["file"] == reg), {})
+
+    rec, _ = served("load.ts")
+    expect("whole list: a change behind an imported list selects the tests that fetch the list, not one calling "
+           "an unrelated action", rec, "targets", must=own + fetch + T("start", "stop", "scopes"), must_not=others)
+
+    # An entry of the hub's own list is one action: its tests and the fetches.
+    ping = "handler: async () => 'pong'"
+    imp = "import { audit } from './audit';\n"
+    one = SERVED[reg].replace(ping, "handler: async () => pong()").replace(imp, imp + "import { pong } from './pong';\n")
+    SERVED[A + "pong.ts"] = "export const pong = () => 'pong';\n"
+    rec, _ = served("pong.ts", reg, SERVED[reg], one)
+    expect("whole list: a change behind one entry selects the tests that fetch or name the list", rec, "targets",
+           must=own + fetch + T("ping", "one", "any", "scopes", "offered"), must_not=T("start", "stop", "near", "wiring"))
+
+    get = "app.get<{ Params: P }>('/orgs/:orgId/actions', async () => hooks.actions);"
+    for why, new in (
+            ("a constant of the same file", "app.get(PATH, async () => hooks.actions);\n}\nconst PATH = '/orgs/:orgId/actions';\nfunction rest() {"),
+            ("an options object", "app.route({ method: 'GET', url: '/orgs/:orgId/actions', handler: () => hooks.actions });"),
+            ("a further local function", "mount(app, hooks);\n}\nfunction mount(app, hooks) {\n  " + get)):
+        rec, _ = served("load.ts", core, get, new)
+        expect("whole list: an address written as %s is read" % why, rec, "targets",
+               must=own + fetch, must_not=T("ping", "wiring", "near"))
+    rec, _ = served("load.ts", reg, "  registerRoutes<Action>(app, {\n    actions: ALL,\n",
+                    "  app.get('/orgs/:orgId/actions', async () => ALL);\n  registerRoutes<Action>(app, {\n")
+    expect("whole list: a registration in the hub itself is read", rec, "targets", must=own + fetch, must_not=T("ping", "wiring"))
+
+    for why, path, old, new in (
+            ("shows no path", core, "'/orgs/:orgId/actions', async () =>", "`${PREFIX}/actions`, async () =>"),
+            ("shows no path", core, "'/orgs/:orgId/actions', async () =>", "pathOf('actions'), async () =>"),
+            ("shows no path", core, get, "app.route({ method, url: PREFIX + '/actions', handler: () => hooks.actions });"),
+            ("takes no literal options", core, get, "app.route(optionsOf(hooks));"),
+            ("no fixed segment", core, "'/orgs/:orgId/actions', async () =>", "'/:any', async () =>"),
+            ("no GET registration is found", core, get, "app.expose(hooks.actions);"),
+            ("is not found", reg, "from './routes'", "from 'some-router'"),
+            ("line break inside a string", core, get, get + "\n  const broken = 'x;\n")):
+        rec, hub = served("load.ts", path, old, new)
+        what = "%s: %s" % (why, new[:44].replace("\n", " "))
+        expect("whole list: an unreadable address walks through the hub (%s)" % what, rec, "targets",
+               must=own + fetch + T("one", "any", "near", "table", "ping", "start"))
+        check("whole list: the record and the reason say why (%s)" % what,
+              hub.get("status") == "wide" and why in hub.get("reason", "") and why in rec["reason"], rec)
+    p = subprocess.run([sys.executable, SELECTOR, "--root", root, "--changed-files", "-", "--lane-decision", LANE,
+                        "--closure", "--config", os.path.join(root, "hub-config.yml")],
+                       input=A + "load.ts\n", capture_output=True, text=True, check=False)
+    check("whole list: a walked-through hub is a warning on stderr, and stdout stays the record",
+          p.stderr.startswith("::warning title=test selection::entry hub " + reg) and p.stderr.count("\n") == 1
+          and why in p.stderr and json.loads(p.stdout)["verdict"] == "targets", {"stderr": p.stderr})
+
+
 def hub_cases(root):
     git(root, "tag", "base")
     named = [A + "read-object.test.ts", A + "ddm.test.ts", A + "actions.invariants.test.ts", A + "registry.test.ts"]
@@ -1566,6 +1825,8 @@ def hub_cases(root):
           hubs.get(A + "server.ts", {}).get("status") == "wide", rec)
 
     feed_cases(root)
+    listed_cases(root)
+    served_cases(root)
 
     for bad in ("entryHubs:\n  - glob: x.ts\n    kind: yaml-keys\n",
                 "entryHubs:\n  - kind: ts-entries\n",

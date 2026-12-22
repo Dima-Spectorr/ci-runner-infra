@@ -229,9 +229,30 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   namespace, side-effect, dynamic, type-only or re-exported one, is used in an
   exported declaration or a top-level statement, or feeds no entry; when a fed
   entry shows no literal `id`/`action`/`actionId`/`route`; when more than 100
-  are fed; and when the file does not parse. **Not seen:** a test that builds
-  the id at run time (`'doc.' + verb`) or loops over the whole action list;
-  the second kind belongs in `invariantTests`.
+  are fed; and when the file does not parse.
+  **Another file's entry list counts as entries of the hub** (selector 1.8.0)
+  when the hub takes it in as `const X = LIST.map(f)`, every element of LIST
+  shows its id, and `f` - and a function LIST is wrapped in - is proven to hand
+  each id on. A change behind LIST feeds all its ids, and also selects what
+  reads the whole list: the tests behind a hub export computed from it (a scope
+  table, the list of ids) and the tests naming a hub function that loops over
+  it. A change to LIST's own file is walked through, because it can add, drop or
+  re-scope an entry. In a file that is no test, an id counts only in code: a
+  comment or a sentence about an action calls nothing.
+  **A test that fetches the whole list always runs** (selector 1.9.0) when a
+  change feeds any entry. The address is read, not configured: the list is
+  followed from the hub into the function it is handed to, and that function's
+  `x.get('/path', ...)` or `x.route({ method: 'GET', url })` names it. A test
+  behind the hub that holds the address whole - not `<address>/<one id>` - is
+  selected, and so is one that loads code behind the hub, or a test helper, that
+  asks for it. When the address
+  cannot be read (built at run time, a function that is not found, no GET in
+  any function taking the list) the hub is walked through, and every
+  walked-through hub is a `::warning` on the selector's stderr as well as in
+  `reason`. A test naming a hub export computed from the list runs too.
+  **Not seen:** a test that builds the id at run time (`'doc.' + verb`), or that
+  reaches the list only through an exported hub function that does not loop with
+  `for ... of`; those belong in `invariantTests`.
   `kind: harness` declares a file with no entries to read - a test route
   server, a server bootstrap - only to stop the walk there; its own change is
   always the import walk. **It has no entries to follow, so tests behind it
