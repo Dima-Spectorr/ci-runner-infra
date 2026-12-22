@@ -72,6 +72,12 @@ Set it so each task gets the memory it gets on a runner slot: IntegrateIT's
 admin-api lint ran out of worker heap on `E2_HIGHCPU_32` beside nine other
 tasks, on every warm from 2026-11-26, and passes on a 16 GB slot running 4.
 
+When the list has a `build` task, it runs **first and alone**, at twice
+`turbo_concurrency` (up to 4, never below `turbo_concurrency`), and then the
+whole list runs at `turbo_concurrency` and replays those builds. A build that
+fails in the first pass, for example killed for memory, is run again by the
+second, and only the second decides whether the build failed (#1954).
+
 `prepare_command` and `build_command` are still there, and the honest advice is
 not to use them. A command written here is a claim in a Terraform root about a
 repository that can change package managers without telling it, and a stale
@@ -257,8 +263,13 @@ publisher does: `action-archives/` whenever the checkout has a `.github`
 directory, and `git-seed/` once it has **unshallowed** the checkout (Cloud
 Build fetches the source at depth 1; a seed needs full history, #1876). The
 unshallow fetches `https://github.com/<owner>/<repo>.git` with no credential
-prompt and a 900 s bound. A private repository needs a credential the build may
-not hold; then the snapshot ships without `git-seed/` and the log says so.
+prompt and a 900 s bound. A private repository needs a credential the build does
+not hold, so for one the `carry-seed` step first takes the seed out of the pool's
+current snapshot and the new snapshot ships that one (#1954), unless another
+publisher replaced it meanwhile: then the pointer stays and the warm ends green. A carried seed is
+never refreshed, and a host refuses one older than 14 days: keep a publisher with
+a full checkout running for a private repository. With no seed to carry, the
+snapshot ships without `git-seed/` and the log says so.
 
 Before it the warmer shipped neither, and every warm replaced a pool's
 seeded snapshot with an unseeded one. Measured 2026-12-21 on one pool: every
@@ -268,8 +279,9 @@ repository and every action through the estate egress path.
 `publish-cache-snapshot.sh` now records the layers a snapshot carries
 (`ci-cache-layers` object metadata) and **refuses to move the pointer from a
 snapshot that carries a layer to one that does not** (`layers: refusing to
-replace …`). So a warmer that cannot unshallow never takes the seed away; its
-build goes red instead, while a pool that never had a seed publishes as before.
+replace …`). So a warmer that can neither build nor carry a seed never takes one
+away; its build goes red instead, while a pool that never had one publishes as
+before.
 There is no setting that waives it: to stop shipping a layer on purpose, delete
 `cache/<pool>/current` once. The fleet alert `CI runners / git seed or action
 archives gone from a pool that had them` covers the host side.
@@ -317,7 +329,8 @@ For a repository already publishing snapshots by workflow:
    moved and `turbo/<owner>/<repo>/` filled. If the workflow shipped a git seed
    or action archives, also confirm the warm's log says `layers carried:
    git-seed action-archives` — otherwise the layer ratchet refuses its publish,
-   and deleting the workflow leaves the pool with a seed that only ages.
+   and deleting the workflow leaves the pool with a seed that only ages. For a
+   private repository the warmer only carries the seed: keep the workflow.
 2. Delete the scheduled workflow from your repository.
 3. Remove the `ci-runner-cache-publisher` module. Its account, its grants and its
    federation binding go with it — that is the point of removing it, and leaving

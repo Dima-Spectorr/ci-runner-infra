@@ -117,6 +117,9 @@
 #                     so a host's slots fetch only the commits made since (#1859).
 #                     A shallow or partial checkout is REFUSED: a shallow store
 #                     lent as an alternate broke every depth-1 checkout (#1876).
+#                     Or a directory holding a published snapshot's own `seed.ref`
+#                     and `seed.pack`, shipped again after the same checks (#1954).
+#                     CACHE_CARRIED_FROM_FILE then names it: see superseded_carry.
 #                     Staged BEFORE the prepare command runs. A host trusts none of
 #                     it: it re-derives every object id and walks the whole history.
 #                     See docs/publishing-a-cache-snapshot.md.
@@ -517,8 +520,23 @@ archive_is_flat() { # <archive>
 # regenerated from the pack's content, a walk of the whole history with no
 # `shallow` file — so a seed every host would refuse fails this run instead of
 # silently costing every boot.
-stage_git_seed() { # <checkout> <dest>
-  local repo="$1" dest="$2" sha check
+#
+# <checkout> may instead be a CARRIED SEED: a directory holding `seed.ref` and
+# `seed.pack` as a published snapshot ships them, for a publisher whose checkout
+# cannot be full history (#1954). Its pack is copied rather than rebuilt, then
+# verified exactly like a fresh one.
+stage_git_seed() { # <checkout | carried seed> <dest>
+  local repo="$1" dest="$2" sha
+  if [ ! -e "$repo/.git" ] && [ -f "$repo/seed.pack" ] && [ ! -L "$repo/seed.pack" ] \
+     && [ -f "$repo/seed.ref" ] && [ ! -L "$repo/seed.ref" ]; then
+    sha=$(head -c 41 "$repo/seed.ref")
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "the carried git seed names no 40-hex commit id"
+    mkdir -p "$dest"
+    printf '%s\n' "$sha" >"$dest/seed.ref"
+    cp -- "$repo/seed.pack" "$dest/seed.pack" || die "the carried git seed could not be copied"
+    verify_git_seed "$sha" "$dest"
+    return 0
+  fi
   sha=$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}') \
     || die "CACHE_GIT_SEED_REPO is not a git checkout with a commit at HEAD: $(safe_path "$repo")"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
@@ -531,6 +549,11 @@ stage_git_seed() { # <checkout> <dest>
   printf '%s\n' "$sha" >"$dest/seed.ref"
   printf '%s\n' "$sha" | GIT_NO_LAZY_FETCH=1 git -C "$repo" pack-objects --revs -q --stdout >"$dest/seed.pack" \
     || die "the git seed could not be packed from $(safe_path "$repo")"
+  verify_git_seed "$sha" "$dest"
+}
+
+verify_git_seed() { # <commit> <staged seed dir>
+  local sha="$1" dest="$2" check
   check=$(mktemp -d "$ARCHIVE_DIR/seedcheck.XXXXXX") || die "the git seed could not be checked"
   if ! { git init -q --bare --template= "$check/r" \
          && git -C "$check/r" index-pack --stdin <"$dest/seed.pack" >/dev/null \
@@ -751,6 +774,20 @@ layer_ratchet() {
   [ -z "$lost" ] \
     || die "layers: refusing to replace $prev, which carries $lost, with a snapshot that carries '$mine'. Every host would boot without it and fetch through the network path it exists to keep jobs off (#1930). Set CACHE_GIT_SEED_REPO / CACHE_ACTION_ARCHIVES_REPO on this publisher's build phase (a git seed needs a full-history checkout), or read above why the layer came out empty. To stop shipping a layer on purpose, delete gs://${CACHE_BUCKET}/cache/${CACHE_POOL}/current once. Nothing was swapped."
   log "layers: this snapshot carries '$mine'; the one it replaces carried '$theirs'"
+}
+
+# superseded_carry <pointer generation>
+# True when this snapshot ships a seed carried out of a snapshot the pointer no
+# longer names: swapping would put the older seed back over a newer one (#1954).
+# No pointer, or an unreadable one, is left to the ratchet and the swap.
+superseded_carry() {
+  local from now
+  [ "$1" != 0 ] && [ -f "${CACHE_CARRIED_FROM_FILE:-}" ] || return 1
+  from=$(head -c 200 "$CACHE_CARRIED_FROM_FILE" | tr -d '\r\n')
+  now=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?alt=media&ifGenerationMatch=$1" \
+    | tr -d '\r\n') || return 1
+  case "$now" in '' | *[!A-Za-z0-9._-]* | "$from" ) return 1 ;; esac
+  log "git seed: $now was published after this run took its seed from an older snapshot — leaving the pointer on $now; the next run carries that seed"
 }
 
 # The archive is deliberately NOT created here. Creating it before the prepare
@@ -1109,6 +1146,7 @@ HDRS=$(mktemp "$ARCHIVE_DIR/hdr.XXXXXX") || die "the response headers could not 
 # than writing a write-once object every run. The swap below asks again, against
 # the generation it is conditioned on — a publish that lands in between is what
 # that second ask is for.
+superseded_carry "$(pointer_generation)" && exit 0
 layer_ratchet "$(pointer_generation)" "$SNAP_LAYERS"
 
 log "uploading gs://${CACHE_BUCKET}/${PREFIX}/${SNAP}"
@@ -1238,6 +1276,7 @@ done
 # an unanchored match would put the wrong number in a precondition — which the
 # service answers with a refusal that reads like a lost race.
 gen=$(pointer_generation)
+superseded_carry "$gen" && exit 0
 layer_ratchet "$gen" "$SNAP_LAYERS"
 
 # mktemp: the pointer's body is the one file in this directory whose CONTENT is

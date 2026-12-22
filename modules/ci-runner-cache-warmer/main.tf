@@ -203,7 +203,10 @@ locals {
 
   publish_gz = base64gzip(file("${path.module}/../../scripts/ci/publish-cache-snapshot.sh"))
   scan_gz    = base64gzip(file("${path.module}/../../scripts/ci/scan-cache-credentials.sh"))
-  turbo_gz   = base64gzip(file("${path.module}/scripts/warm-turbo.sh"))
+  # Without its comment lines, which are most of it: the config had 2.8 KB left
+  # under the precondition's budget (#1954). The digest is of this same text.
+  turbo_text = replace(file("${path.module}/scripts/warm-turbo.sh"), "/(?m)^[ \\t]*#( .*)?\\n/", "")
+  turbo_gz   = base64gzip(local.turbo_text)
   derive_gz  = base64gzip(file("${path.module}/scripts/derive-turbo-tasks.cjs"))
   # THE HOST POOL'S OWN READ-ONLY CACHE SERVER, NOT A COPY OF IT. The build step
   # reads the store through the exact code a pull request reads it through, so
@@ -275,7 +278,7 @@ locals {
   # that file.
   publish_sha = filesha256("${path.module}/../../scripts/ci/publish-cache-snapshot.sh")
   scan_sha    = filesha256("${path.module}/../../scripts/ci/scan-cache-credentials.sh")
-  turbo_sha   = filesha256("${path.module}/scripts/warm-turbo.sh")
+  turbo_sha   = sha256(local.turbo_text)
   derive_sha  = filesha256("${path.module}/scripts/derive-turbo-tasks.cjs")
   server_sha  = filesha256("${path.module}/../ci-runner-host-pool/scripts/turbo-cache-server.py")
 
@@ -627,11 +630,11 @@ locals {
   # FULL history, and Cloud Build fetches the source at depth 1, so the checkout
   # is unshallowed first. Whether that can succeed depends on the repository: a
   # private one needs a credential this build may not hold. When it cannot, the
-  # snapshot ships without a seed and publish-cache-snapshot.sh's layer ratchet
-  # refuses to let it replace a snapshot that has one — the build goes red and
-  # the pool keeps its seed — while a pool that never had a seed publishes as
-  # before. A seed is never staged from a shallow store: the publisher and the
-  # host both refuse one (#1876).
+  # snapshot carries the seed of the pool's CURRENT snapshot (`carry-seed`,
+  # #1954). With none to carry it ships without one, and
+  # publish-cache-snapshot.sh's layer ratchet still refuses to let that replace a
+  # snapshot that has one. A seed is never staged from a shallow store: the
+  # publisher and the host both refuse one (#1876).
   #
   # The fetch has no credential prompt to hang on and a time bound of its own.
   warm_layers = join("", [
@@ -640,13 +643,59 @@ locals {
     "  if [ \"$(git rev-parse --is-shallow-repository)\" = true ]; then\n",
     "    echo '[warm] git seed: unshallowing the checkout (Cloud Build fetched it at depth 1)'\n",
     "    GIT_TERMINAL_PROMPT=0 timeout 900 git fetch --quiet --no-tags --unshallow 'https://github.com/${var.github_owner}/${var.github_repo}.git' 'refs/heads/${var.branch}' \\\n",
-    "      || echo '[warm] git seed: the checkout could not be unshallowed (a private repository needs a credential this build does not hold?) - this snapshot ships no git-seed/' >&2\n",
+    "      || echo '[warm] git seed: the checkout could not be unshallowed (a private repository needs a credential this build does not hold?)' >&2\n",
     "  fi\n",
-    "  if [ \"$(git rev-parse --is-shallow-repository)\" = false ]; then CACHE_GIT_SEED_REPO=\"$PWD\"; export CACHE_GIT_SEED_REPO; fi\n",
+    "  if [ \"$(git rev-parse --is-shallow-repository)\" = false ]; then CACHE_GIT_SEED_REPO=\"$PWD\"; export CACHE_GIT_SEED_REPO\n",
+    "  elif [ -f '${local.carried_dir}/git-seed/seed.pack' ]; then CACHE_GIT_SEED_REPO='${local.carried_dir}/git-seed'; export CACHE_GIT_SEED_REPO; echo '[warm] git seed: carrying the one the current snapshot ships'\n",
+    "  else echo '[warm] git seed: none to carry either - this snapshot ships no git-seed/' >&2; fi\n",
     "else\n",
     "  echo '[warm] git seed: no git, or the source is not a git checkout - this snapshot ships no git-seed/' >&2\n",
     "fi\n",
   ])
+  # THE SEED OF THE CURRENT SNAPSHOT, FETCHED FOR A REPOSITORY THIS BUILD CANNOT
+  # UNSHALLOW (#1954). Without it, every warm of a private repository after its
+  # workflow published a seed ended red at publish-snapshot (IntegrateIT builds
+  # 1837310d and 92364db5, 2026-12-22): the ratchet refused the seedless
+  # snapshot, and the commit was never marked warmed. An older seed is still a
+  # whole one; a checkout fetches only what came after it. This never refreshes
+  # the seed: a publisher with a full checkout does.
+  #
+  # Its own step, in the gcloud image and before any repository code, because it
+  # needs the token and `dependencies` runs the install. It reads this pool's
+  # prefix, which the account already may, and every failure exits 0: the
+  # ratchet is what decides. Download and unpacked stream are each cut at
+  # `snapshot_max_bytes` (4 GiB; measured: 0.64 and 1.51 GB, 0.36 GB of it seed).
+  carried_dir  = "${local.staged_dir}/carried"
+  carry_script = <<-EOT
+    #!/bin/bash
+    set -uo pipefail
+    rm -rf '${local.carried_dir}'
+    ${local.skip_guard}
+    if GIT_TERMINAL_PROMPT=0 timeout 60 git ls-remote --exit-code 'https://github.com/${var.github_owner}/${var.github_repo}.git' 'refs/heads/${var.branch}' >/dev/null 2>&1; then
+      echo '[warm] git seed: the repository reads without a credential; the next step builds a fresh seed'
+      exit 0
+    fi
+    token=$(gcloud auth print-access-token 2>/dev/null) || token=""
+    api='https://storage.googleapis.com/storage/v1/b/${var.cache_bucket}/o/${replace(local.cache_prefix, "/", "%2F")}'
+    fetch() {
+      curl -sS --fail --proto '=https' --connect-timeout 10 --max-time 300 --max-filesize ${var.snapshot_max_bytes} \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$api$1?alt=media"
+    }
+    snap=$(fetch current | head -c 200 | tr -d '\r\n') || snap=""
+    case "$snap" in
+      '' | *[!A-Za-z0-9._-]*) echo '[warm] git seed: no current snapshot could be read; nothing to carry' >&2; exit 0 ;;
+    esac
+    mkdir -p '${local.carried_dir}'
+    if fetch "$snap" | gzip -dc | head -c ${var.snapshot_max_bytes} | tar -xf - --no-same-owner -C '${local.carried_dir}' --wildcards '*git-seed/seed.ref' '*git-seed/seed.pack'; then
+      printf '%s\n' "$snap" >'${local.carried_dir}/from'
+      echo "[warm] git seed: took the one $snap ships"
+    else
+      rm -rf '${local.carried_dir}'
+      echo "[warm] git seed: $snap ships none, or could not be read; nothing to carry" >&2
+    fi
+    exit 0
+  EOT
+
   # The publish wrapper itself, with the layers inserted before its exec — one
   # wrapper, so its digest checks, getcap and allowlist cannot drift between the
   # two steps that run the publisher.
@@ -885,8 +934,27 @@ locals {
     "WARM_TASKS=$(node ${local.staged_dir}/derive-turbo-tasks.cjs turbo.json ${join(" ", [for g in var.turbo_tasks_exclude : "'${g}'"])}) || { echo '[warm] no turbo task could be derived (reason above); failing the build so the warmer alert fires' >&2; exit 1; }\n",
   ]) : ""
 
+  # `build` RUNS FIRST, ON ITS OWN, THEN THE WHOLE LIST (#1954). In one run at
+  # `turbo_concurrency` turbo mixes the kinds, so the last `build` started 38-49
+  # minutes in (IntegrateIT, 7 warms of 2026-12-21/22) while every pull-request
+  # job waits on builds first. A repository sizes that number for its heaviest
+  # lint or typecheck; the first pass runs neither.
+  #
+  # MEMORY: twice `turbo_concurrency`, up to 4, and never below it. Measured on
+  # E2_HIGHCPU_32 (32 GB) from the MemAvailable that repository's lint passes
+  # log with ONE task beside them: the OS and that task held 2-7 GB in 47 of 55
+  # passes and 14-19 GB in the other 8. One such peak plus three builds of 3 GB
+  # is about 28 GB; at 6 tasks it is about 34 GB. Several builds side by side
+  # were not measured, so a build the kernel kills here is not lost: a failed
+  # task is not cached, and the second pass runs it again at
+  # `turbo_concurrency`. That pass alone decides whether the build failed;
+  # everything the first one finished it replays from the local cache directory.
+  build_first_concurrency = max(local.turbo_concurrency, min(4, 2 * local.turbo_concurrency))
+  build_first             = "case \" ${local.turbo_task_args} \" in *' build '*) CI_SLOT_VCPUS=$(n=$(( $(nproc) / ${local.build_first_concurrency} )); [ \"$n\" -ge 1 ] || n=1; echo \"$n\") npx --no-install turbo run build --continue=dependencies-successful --cache-dir=${local.turbo_cache_dir_arg} --concurrency=${local.build_first_concurrency} || echo '[warm] a build failed in the build-first pass; the next pass runs it again at concurrency ${local.turbo_concurrency}' >&2 ;; esac;"
+
   build_command = coalesce(var.build_command, join(" ", [
     "${local.install_full};",
+    local.build_first,
     "npx --no-install turbo run ${local.turbo_task_args} --continue=dependencies-successful --cache-dir=${local.turbo_cache_dir_arg} --concurrency=${local.turbo_concurrency}",
   ]))
 
@@ -922,6 +990,7 @@ locals {
     length(local.stage_script),
     length(local.claim_script),
     length(local.mark_script),
+    length(local.carry_script),
     length(local.run_dependencies),
     length(local.build_step_script),
     length(local.run_turbo),
@@ -1138,6 +1207,14 @@ resource "google_cloudbuild_trigger" "warm" {
       ]
     }
 
+    # 0c. THE CURRENT SNAPSHOT'S GIT SEED, for a repository this build cannot
+    #     unshallow (see `carry_script`).
+    step {
+      id     = "carry-seed"
+      name   = var.gcloud_image
+      script = local.carry_script
+    }
+
     # 1. DEPENDENCIES, AND THE SNAPSHOT PACKED BUT NOT PUBLISHED.
     #
     #    This is the publishing script's BUILD phase, and running it here rather
@@ -1256,6 +1333,7 @@ resource "google_cloudbuild_trigger" "warm" {
         "CACHE_POOL=${var.pool_name}",
         "CACHE_BUCKET=${var.cache_bucket}",
         "CACHE_MAX_BYTES=${var.snapshot_max_bytes}",
+        "CACHE_CARRIED_FROM_FILE=${local.carried_dir}/from",
       ]
     }
 
