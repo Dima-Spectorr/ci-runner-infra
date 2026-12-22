@@ -1426,6 +1426,167 @@ def feed_cases(root):
               status(rec).get("status") == "wide" and why in status(rec).get("reason", ""), dict(rec, reason=str(status(rec))))
 
 
+# Another file's entry list taken in by the hub (selector 1.8.0): `STAGES` is
+# written `gate([...])`, reshaped by `toAction`, and registered by a loop.
+LISTED_REGISTRY = """import { STAGES, StageError } from './stages';
+import { audit } from './audit';
+
+interface Action { id: string }
+
+const LIST: readonly Action[] = [
+  { id: 'doc.ping', handler: async () => 'pong' },
+];
+
+function toAction(decl: Stage): Action {
+  const { handler, ...rest } = decl;
+  return {
+    ...rest,
+    ...(decl.reach !== undefined ? { reach: decl.reach } : {}),
+    handler: async (ctx) => {
+      try {
+        return await handler({ ...ctx, caller: { id: ctx.org } });
+      } catch (err) {
+        if (err instanceof StageError) {
+          return null;
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+const STAGE_ACTIONS: readonly Action[] = STAGES.map(toAction);
+
+const REGISTRY = makeRegistry();
+for (const area of [{ area: 'doc', actions: LIST }, { area: 'stage', actions: STAGE_ACTIONS }]) {
+  REGISTRY.register(area);
+}
+const ALL = REGISTRY.list();
+
+export const SCOPES = new Map(ALL.map((a) => [a.id, a.scope]));
+
+export function offered(caller: string) {
+  const out = [];
+  for (const a of REGISTRY.list()) {
+    out.push(a);
+  }
+  return out;
+}
+
+export function dispatch(id: string) {
+  audit(id);
+  return REGISTRY.get(id);
+}
+"""
+LISTED_STAGES = """import { load } from './load';
+
+export class StageError extends Error {}
+
+function gate(decls: readonly Stage[]): readonly Stage[] {
+  return decls.map((decl) => ({
+    ...decl,
+    handler: (ctx: Ctx) => decl.handler(ctx),
+  }));
+}
+
+export const STAGES: readonly Stage[] = gate([
+  { id: 'stage.start', scope: 'w', handler: async () => load() },
+  {
+    id: 'stage.stop',
+    handler: async () => null,
+  },
+]);
+"""
+LISTED_HELP = "'Load a file with stage.start; then stop it.'"
+LISTED = {
+    A + "registry.ts": LISTED_REGISTRY,
+    A + "stages.ts": LISTED_STAGES,
+    A + "load.ts": "export const load = () => 1;\n",
+    A + "audit.ts": "export const audit = (s: string) => s;\n",
+    A + "server.ts": "import { dispatch } from './registry';\n// `stage.start` is one of them.\nexport const server = { dispatch };\nexport const HELP = " + LISTED_HELP + ";\n",
+    A + "wiring.ts": "import { offered } from './registry';\nexport const wiring = { offered };\n",
+    A + "scope-page.ts": "import { SCOPES } from './registry';\nexport const page = () => [...SCOPES];\n",
+    A + "caller.ts": "import { server } from './server';\nexport const startIt = () => call(server, `/orgs/1/platform-actions/stage.start`);\n",
+    A + "l-start.test.ts": "import { server } from './server';\ntest('s', () => call(server, 'stage.start'));\n",
+    A + "l-stop.test.ts": "import { server } from './server';\ntest('t', () => call(server, 'stage.stop'));\n",
+    A + "l-caller.test.ts": "import { startIt } from './caller';\ntest('c', () => startIt());\n",
+    A + "l-scopes.test.ts": "import { SCOPES } from './registry';\ntest('m', () => SCOPES.size);\n",
+    A + "l-page.test.ts": "import { page } from './scope-page';\ntest('p', () => page());\n",
+    A + "l-offered.test.ts": "import { offered } from './registry';\ntest('o', () => offered('x').length);\n",
+    A + "l-ping.test.ts": "import { server } from './server';\ntest('g', () => call(server, 'doc.ping'));\n",
+    A + "l-wiring.test.ts": "import { wiring } from './wiring';\ntest('w', () => wiring);\n",
+}
+
+
+def listed_cases(root):
+    T = lambda *names: [A + "l-%s.test.ts" % n for n in names]
+    fed, others = T("start", "stop", "caller", "scopes", "page", "offered"), T("ping", "wiring")
+    own = [A + "registry.test.ts", A + "actions.invariants.test.ts"]
+    reg, stg, srv = A + "registry.ts", A + "stages.ts", A + "server.ts"
+
+    def listed(changed, path=None, old=None, new=None):
+        mods = dict(LISTED)
+        if path:
+            assert old in mods[path], "the fixture has no %r" % old
+            mods[path] = mods[path].replace(old, new)
+        git(root, "checkout", "-q", "-B", "listed-base", "base")
+        write(root, mods)
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "listed fixture")
+        rec = select(root, [A + changed], config=os.path.join(root, "hub-config.yml"), closure=True)
+        return rec, next((h for h in rec["impact"].get("entryHubs", []) if h["file"] == reg), {})
+
+    rec, hub = listed("load.ts")
+    expect("imported list: a change behind it selects the tests of its entries and of the whole list, and no other",
+           rec, "targets", must=own + fed, must_not=others)
+    check("imported list: the record names every entry of the list", hub.get("names") == ["stage.start", "stage.stop"], rec)
+    for why, path, old, new in (
+            ("a function that takes the id by name", reg, "    ...rest,\n", "    id: decl.id,\n"),
+            ("an arrow in place", reg, "STAGES.map(toAction)", "STAGES.map((s) => ({ id: s.id, handler: s.handler }))")):
+        rec, _ = listed("load.ts", path, old, new)
+        expect("imported list: %s narrows too" % why, rec, "targets", must=own + fed, must_not=others)
+
+    # A sentence about an entry is no call; the id as a value is.
+    for text in ("'stage.start'", "'run doc now --id stage.start'", "'{ \"id\" : \"stage.start\" }'",
+                 "`the action ${kind}stage.start for me`", "'one two\\n stage.start'"):
+        rec, _ = listed("load.ts", srv, LISTED_HELP, text)
+        expect("imported list: a file holding %s counts as a caller" % text, rec, "targets", must=own + fed + T("ping"))
+
+    # Whatever is not proven to hand every id on is walked through.
+    outside, body = "used outside every entry", "    ...decl,\n"
+    ret = "  return {\n    ...rest,\n"
+    for why, changed, path, old, new in (
+            ("is itself changed", "stages.ts", None, None, None),
+            (outside, "audit.ts", None, None, None),
+            (outside, "load.ts", stg, "id: 'stage.stop'", "id: makeId('stop')"),
+            (outside, "load.ts", stg, "  {\n    id: 'stage.stop'", "  ...more,\n  {\n    id: 'stage.stop'"),
+            (outside, "load.ts", stg, "]);\n", "].filter(on));\n"),
+            (outside, "load.ts", stg, "]);\n", "], 'x.');\n"),
+            (outside, "load.ts", stg, "]);\n", "]).filter(on);\n"),
+            (outside, "load.ts", stg, body, body + "    id: 'x.' + decl.id,\n"),
+            (outside, "load.ts", stg, body, body + "    ...rename(decl),\n"),
+            (outside, "load.ts", stg, body, body + "    [key]: 1,\n"),
+            (outside, "load.ts", stg, body, body + "    get id() { return 'x'; },\n"),
+            (outside, "load.ts", stg, "return decls.map(", "return decls.filter(on).map("),
+            (outside, "load.ts", stg, "function gate(", "import { gate } from './gate';\nfunction other("),
+            (outside, "load.ts", reg, ret, ret + "    id: `x.${decl.id}`,\n"),
+            (outside, "load.ts", reg, ret, ret + "    ...(decl.old ? { id: decl.old } : {}),\n"),
+            (outside, "load.ts", reg, "{ handler, ...rest }", "{ handler, id, ...rest }"),
+            (outside, "load.ts", reg, ret, "  if (decl.off) {\n    return OFF;\n  }\n" + ret),
+            (outside, "load.ts", reg, ret, "  decl.id = next();\n" + ret),
+            (outside, "load.ts", reg, ret, "  decl = other(decl);\n" + ret),
+            (outside, "load.ts", reg, "STAGES.map(toAction)", "STAGES.map(toAction).filter(on)"),
+            (outside, "load.ts", reg, "STAGES.map(toAction)", "STAGES.map(shared)"),
+            (outside, "load.ts", reg, "const STAGE_ACTIONS", "export const STAGE_ACTIONS"),
+            (outside, "load.ts", reg, "const REGISTRY =", "if (STAGES.length > 3) {\n  start();\n}\nconst REGISTRY ="),
+            (outside, "load.ts", reg, "const REGISTRY =", "export const first = () => STAGES[0];\nconst REGISTRY =")):
+        rec, hub = listed(changed, path, old, new)
+        what = "%s: %s" % (changed, (new or "").strip().replace("\n", " "))
+        expect("imported list: walks through the hub (%s)" % what, rec, "targets", must=own + fed + others)
+        check("imported list: the record says why (%s)" % what,
+              hub.get("status") == "wide" and why in hub.get("reason", ""), dict(rec, reason=str(hub)))
+
+
 def hub_cases(root):
     git(root, "tag", "base")
     named = [A + "read-object.test.ts", A + "ddm.test.ts", A + "actions.invariants.test.ts", A + "registry.test.ts"]
@@ -1566,6 +1727,7 @@ def hub_cases(root):
           hubs.get(A + "server.ts", {}).get("status") == "wide", rec)
 
     feed_cases(root)
+    listed_cases(root)
 
     for bad in ("entryHubs:\n  - glob: x.ts\n    kind: yaml-keys\n",
                 "entryHubs:\n  - kind: ts-entries\n",

@@ -229,7 +229,17 @@ for TS/JS, `test_*.py` / `*_test.py`, `*_test.go`. Default excludes:
   namespace, side-effect, dynamic, type-only or re-exported one, is used in an
   exported declaration or a top-level statement, or feeds no entry; when a fed
   entry shows no literal `id`/`action`/`actionId`/`route`; when more than 100
-  are fed; and when the file does not parse. **Not seen:** a test that builds
+  are fed; and when the file does not parse.
+  **Another file's entry list counts as entries of the hub** (selector 1.8.0)
+  when the hub takes it in as `const X = LIST.map(f)`, every element of LIST
+  shows its id, and `f` - and a function LIST is wrapped in - is proven to hand
+  each id on. A change behind LIST feeds all its ids, and also selects what
+  reads the whole list: the tests behind a hub export computed from it (a scope
+  table, the list of ids) and the tests naming a hub function that loops over
+  it. A change to LIST's own file is walked through, because it can add, drop or
+  re-scope an entry. In a file that is no test, an id counts only in code: a
+  comment or a sentence about an action calls nothing.
+  **Not seen:** a test that builds
   the id at run time (`'doc.' + verb`) or loops over the whole action list;
   the second kind belongs in `invariantTests`.
   `kind: harness` declares a file with no entries to read - a test route
