@@ -446,5 +446,22 @@ swap_line=$(grep -nF 'ifGenerationMatch=${gen}") || true' <<<"$PUB_CODE" | cut -
 if [ -n "$swap_check" ] && [ -n "$swap_line" ] && [ "$swap_check" -lt "$swap_line" ]; then ok; else
   bad "the ratchet is asked against the generation the swap is conditioned on, before the swap (check '$swap_check', swap '$swap_line')"; fi
 
+# A seed carried out of A never replaces a B published meanwhile (#1954).
+CARRY_FN="$(extract_fn "$PUBSH" superseded_carry)
+layer_ratchet() { superseded_carry \"\$1\"; }"
+# superseded <gen> <pointer body>: 0 when the swap must not happen.
+superseded() { CACHE_CARRIED_FROM_FILE="$TMP/from" ratchet_case "$CARRY_FN" "$1" '' "$2" '' >/dev/null; }
+printf 'A.tar.gz\n' >"$TMP/from"
+superseded 7 B.tar.gz && ok || bad "carried seed: a snapshot published since the seed was taken would be replaced"
+superseded 7 A.tar.gz && bad "carried seed: an unchanged pointer blocks the publish" || ok
+superseded 0 '' && bad "carried seed: a deleted pointer blocks the publish that repairs it" || ok
+superseded 7 "$PTR_ERR" && bad "carried seed: an unreadable pointer ended the run green instead of reaching the ratchet" || ok
+rm "$TMP/from"
+superseded 7 B.tar.gz && bad "carried seed: a snapshot with its own seed was held back" || ok
+eq 'superseded_carry "$(pointer_generation)" && exit 0
+layer_ratchet "$(pointer_generation)" "$SNAP_LAYERS"
+superseded_carry "$gen" && exit 0
+layer_ratchet "$gen" "$SNAP_LAYERS"' "$(grep -E '^(superseded_carry|layer_ratchet) "' <<<"$PUB_CODE")" "the carried seed is checked before the upload and before the swap"
+
 echo "git-seed: $PASS cases pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

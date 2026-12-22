@@ -663,7 +663,8 @@ locals {
   # Its own step, in the gcloud image and before any repository code, because it
   # needs the token and `dependencies` runs the install. It reads this pool's
   # prefix, which the account already may, and every failure exits 0: the
-  # ratchet is what decides.
+  # ratchet is what decides. Download and unpacked stream are each cut at
+  # `snapshot_max_bytes` (4 GiB; measured: 0.64 and 1.51 GB, 0.36 GB of it seed).
   carried_dir  = "${local.staged_dir}/carried"
   carry_script = <<-EOT
     #!/bin/bash
@@ -677,15 +678,16 @@ locals {
     token=$(gcloud auth print-access-token 2>/dev/null) || token=""
     api='https://storage.googleapis.com/storage/v1/b/${var.cache_bucket}/o/${replace(local.cache_prefix, "/", "%2F")}'
     fetch() {
-      curl -sS --fail --proto '=https' --connect-timeout 10 --max-time 300 \
+      curl -sS --fail --proto '=https' --connect-timeout 10 --max-time 300 --max-filesize ${var.snapshot_max_bytes} \
         -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$api$1?alt=media"
     }
-    snap=$(fetch current | tr -d '\r\n') || snap=""
+    snap=$(fetch current | head -c 200 | tr -d '\r\n') || snap=""
     case "$snap" in
       '' | *[!A-Za-z0-9._-]*) echo '[warm] git seed: no current snapshot could be read; nothing to carry' >&2; exit 0 ;;
     esac
     mkdir -p '${local.carried_dir}'
-    if fetch "$snap" | tar -xzf - --no-same-owner -C '${local.carried_dir}' --wildcards '*git-seed/seed.ref' '*git-seed/seed.pack'; then
+    if fetch "$snap" | gzip -dc | head -c ${var.snapshot_max_bytes} | tar -xf - --no-same-owner -C '${local.carried_dir}' --wildcards '*git-seed/seed.ref' '*git-seed/seed.pack'; then
+      printf '%s\n' "$snap" >'${local.carried_dir}/from'
       echo "[warm] git seed: took the one $snap ships"
     else
       rm -rf '${local.carried_dir}'
@@ -1331,6 +1333,7 @@ resource "google_cloudbuild_trigger" "warm" {
         "CACHE_POOL=${var.pool_name}",
         "CACHE_BUCKET=${var.cache_bucket}",
         "CACHE_MAX_BYTES=${var.snapshot_max_bytes}",
+        "CACHE_CARRIED_FROM_FILE=${local.carried_dir}/from",
       ]
     }
 

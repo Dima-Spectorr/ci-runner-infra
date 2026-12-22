@@ -265,7 +265,8 @@ Build fetches the source at depth 1; a seed needs full history, #1876). The
 unshallow fetches `https://github.com/<owner>/<repo>.git` with no credential
 prompt and a 900 s bound. A private repository needs a credential the build does
 not hold, so for one the `carry-seed` step first takes the seed out of the pool's
-current snapshot and the new snapshot ships that one (#1954). A carried seed is
+current snapshot and the new snapshot ships that one (#1954), unless another
+publisher replaced it meanwhile: then the pointer stays and the warm ends green. A carried seed is
 never refreshed, and a host refuses one older than 14 days: keep a publisher with
 a full checkout running for a private repository. With no seed to carry, the
 snapshot ships without `git-seed/` and the log says so.

@@ -119,6 +119,7 @@
 #                     lent as an alternate broke every depth-1 checkout (#1876).
 #                     Or a directory holding a published snapshot's own `seed.ref`
 #                     and `seed.pack`, shipped again after the same checks (#1954).
+#                     CACHE_CARRIED_FROM_FILE then names it: see superseded_carry.
 #                     Staged BEFORE the prepare command runs. A host trusts none of
 #                     it: it re-derives every object id and walks the whole history.
 #                     See docs/publishing-a-cache-snapshot.md.
@@ -775,6 +776,20 @@ layer_ratchet() {
   log "layers: this snapshot carries '$mine'; the one it replaces carried '$theirs'"
 }
 
+# superseded_carry <pointer generation>
+# True when this snapshot ships a seed carried out of a snapshot the pointer no
+# longer names: swapping would put the older seed back over a newer one (#1954).
+# No pointer, or an unreadable one, is left to the ratchet and the swap.
+superseded_carry() {
+  local from now
+  [ "$1" != 0 ] && [ -f "${CACHE_CARRIED_FROM_FILE:-}" ] || return 1
+  from=$(head -c 200 "$CACHE_CARRIED_FROM_FILE" | tr -d '\r\n')
+  now=$(gcs_curl "https://storage.googleapis.com/storage/v1/b/${CACHE_BUCKET}/o/${ENC_POINTER}?alt=media&ifGenerationMatch=$1" \
+    | tr -d '\r\n') || return 1
+  case "$now" in '' | *[!A-Za-z0-9._-]* | "$from" ) return 1 ;; esac
+  log "git seed: $now was published after this run took its seed from an older snapshot — leaving the pointer on $now; the next run carries that seed"
+}
+
 # The archive is deliberately NOT created here. Creating it before the prepare
 # command runs put an attacker-writable file in a directory that command can
 # simply list: `mktemp` randomises a name against GUESSING, not against `ls`, and
@@ -1131,6 +1146,7 @@ HDRS=$(mktemp "$ARCHIVE_DIR/hdr.XXXXXX") || die "the response headers could not 
 # than writing a write-once object every run. The swap below asks again, against
 # the generation it is conditioned on — a publish that lands in between is what
 # that second ask is for.
+superseded_carry "$(pointer_generation)" && exit 0
 layer_ratchet "$(pointer_generation)" "$SNAP_LAYERS"
 
 log "uploading gs://${CACHE_BUCKET}/${PREFIX}/${SNAP}"
@@ -1260,6 +1276,7 @@ done
 # an unanchored match would put the wrong number in a precondition — which the
 # service answers with a refusal that reads like a lost race.
 gen=$(pointer_generation)
+superseded_carry "$gen" && exit 0
 layer_ratchet "$gen" "$SNAP_LAYERS"
 
 # mktemp: the pointer's body is the one file in this directory whose CONTENT is

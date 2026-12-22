@@ -1579,16 +1579,18 @@ echo \"seed=\${CACHE_GIT_SEED_REPO:-} archives=\${CACHE_ACTION_ARCHIVES_REPO:-}\
   chmod +x "$WL/bin/"*
   awk '/^  carry_script = <<-EOT$/ { on = 1; next } on && /^  EOT$/ { exit } on { print }' "$MAIN" \
     | sed -e 's/^    //' -e "s#\${local.carried_dir}#$WL/carried#g" -e 's#^\${local.skip_guard}$##' \
-          -e 's#\${replace(local.cache_prefix, "/", "%2F")}#cache%2Fp%2F#' -e 's#\${var\.[a-z_]*}#v#g' >"$WL/carry.sh"
-  carry() { rm -rf "$WL/carried"; PATH="$WL/bin:$PATH" STUB_SNAP="$1" STUB_LS="$2" bash "$WL/carry.sh" >/dev/null 2>&1; }
+          -e 's#\${replace(local.cache_prefix, "/", "%2F")}#cache%2Fp%2F#' -e 's#\${var\.snapshot_max_bytes}#"$CAP"#g' -e 's#\${var\.[a-z_]*}#v#g' >"$WL/carry.sh"
+  carry() { rm -rf "$WL/carried"; PATH="$WL/bin:$PATH" STUB_SNAP="$1" STUB_LS="$2" CAP="${3:-1000000}" bash "$WL/carry.sh" >/dev/null 2>&1; }
   # shellcheck disable=SC2016  # a literal terraform interpolation
   if [ -s "$WL/carry.sh" ] && ! grep -qF '${' "$WL/carry.sh"; then ok; else
     bad "carry-seed behaviour: the script was not lifted out of main.tf whole"; fi
-  if carry "$WL/snap.tgz" 128 && [ "$(cat "$WL/carried/git-seed/seed.pack")" = pack ] && [ ! -e "$WL/carried/npm" ]; then ok; else
-    bad "carry-seed behaviour: a private repository's warm takes the current snapshot's seed, and only that"; fi
+  if carry "$WL/snap.tgz" 128 && [ "$(cat "$WL/carried/git-seed/seed.pack")" = pack ] && [ "$(cat "$WL/carried/from")" = s1.tar.gz ] && [ ! -e "$WL/carried/npm" ]; then ok; else
+    bad "carry-seed behaviour: a private repository's warm takes the current snapshot's seed, records which one, and nothing else"; fi
   got=$(run_layers "$WL/no" "file://$WL/nowhere")
   if [ "$got" = "seed=$WL/carried/git-seed archives=$nodir" ]; then ok; else
     bad "warm layers behaviour: an unreachable source carries the current snapshot's seed (got '$got')"; fi
+  if carry "$WL/snap.tgz" 128 600 && [ ! -e "$WL/carried" ] && grep -qF -- '--max-filesize "$CAP"' "$WL/carry.sh"; then ok; else
+    bad "carry-seed behaviour: a snapshot past the size bound is not carried"; fi
   if carry "$WL/snap.tgz" 0 && [ ! -e "$WL/carried" ]; then ok; else
     bad "carry-seed behaviour: a repository that reads without a credential downloads nothing"; fi
   rm -r "$WL/snap/git-seed"; tar -czf "$WL/bare.tgz" -C "$WL/snap" .
@@ -1601,11 +1603,13 @@ carries_before_the_install() { # <main.tf>
   local ids
   ids=$(code_of "$1" | sed -n 's/^      id  *= "\(.*\)"$/\1/p' | tr '\n' ' ')
   matches "$ids" '^stage-scripts claim carry-seed dependencies build ' || return 1
-  matches "$(step_block "$(code_of "$1")" carry-seed)" 'script = local\.carry_script$'
+  matches "$(step_block "$(code_of "$1")" carry-seed)" 'script = local\.carry_script$' || return 1
+  matches "$(step_block "$(code_of "$1")" publish-snapshot)" 'CACHE_CARRIED_FROM_FILE=.*carried_dir\}/from"'
 }
 if carries_before_the_install "$MAIN"; then ok; else
   bad "carry-seed no longer runs between the claim and the install (#1954)"
 fi
+mutate "the publisher not told which snapshot the seed came from" "$MAIN" '/CACHE_CARRIED_FROM_FILE/d' carries_before_the_install
 mutate "the carry step removed" "$MAIN" 's@id     = "carry-seed"@id     = "other"@' carries_before_the_install
 
 # --- `build` RUNS FIRST, THEN THE WHOLE LIST (#1954) --------------------------
