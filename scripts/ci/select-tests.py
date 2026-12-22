@@ -704,6 +704,14 @@ def ts_specifiers(text):
     spans = [m.span() for m in _bounded(TS_TYPE_ONLY_RE, text)] if "type" in text else []
     every, runtime = set(), set()
     for m in _bounded(TS_IMPORT_RE, text):
+        # A backtick-quoted specifier is legal only as a call argument
+        # (import(`x`), require(`x`), vi.mock(`x`)); a static `from` or a
+        # side-effect `import` takes ' or " only. Prose in a comment - "the
+        # `from`..`to` window" - otherwise read as an import of `..` (the
+        # directory's index) and linked a boot file into 569 tests (IntegrateIT
+        # #46920; 39 such false edges in its 18.6k TS files).
+        if m.group(1) == "`" and "(" not in m.group(0):
+            continue
         spec = m.group(2).split("?")[0]
         every.add(spec)
         s = m.start()

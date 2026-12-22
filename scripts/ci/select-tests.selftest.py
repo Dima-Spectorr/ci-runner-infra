@@ -1066,6 +1066,18 @@ def impact_unit_cases():
           {"e", "h"} <= every and not ({"e", "h"} & rt), None)
     check("ts_specifiers: a specifier imported both ways is runtime",
           {"f", "g"} <= rt, None)
+    # A backtick-quoted specifier is legal only as a call argument. Prose in a
+    # comment - "the `from`..`to` window" - read as an import of `..`, the
+    # directory's index, and linked an app's boot file into 569 tests
+    # (IntegrateIT #46920).
+    every, _ = mod.ts_specifiers(
+        "/** The longest `from`..`to` span; see `import`x`. */\n"
+        "const m = await import(`./dyn.js`); vi.mock(`./mocked.js`);\n"
+        "import { a } from './real.js';\n")
+    check("ts_specifiers: a backtick 'specifier' after a static from/import is prose, not an import",
+          not ({"..", "x"} & every), every)
+    check("ts_specifiers: a backtick specifier inside a call (import(), vi.mock()) is still an import",
+          {"./dyn.js", "./mocked.js", "./real.js"} <= every, every)
     # git_show: absent at base is None; present but unreadable (a blob a
     # partial clone lacks) raises, so the adapter widens instead of reading "".
     gs = tempfile.mkdtemp(prefix="gitshow-")
