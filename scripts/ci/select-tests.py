@@ -110,7 +110,7 @@ import subprocess
 import sys
 from collections import Counter, deque
 
-SELECTOR_VERSION = "1.9.0"
+SELECTOR_VERSION = "1.10.0"
 SCHEMA = 1
 DEFAULT_DEPTH = 2
 CONFIG_KEYS = {"version", "depth", "alwaysRun", "hubs", "testGlobs", "exclude", "goTags",
@@ -2223,14 +2223,16 @@ class _Unlexable(Exception):
     """The hub's text is not something the entry reader can trust."""
 
 
-def ts_tokens(text, notes=None):
+def ts_tokens(text, notes=None, strings=None):
     """-> (tokens, spans). A token is (kind, value, line) with kind 'id',
     'str' (value None for a template with a substitution), 'num', 're' or 'p'
     (one punctuation character), line 0-based. Comments are dropped. `spans`
     are the (first, last) lines of every comment or template that covers more
     than one line: an edit that starts or ends inside one is not whole
     entries. `notes`, when given, gets the (start, end) characters of every
-    comment and of every string that is a sentence (see ts_is_prose)."""
+    comment and of every string that is a sentence (see ts_is_prose);
+    `strings` gets (start, end, joined left, joined right, token index) of
+    every string and template piece."""
     toks, spans, tpl_open, braces = [], [], [], []
     i, n, line = 0, len(text), 0
 
@@ -2275,6 +2277,8 @@ def ts_tokens(text, notes=None):
             toks.append(("str", re.sub(r"\\(.)", r"\1", text[i + 1:j]), line))
             if notes is not None and ts_is_prose(text[i + 1:j]):
                 notes.append((i + 1, j))
+            if strings is not None:
+                strings.append((i + 1, j, False, False, len(toks) - 1))
             i = j + 1
         elif c == "`" or (c == "}" and braces and braces[-1]):
             resumed = c == "}"
@@ -2296,6 +2300,8 @@ def ts_tokens(text, notes=None):
                 raise _Unlexable("an unterminated template literal")
             if notes is not None and ts_is_prose(text[i + 1:j], resumed, text[j] == "$"):
                 notes.append((i + 1, j))
+            if strings is not None:
+                strings.append((i + 1, j, resumed, text[j] == "$", len(toks)))
             if text[j] == "`":
                 first = tpl_open.pop()
                 if first != line:
@@ -3419,21 +3425,26 @@ def entry_hub_feed(root, rel, res, reached, changed=()):
     return names, readers, loops, addresses
 
 
+_code_cache = {}
+
+
 def code_text(root, f):
     """The text of f without its comments and sentences; as written when the
     reader cannot lex it or it holds JSX text."""
+    if (root, f) in _code_cache:
+        return _code_cache[root, f]
     text, notes = read_text(root, f), []
-    if f.endswith((".tsx", ".jsx", ".js")):
-        return text
     try:
-        ts_tokens(text, notes)
+        if not f.endswith((".tsx", ".jsx", ".js")):
+            ts_tokens(text, notes)
     except _Unlexable:
-        return text
+        notes = []
     out, at = [], 0
     for a, b in sorted(notes):
         out += [text[at:a], " "]
         at = b
-    return "".join(out + [text[at:]])
+    _code_cache[root, f] = "".join(out + [text[at:]])
+    return _code_cache[root, f]
 
 
 def feed_matcher(root, names):
@@ -3459,6 +3470,194 @@ def feed_matcher(root, names):
         code = code_text(root, f)
         return names_one(code, _fold(code))
     return hit
+
+
+# Documents (selector 1.10.0). A document changes a test only through code that
+# reads it, and most files that name one do so in a comment, a link or a
+# message. A mention is dropped only when it is shown to be one of these; all
+# others stay readers. Only `.md`: a fixture, a schema or a script is named to
+# be read.
+_DOC_CHARS = r"\w./@~*+-"
+_COMMANDS = frozenset("bash cat cp curl diff echo find git grep head less ls mv node npm npx open pnpm python python3 "
+                      "rm run sed sh tail tsx uv yarn".split())
+_READS_FILES = re.compile(r"""['"](?:node:)?(?:fs|fs/promises|child_process)['"]|\?(?:raw|url)['"]|import\.meta\.glob"""
+                          r"""|['"](?:fs-extra|graceful-fs|fast-glob|tinyglobby|globby|glob|execa|zx)['"]""")
+_READS_WORDS = ("fs", "child_process", "?raw", "?url", "glob", "execa", "zx")
+_BUILDS_DOC_NAME = re.compile(r"""\}\.md\b|['"`]\.md\b""")
+_LISTS_DIRS = re.compile(r"\b(?:readdir|opendir|glob|scandir)\w*\s*\(|\bfg\b|ls-files|import\.meta\.glob")
+_REPO_ANCHOR = re.compile(r"import\.meta\.(?:url|dirname|filename|glob)|__dirname|__filename|process\.cwd\("
+                          r"|(?i:repo_?root)|\bROOT\b|\b(?:readdir|opendir|glob)\w*\s*\(\s*['\"`][^/]")
+
+
+def _is_message(s, left, right):
+    """Whether a string that names a document is a sentence about it: with the
+    paths, `<placeholders>`, quotes and dashes of a message taken out, five
+    words that are no command line."""
+    said = re.sub(r"[`\"]?[%s]+\.md\b[`\"]?" % _DOC_CHARS, "it", s)
+    said = re.sub(r"<[\w-]+>|(?<=\w)/(?=\w)", "it", said).replace('"', "").replace(" + ", ", ").replace(" - ", ", ")
+    words = [w for w in said.split() if re.search(r"[^\W\d_]", w) and w.strip(".,;:()") != "it"]
+    return len(words) >= 5 and words[0].lower() not in _COMMANDS and ts_is_prose(said, left, right)
+
+
+def _doc_in_string(text, piece, at, name, toks, doc):
+    """How the string piece holding `name` at character `at` can reach doc:
+    None (it cannot), "path" (its text fits the doc's path) or "name" (only the
+    bare file name: the directory must come from elsewhere)."""
+    a, b, left, right, i = piece
+    whole = text[a:b]
+    x = at
+    while x > a and re.match("[%s]" % _DOC_CHARS, text[x - 1]):
+        x -= 1
+    y = at + len(name)
+    if re.search(r"https?:/$", text[max(a, x - 7):x + 1]) or re.search(r"https?://\S*$", text[a:at]):
+        return None                                 # a link
+    if text[y:b] == "." and not right:
+        return None                                 # the full stop of a message: no such file
+    if _is_message(whole, left, right):
+        return None
+    token = text[x:y]
+    if "*" in token:
+        return "path" if matches_any(doc, [token.lstrip("./")]) or matches_any(doc, ["**/" + token.lstrip("./")]) else None
+    parts = token.split("/")
+    cut = left and x == a and len(parts) > 1 and bool(parts[0])      # `${x}y/doc.md`: y ends a longer word
+    partial = parts.pop(0) if cut else None
+    whole_path = x == a and not left
+    if whole_path:                                  # join('docs', 'adr', 'x.md')
+        j, before = i, []
+        while j > 1 and toks[j - 1][:2] == ("p", ",") and toks[j - 2][0] == "str" and toks[j - 2][1] is not None \
+                and (toks[j - 3][:2] in (("p", ","), ("p", "("))):
+            before.insert(0, toks[j - 2][1])
+            j -= 2
+        while j > 0 and toks[j][:2] != ("p", "("):
+            j -= 1                                  # an argument that is no literal ends the known part
+            if toks[j][0] == "p" and toks[j][1] in ")]};{[":
+                before = []
+                break
+        if before and toks[j][:2] == ("p", "(") and j and toks[j - 1][1] in ("join", "resolve"):
+            parts = "/".join(before).split("/") + parts
+    known = []
+    for part in parts:
+        if part == ".." and known:
+            known.pop()
+        elif part not in ("", ".", ".."):
+            known.append(part)
+    have = doc.split("/")
+    n = min(len(known), len(have))
+    if known[-n:] != have[-n:]:
+        return None                                 # another document of that name
+    if partial and len(known) < len(have) and not have[-len(known) - 1].endswith(partial):
+        return None
+    return "path" if len(known) > 1 or len(have) == 1 else "name"
+
+
+def doc_mention(root, f, doc):
+    """How source file f can reach the document: None, "path" or "name" (see
+    _doc_in_string). A file the reader cannot lex, and JSX past its whole-line
+    comments, counts as written."""
+    name, text = os.path.basename(doc), read_text(root, f)
+    find = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(name))
+    if f.endswith((".tsx", ".jsx", ".js")):
+        # A line of JSX text opening with `//` or `/*` is text: it reads nothing.
+        text = re.sub(r"(?m)^[ \t]*//.*$|^[ \t]*\{?/\*(?s:.*?)\*/", " ", text)
+        return "path" if name in text else None
+    if not f.endswith(TS_EXTS):
+        return "path"
+    notes, strings = [], []
+    try:
+        toks, _ = ts_tokens(text, notes, strings)
+    except _Unlexable:
+        return "path"
+    best = None
+    for hit in find.finditer(text):
+        at = hit.start()
+        if any(a <= at < b for a, b in notes):
+            continue
+        piece = next((p for p in strings if p[0] <= at < p[1]), None)
+        how = _doc_in_string(text, piece, at, name, toks, doc) if piece else "path"
+        if how == "path":
+            return "path"
+        best = best or how
+    if best is None and _READS_FILES.search(text) and _BUILDS_DOC_NAME.search(code_text(root, f)):
+        return "path"                               # it opens documents by a name made at run time
+    return best
+
+
+_LISTS_DOCS = re.compile(r"""\.md(?:x?['"`)$|/]|\?)""")
+
+
+class DocReach(object):
+    """What the import graph says about documents a file does not name in full.
+
+    `reaching`: a file that knows only the bare name reaches the document when
+    some file joined to it by imports, either way and at any distance, can read
+    files and supply the folder, by name or by listing. `listers`: the files
+    that list a folder of the document looking for documents; no mention shows
+    them."""
+
+    def __init__(self, root, files, graph, is_test):
+        self.root, self.graph, self.is_test = root, graph, is_test
+        self.sources = [f for f in files if f.endswith(TS_EXTS)]
+        self.imports, self.reads = None, {}
+
+    def _says(self, n, rx):
+        return rx.search(read_text(self.root, n)) is not None and rx.search(code_text(self.root, n)) is not None
+
+    def _reads(self, n):
+        if n not in self.reads:
+            text = read_text(self.root, n)
+            self.reads[n] = any(w in text for w in _READS_WORDS) and _READS_FILES.search(text) is not None
+        return self.reads[n]
+
+    def _lists(self, n):
+        return self._reads(n) and self._says(n, _LISTS_DIRS) and self._says(n, _REPO_ANCHOR)
+
+    def _lists_docs(self, n):
+        return ".md" in read_text(self.root, n) and self._lists(n) and self._says(n, _LISTS_DOCS)
+
+    def _joined(self, nodes):
+        """Every file that imports one of nodes, or is imported by one."""
+        if self.imports is None:
+            self.imports = {}
+            for a, by in self.graph.importers.items():
+                for b, _ in by:
+                    self.imports.setdefault(b, []).append(a)
+        down, todo = set(nodes), list(nodes)
+        while todo:
+            for a in self.imports.get(todo.pop(), ()):
+                if a not in down:
+                    down.add(a)
+                    todo.append(a)
+        return down | set(self.graph.reach(set(nodes), 10 ** 6))
+
+    def reaching(self, named, doc):
+        """The files of `named` (they know only the bare name) that reach doc."""
+        folder = os.path.dirname(doc)
+        # Beside the document, or it is read from the working directory.
+        out = {f for f in named if not folder or f.startswith(folder + "/")}
+        rest = set(named) - out
+        if not rest:
+            return out
+        sources = set(self.sources)
+        near = self._joined(rest) & sources         # only these can matter, so only these are read
+        readers = {n for n in near if self._reads(n)}
+        up = folder.split("/")
+        last = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(up[-1]))
+        full = re.compile(r"(?<![\w-])%s(?![\w-])" % r"[/\\'\"`,\s]+".join(map(re.escape, up[-2:])))
+        # A test that lists a folder and looks for no document hands its listing
+        # to nobody.
+        both = {n for n in readers if self._says(n, last)
+                or (self._lists(n) and (not self.is_test(n) or self._lists_docs(n)))}
+        out |= rest & self._joined(both)
+        rest = (rest - out) & self._joined(readers)
+        if rest:                                    # one file names the folder, another reads
+            out |= rest & self._joined({n for n in self._joined(rest) & sources if up[-1] in read_text(self.root, n)
+                                        and self._says(n, full)})
+        return out
+
+    def listers(self, doc):
+        folders = [re.escape(x) for x in os.path.dirname(doc).split("/") if x]
+        names = re.compile(r"['\"`/](?:%s)(?![\w-])" % "|".join(folders)) if folders else None
+        return {n for n in self.sources if self._lists_docs(n) and (names is None or self._says(n, names))}
 
 
 def self_digest():
@@ -3590,6 +3789,7 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
         reasons.append("entry hub %s: %d entry name(s), %d test(s)" % (c, len(r["names"]), len(got)))
     walk_cut = (hub_cut, narrowed) if hub_cut else None
     go_changed = []
+    doc_reach = DocReach(root, files, graph, is_test)
     go_mod_dirs = {os.path.dirname(f) for f in files if os.path.basename(f) == "go.mod"}
     for c in rest:
         if c in narrowed:
@@ -3619,11 +3819,21 @@ def select(root, changed, config, lane_script, depth_override=None, closure=Fals
             name = os.path.basename(c)
             readers = [f for f in files if f.endswith(TS_EXTS + PY_EXTS)
                        and name in read_text(root, f)] if len(name) > 3 else []
+            named = readers
+            if c.endswith(".md"):
+                how = {f: doc_mention(root, f, c) for f in named}
+                readers = sorted({f for f in named if how[f] == "path"} | doc_reach.listers(c)
+                                 | doc_reach.reaching([f for f in named if how[f] == "name"], c))
+                if named:
+                    reasons.append("%s: %d file(s) name it, %d can read it" % (c, len(named), len(readers)))
+                    if not readers:
+                        continue                    # named only in comments, links and messages
             if readers:
                 starts.add(c)
                 for r in readers:
                     graph.edge(c, r)
-                continue
+                if named:
+                    continue                        # a document nothing names still widens below
             if in_go:
                 continue
             pkg = res.package_of(c) if res else None

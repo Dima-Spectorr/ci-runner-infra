@@ -1827,6 +1827,7 @@ def hub_cases(root):
     feed_cases(root)
     listed_cases(root)
     served_cases(root)
+    doc_cases(root)
 
     for bad in ("entryHubs:\n  - glob: x.ts\n    kind: yaml-keys\n",
                 "entryHubs:\n  - kind: ts-entries\n",
@@ -1835,6 +1836,80 @@ def hub_cases(root):
         rec = select(root, [A + "registry.ts"], config=os.path.join(root, "bad-hub.yml"))
         check("entryHubs: a malformed entry is `full` (%s)" % bad.strip().splitlines()[-1].strip(),
               rec["verdict"] == "full", rec)
+
+
+# Documents (selector 1.10.0): L/<name>.ts carries one mention, L/<name>.test.ts imports it.
+L = "packages/lib/src/"
+READ = "import { readFileSync } from 'node:fs';\nimport { join } from 'node:path';\n"
+DOC_READS = {   # each must keep docs/guide/setup.md
+    "path": READ + "export const t = readFileSync('docs/guide/setup.md', 'utf8');\n",
+    "up": READ + "export const t = readFileSync(join(__dirname, '../../../docs/guide/setup.md'));\n",
+    "joined": READ + "export const t = readFileSync(join(root, 'docs', 'guide', 'setup.md'));\n",
+    "url": READ + "export const t = readFileSync(new URL('../../../docs/guide/setup.md', import.meta.url));\n",
+    "tail": READ + "export const t = (base: string) => readFileSync(`${base}/guide/setup.md`);\n",
+    "bare": READ + "export const t = readFileSync(join(root, 'guide', which, 'setup.md'));\n",
+    "raw": "import text from '../../../docs/guide/setup.md?raw';\nexport const t = text;\n",
+    "command": "import { execSync } from 'node:child_process';\nexport const t = execSync('cat docs/guide/setup.md | head -n 5 of it');\n",
+    "data": "export const t = { source: 'docs/guide/setup.md' };\n",
+    "lister": "import { readdirSync } from 'node:fs';\nexport const t = readdirSync(join(process.cwd(), 'docs')).filter((f) => f.endsWith('.md'));\n",
+    "made": READ + "// setup.md and its siblings\nexport const t = (n: string) => readFileSync(`${root}/${n}.md`);\n",
+    "short": "export const t = 'see docs/guide/setup.md';\n",
+}
+DOC_MENTIONS = {   # none of these can read it
+    "comment": "// The steps are in docs/guide/setup.md.\nexport const t = 1;\n",
+    "block": "/** See docs/guide/setup.md for the steps. */\nexport const t = 1;\n",
+    "link": "export const t = 'https://host.invalid/x/blob/main/docs/guide/setup.md';\n",
+    "message": "export const t = () => { throw new Error('the key is missing: follow the steps in docs/guide/setup.md and try again'); };\n",
+    "other": READ + "export const t = readFileSync('docs/other/setup.md', 'utf8');\n",
+    "alone": "export const t = ['setup.md', 'index.md'];\n",
+}
+
+
+def doc_cases(root):
+    doc = "docs/guide/setup.md"
+    test = lambda n: L + "d-%s.test.ts" % n
+
+    def docs(mods, changed=(doc,), **kw):
+        # A document alone is lane none: it is asked about only beside code.
+        files = {"docs/guide/setup.md": "# setup\n", "docs/other/setup.md": "# other\n",
+                 L + "d-code.ts": "export const t = 1;\n", test("code"): "import { t } from './d-code';\ntest('t', () => t);\n"}
+        for n, body in mods.items():
+            files[L + "d-%s.ts" % n] = body
+            files[test(n)] = "import { t } from './d-%s';\ntest('t', () => t);\n" % n
+        git(root, "checkout", "-q", "-B", "docs-base", "base")
+        write(root, files)
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "docs fixture")
+        return select(root, list(changed) + [L + "d-code.ts"], closure=True, **kw)
+
+    rec = docs(dict(DOC_READS, **DOC_MENTIONS))
+    for n in DOC_READS:
+        expect("document: a read stays selected (%s)" % n, rec, "targets", must=[test(n)])
+    for n in DOC_MENTIONS:
+        expect("document: a mention that reads nothing is dropped (%s)" % n, rec, "targets", must_not=[test(n)])
+
+    rec = docs(DOC_MENTIONS)
+    check("document: named only in mentions, it selects no test of theirs and widens no package",
+          selected(rec) == {test("code")} and "0 can read it" in rec["reason"], rec)
+
+    # A bare name stays when a file joined to it by an import supplies the folder.
+    rec = docs({"alone": DOC_MENTIONS["alone"],
+                "opener": READ + "import { t as names } from './d-alone';\n"
+                          "export const t = names.map((n) => readFileSync(join(root, 'guide', n)));\n"})
+    expect("document: a bare name stays when its importer opens it in the folder", rec, "targets",
+           must=[test("alone"), test("opener")])
+    rec = docs({"alone": DOC_MENTIONS["alone"],
+                "opener": READ + "import { t as names } from './d-alone';\n"
+                          "export const t = names.map((n) => readFileSync(join(root, 'elsewhere', n)));\n"})
+    expect("document: a bare name is dropped when nothing joined to it names the folder", rec, "targets",
+           must_not=[test("alone"), test("opener")])
+
+    # A file the reader cannot lex counts as written; other file types are untouched.
+    rec = docs({"broken": "// docs/guide/setup.md\nexport const t = `never closed;\n"})
+    expect("document: a file that cannot be read as code stays", rec, "targets", must=[test("broken")])
+    write(root, {"docs/guide/shape.json": "{}\n"})
+    rec = docs({"json": "// docs/guide/shape.json\nexport const t = 1;\n"}, changed=("docs/guide/shape.json",))
+    expect("document: the rule is for .md only", rec, "targets", must=[test("json")])
 
 
 def main():
