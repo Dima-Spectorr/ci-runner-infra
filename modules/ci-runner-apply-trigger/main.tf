@@ -155,6 +155,15 @@ locals {
   # (scripts/ci/cloud-sdk-digest.sh).
   cloud_sdk_image = "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:bd89cbd14d7986206031df41a7d5564983687e8e54af32fd4b8ec01a4702f51b"
 
+  # The terraform image, by digest for the version this module ships: a tag that
+  # is pushed again would otherwise change what runs an unattended apply. A root
+  # that names another version gets that exact tag. Bump the version and its
+  # digest here together with the default of var.terraform_version.
+  terraform_digests = {
+    "1.15.2" = "sha256:ffbb410cccfdb89f8d2d4d3b40abc171db747c6d2c6ee9a3ce0e10d1e838a41e"
+  }
+  terraform_image = contains(keys(local.terraform_digests), var.terraform_version) ? "hashicorp/terraform@${local.terraform_digests[var.terraform_version]}" : "hashicorp/terraform:${var.terraform_version}"
+
   guard_script_gz    = base64gzip(file("${path.module}/../../scripts/ci/tf-apply-guard.sh"))
   guard_allowed_args = join(" ", [for t in var.unattended_destroy_allowed_types : "'${t}'"])
   guard_plan_file    = "/workspace/${trim(var.terraform_root, "/")}/tf.plan"
@@ -291,7 +300,7 @@ resource "google_cloudbuild_trigger" "apply" {
     # unchanged.
     step {
       id         = "init"
-      name       = "hashicorp/terraform:${var.terraform_version}"
+      name       = local.terraform_image
       entrypoint = "terraform"
       dir        = var.terraform_root
       args = concat(
@@ -309,7 +318,7 @@ resource "google_cloudbuild_trigger" "apply" {
     # the shared workspace rather than control flow.
     step {
       id         = "plan"
-      name       = "hashicorp/terraform:${var.terraform_version}"
+      name       = local.terraform_image
       entrypoint = "sh"
       dir        = var.terraform_root
       args = ["-c", <<-EOT
@@ -354,7 +363,7 @@ resource "google_cloudbuild_trigger" "apply" {
     # guard and by nothing else.
     step {
       id         = "apply"
-      name       = "hashicorp/terraform:${var.terraform_version}"
+      name       = local.terraform_image
       entrypoint = "sh"
       dir        = var.terraform_root
       args = ["-c", <<-EOT
@@ -383,7 +392,7 @@ resource "google_cloudbuild_trigger" "apply" {
     # still apply.
     step {
       id         = "mig-name"
-      name       = "hashicorp/terraform:${var.terraform_version}"
+      name       = local.terraform_image
       entrypoint = "sh"
       dir        = var.terraform_root
       args = ["-c", <<-EOT
