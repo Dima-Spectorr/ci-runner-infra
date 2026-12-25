@@ -133,6 +133,15 @@ pins_the_terraform_image() {
   local code; code=$(code_of "$1")
   matches "$code" 'hashicorp/terraform:\$\{var\.terraform_version\}' || return 1
   ! matches "$code" 'hashicorp/terraform:latest'                     || return 1
+  # Every step takes the one local, and the version this module ships has a
+  # digest: bumping the default without its digest would drop back to the tag.
+  matches "$code" '"hashicorp/terraform@\$\{local\.terraform_digests\[var\.terraform_version\]\}"' || return 1
+  ! matches "$code" 'name *= *"hashicorp/' || return 1
+  [ "$(printf '%s\n' "$code" | grep -cE '^[[:space:]]*name *= *local\.terraform_image$')" -eq 4 ] || return 1
+  local shipped
+  shipped=$(var_block 'terraform_version' "$VARS" | sed -n 's/^ *default *= *"\([0-9.]*\)".*/\1/p')
+  [ -n "$shipped" ] || return 1
+  matches "$code" "^[[:space:]]*\"${shipped//./\\.}\" *= *\"sha256:[0-9a-f]{64}\"\$" || return 1
   matches "$(var_block 'terraform_version' "$VARS")" 'regex\("\^\[0-9\]' || return 1
 }
 
@@ -535,6 +544,11 @@ mutate "'logs are in Cloud Logging anyway' — the option dropped" "$MAIN" \
 # shellcheck disable=SC2016
 mutate "'pin a version nobody has to bump' — floating image" "$MAIN" \
   's|hashicorp/terraform:${var.terraform_version}|hashicorp/terraform:latest|' pins_the_terraform_image
+mutate "'the tag is exact, that is enough' — the shipped version loses its digest" "$MAIN" \
+  '/^    "[0-9.]*" = "sha256:/d' pins_the_terraform_image
+# shellcheck disable=SC2016
+mutate "'one step on the tag is harmless' — a step names the image itself" "$MAIN" \
+  '0,/name       = local.terraform_image/ s|name       = local.terraform_image|name       = "hashicorp/terraform:${var.terraform_version}"|' pins_the_terraform_image
 # shellcheck disable=SC2016
 mutate "'one step instead of two' — terraform output moved into the gcloud image" "$MAIN" \
   's|mig=$(cat /workspace/.mig-name 2>/dev/null \|\| true)|mig=$(terraform output -raw mig_name)|' runs_each_tool_in_an_image_that_has_it
