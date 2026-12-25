@@ -29,6 +29,13 @@ STATE_DIR="/var/lib/ci-controller"
 SELF_INSTALL="/opt/ci-controller/controller.sh"
 LOG=/var/log/ci-controller.log
 
+# gcloud writes one log FILE per invocation and keeps it for 30 days. This loop
+# makes ~107,000 calls a day, so the boot disk ran out of INODES (1,302,528 of
+# 1,302,528, at 51% of its bytes) after 12 to 26 days: nothing could be written
+# and every pool stopped scaling (#1757, #1786). Exported here, above every
+# call, so the installer and every per-repository loop inherit it.
+export CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1
+
 # ONE VM, ONE PROCESS PER REPOSITORY (#1486).
 #
 # A controller given a `ci-repos` table runs this same file once per row, as
@@ -121,6 +128,33 @@ throttled_event() {
   else
     log "$4"
   fi
+}
+
+# disk_worst_percent — the fuller of bytes and inodes on the state filesystem,
+# as an integer. Nothing when df cannot answer. Inodes count because the disk
+# that stopped two controllers read as half empty in plain `df` (#1757).
+disk_worst_percent() {
+  df --output=pcent,ipcent "$STATE_DIR" 2>/dev/null \
+    | awk 'NR == 2 { gsub(/%/, ""); b = $1 + 0; i = $2 + 0; print (b > i ? b : i) }'
+}
+
+# housekeeping — once per loop: bound this process's own log, and say so while
+# there is still room to say it. A full disk is silent: the event that would
+# report it cannot be queued.
+LOG_MAX_BYTES=52428800
+DISK_WARN_PERCENT=80
+housekeeping() {
+  local size used
+  size=$(stat -c %s "$LOG" 2>/dev/null) || size=0
+  # Safe to rename under the writers: each one reopens "$LOG" to append.
+  [ "${size:-0}" -le "$LOG_MAX_BYTES" ] || mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+  used=$(disk_worst_percent)
+  if [ "${used:-0}" -ge "$DISK_WARN_PERCENT" ]; then
+    throttled_event "$STATE_DIR/disk-warn" disk-high WARNING controller-disk-high "$(hostname)" \
+      "controller disk is ${used}% full (the worse of bytes and inodes) -- at 100% every pool stops scaling" \
+      used_percent="$used"
+  fi
+  return 0
 }
 
 # flush_events — every queued event in ONE entries:write, bounded like every
@@ -7017,6 +7051,10 @@ LIVEZEOF
 }
 
 install_self() {
+  # What earlier versions left behind, and FIRST: a disk with no inode left
+  # refuses every write below. The boot disk outlives a reset. See the
+  # CLOUDSDK_CORE_DISABLE_FILE_LOGGING note at the top.
+  rm -rf /root/.config/gcloud/logs
   mkdir -p "$STATE_DIR" /opt/ci-controller
   install -m 0755 "$0" "$SELF_INSTALL"
 
@@ -7367,6 +7405,7 @@ run_loop() {
     # two stay because they cover what the tick itself cannot: the sleep
     # between ticks, and a tick that fails before its first phase.
     beat
+    housekeeping
     tick || { log "tick failed"; TICK_ACTIVE=1; }
     # After it too, so an ordinary tick keeps the file at most one tick old
     # rather than one tick plus its own duration.

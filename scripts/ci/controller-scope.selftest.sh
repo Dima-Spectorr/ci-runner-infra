@@ -2206,6 +2206,45 @@ check "restart: HOST_BORN, HOST_CORDON_FLAG and HOST_CONSOLIDATE_FLAG exist at f
 grep -q 'STATE_DIR/seen-' "$CTRL" && r=no || r=yes
 check "restart: no seen- file is read, written or removed any more" yes "$r"
 
+# ── the controller's own disk (#1757, #1786) ─────────────────────────────────
+# Two controllers stopped with the disk at 51% of its BYTES and 100% of its
+# INODES: gcloud keeps one log file per call. Every rule here is run, not read.
+check "disk: gcloud file logging is off for every call the controller makes" 1 \
+  "$(bash -c "$(sed '/^STATE_ROOT=/,$d' "$CTRL")
+printenv CLOUDSDK_CORE_DISABLE_FILE_LOGGING" 2>&1)"
+check "disk: the installer clears old gcloud logs before it writes anything" 'rm -rf /root/.config/gcloud/logs' \
+  "$(fn install_self | sed '1d;s/^ *//' | grep -vm1 '^#')"
+
+_dsk=$(mktemp -d)
+_disk() { # <df data row> <log bytes> -> the event, if any
+  rm -f "$_dsk"/*
+  head -c "$2" /dev/zero >"$_dsk/c.log"
+  bash -c "
+    set -uo pipefail
+    STATE_DIR='$_dsk'; LOG='$_dsk/c.log'
+    df() { printf 'Use%% IUse%%\n%s\n' '$1'; }
+    hostname() { echo ctl; }
+    throttled_event() { echo \"\$2 \$3 \$7\"; }
+    LOG_MAX_BYTES=100
+    $(grep '^DISK_WARN_PERCENT=' "$CTRL")
+    $(fn disk_worst_percent)
+    $(fn housekeeping)
+    housekeeping; echo \"rc=\$?\"
+  " 2>&1 | tr '\n' ' '
+}
+check "disk: full inodes on a half-empty disk are reported" \
+  'disk-high WARNING used_percent=100 rc=0 ' "$(_disk ' 51%  100%' 10)"
+check "disk: full bytes are reported" 'disk-high WARNING used_percent=93 rc=0 ' "$(_disk ' 93%  4%' 10)"
+check "disk: a healthy disk says nothing" 'rc=0 ' "$(_disk ' 79%  12%' 10)"
+check "disk: a filesystem with no inode count still reads its bytes" 'rc=0 ' "$(_disk ' 20%  -' 10)"
+check "disk: a df that answers nothing is not an alarm" 'rc=0 ' "$(_disk '' 10)"
+check "disk: a small log stays where it is" 'c.log' "$(ls "$_dsk")"
+_disk ' 5% 5%' 101 >/dev/null
+check "disk: an oversized log is moved aside, one generation kept" 'c.log.1' "$(ls "$_dsk")"
+rm -rf "$_dsk"
+fn run_loop | grep -c '^    housekeeping$' >/dev/null && r=yes || r=no
+check "disk: the loop runs the housekeeping" yes "$r"
+
 # THE LAST LINES IN THE FILE, and `exit` rather than a bare test, so that a check
 # appended below them cannot silently become the script's exit status again.
 echo "controller-scope selftest: $pass passed, $fail failed"

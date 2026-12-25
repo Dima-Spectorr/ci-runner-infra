@@ -69,3 +69,9 @@ an existing consumer plans no change. A worked example is in
 never ticked — it has no series of its own to go absent, and its autoscaler is
 `ONLY_UP`, so it holds its last size indefinitely while every other pool on the
 dashboard reads healthy. Compare the metric against the `pools_served` output.
+
+`controller-disk-high` in the Cloud Logging log `ci-controller`. The controller
+sends it from 80% full, counting whichever is worse of bytes and inodes. At
+100% it can no longer write, so every pool it serves stops scaling and nothing
+else says why; two controllers stopped that way with half their bytes free
+(#1757, #1786).
