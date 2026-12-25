@@ -120,7 +120,7 @@ quota_holds() {
 # draft flag, base and merge state. Paginated (`--paginate`, a hundred a page),
 # so a repository with more open than that is judged on all of them (#1475).
 # shellcheck disable=SC2016  # GraphQL variables, not shell ones
-PR_QUERY='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequests(states:OPEN,first:100,after:$endCursor,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number isDraft baseRefName mergeStateStatus}}}}'
+PR_QUERY='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequests(states:OPEN,first:100,after:$endCursor,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number isDraft isCrossRepository baseRefName mergeStateStatus}}}}'
 
 mode="DRY RUN"
 [ "$ARMED" = true ] && mode="ARMED"

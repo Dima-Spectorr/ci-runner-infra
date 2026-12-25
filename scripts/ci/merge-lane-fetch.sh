@@ -573,7 +573,7 @@ LANE_SNAP_QUERY='query($owner: String!, $name: String!, $base: String!, $first: 
     pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number isDraft title headRefOid mergeable
+        number isDraft isCrossRepository title headRefOid mergeable
         author { __typename login }
         labels(first: 100) { nodes { name } }
         commits(last: 1) { nodes { commit {
@@ -615,6 +615,9 @@ lane_snap_key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
 # url, named as `lane_snap_key` names it).
 lane_snap_write() {
   local nodes="$1" repo="$2" dir="$3" key body fields
+  # Which of them come from a fork, one number a line, for the walk to skip.
+  # Anything but a plain `false` counts as one: an unread field is not proof.
+  jq -r 'select(.isCrossRepository != false) | .number' "$nodes" | tr -d '\r' >"$dir/forks" || return 1
   fields="$(jq -r '
     (.number | tostring), .headRefOid, (.isDraft | tostring),
     ((.labels.nodes // []) | map(.name) | join(",")),
