@@ -1287,6 +1287,13 @@ Without it the dispatch is refused with a 422 the log names and the lane is
 unaffected. A `recover-workflow` is expected to be the events file: pointing it
 at a CI workflow works only because of the `workflow_run` arm above.
 
+**The lane never merges a fork's pull request.** The open-list read asks GitHub
+whether each head lives in another repository, and one that does is `skip:fork`
+before the label gate, the checks and the batch, so no label admits it and its
+code is never pushed to a `lane/batch-*` branch. The fresh read before the merge
+call asks again. An answer that is missing counts as a fork. Review it and merge
+it by hand.
+
 **A fork cannot hold the lock.** `recover` does not run for a `pull_request_target`
 event whose head repository is not this one (`github.event.pull_request.head.repo.full_name
 != github.repository`; a deleted fork reads as a fork). Without it an outside
@@ -1400,6 +1407,7 @@ before the `PUT …/merge`, and `lane_premerge_verdict` (in
 |---|---|---|
 | not `open` | `skip:not-open(<state>)` | not merged this pass |
 | a draft | `skip:draft` | not merged this pass |
+| a head in another repository | `skip:fork` | never merged by the lane; a person merges it by hand |
 | a head other than the one whose checks were read | `skip:head-moved(a->b)` | not merged; the next pass reads the new head |
 | no `require-label` label, under a gate, and no pin-bump waiver for this head | `skip:label-removed(<label>)` | not merged this pass |
 | anything unreadable | `skip:fresh-read-unreadable` | fails closed |

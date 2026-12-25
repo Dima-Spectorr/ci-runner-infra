@@ -765,7 +765,7 @@ batch 1 "a spent budget still allows the pass its one action" 0 4 4 ""
 batch 1 "a garbled budget acts once" 0 x 0 ""
 
 # --- lane_premerge_verdict: the fresh read right before the merge call (#1514) --
-# args: require_label waived_sha verified_sha state draft head_sha labels
+# args: require_label waived_sha verified_sha state draft head_sha labels same_repo
 premerge() {
   local want="$1" desc="$2" got
   shift 2
@@ -778,18 +778,22 @@ premerge() {
   fi
 }
 PM=aaaaaaaa1111
-premerge ok "labelled, open, not draft, same head merges" ready-to-merge '' "$PM" open false "$PM" "x,ready-to-merge"
-premerge skip:label-removed "#1514: the label removed after the walk read it is not merged" ready-to-merge '' "$PM" open false "$PM" ""
-premerge skip:label-removed "a different label left behind is still no label" ready-to-merge '' "$PM" open false "$PM" "ready-to-merge-later"
-premerge skip:draft "flipped to draft after the walk read it" ready-to-merge '' "$PM" open true "$PM" "ready-to-merge"
-premerge skip:draft "draft holds without a label gate too" '' '' "$PM" open true "$PM" ""
-premerge skip:head-moved "a push after the checks were read" ready-to-merge '' "$PM" open false bbbbbbbb2222 "ready-to-merge"
-premerge skip:not-open "closed meanwhile" ready-to-merge '' "$PM" closed false "$PM" "ready-to-merge"
-premerge skip:fresh-read-unreadable "an empty read fails closed" ready-to-merge '' "$PM" '' '' '' ''
-premerge skip:fresh-read-unreadable "a garbled draft field fails closed" '' '' "$PM" open null "$PM" ''
-premerge ok "no label gate: an unlabelled pull request is not held by the label" '' '' "$PM" open false "$PM" ""
-premerge ok "a pin-bump waiver for THIS head still waives the label" ready-to-merge "$PM" "$PM" open false "$PM" ""
-premerge skip:label-removed "a waiver granted for another head does not" ready-to-merge bbbbbbbb2222 "$PM" open false "$PM" ""
+premerge ok "labelled, open, not draft, same head merges" ready-to-merge '' "$PM" open false "$PM" "x,ready-to-merge" true
+premerge skip:label-removed "#1514: the label removed after the walk read it is not merged" ready-to-merge '' "$PM" open false "$PM" "" true
+premerge skip:label-removed "a different label left behind is still no label" ready-to-merge '' "$PM" open false "$PM" "ready-to-merge-later" true
+premerge skip:draft "flipped to draft after the walk read it" ready-to-merge '' "$PM" open true "$PM" "ready-to-merge" true
+premerge skip:draft "draft holds without a label gate too" '' '' "$PM" open true "$PM" "" true
+premerge skip:head-moved "a push after the checks were read" ready-to-merge '' "$PM" open false bbbbbbbb2222 "ready-to-merge" true
+premerge skip:not-open "closed meanwhile" ready-to-merge '' "$PM" closed false "$PM" "ready-to-merge" true
+premerge skip:fresh-read-unreadable "an empty read fails closed" ready-to-merge '' "$PM" '' '' '' '' true
+premerge skip:fresh-read-unreadable "a garbled draft field fails closed" '' '' "$PM" open null "$PM" '' true
+premerge ok "no label gate: an unlabelled pull request is not held by the label" '' '' "$PM" open false "$PM" "" true
+premerge ok "a pin-bump waiver for THIS head still waives the label" ready-to-merge "$PM" "$PM" open false "$PM" "" true
+premerge skip:label-removed "a waiver granted for another head does not" ready-to-merge bbbbbbbb2222 "$PM" open false "$PM" "" true
+premerge skip:fork "a fork's green pull request is not the lane's to merge" '' '' "$PM" open false "$PM" "" false
+premerge skip:fork "a label does not admit a fork" ready-to-merge '' "$PM" open false "$PM" "ready-to-merge" false
+premerge skip:fork "nor does a pin-bump waiver" ready-to-merge "$PM" "$PM" open false "$PM" "" false
+premerge skip:fresh-read-unreadable "an unread head repository fails closed" '' '' "$PM" open false "$PM" ""
 
 # --- lane_landed_commit: a merge the base already holds (502 that landed) -----
 # args: num, then "sha subject" lines on stdin (printf %b turns \n into lines)

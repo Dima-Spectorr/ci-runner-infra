@@ -146,7 +146,7 @@ if command -v jq >/dev/null 2>&1; then
     fi
   }
 
-  pr() { printf '{"number":%s,"isDraft":%s,"baseRefName":"%s","mergeStateStatus":"%s"}' "$@"; }
+  pr() { printf '{"number":%s,"isDraft":%s,"baseRefName":"%s","mergeStateStatus":"%s","isCrossRepository":%s}' "${@:1:4}" "${5:-false}"; }
   repo_json() {
     local default="$1"; shift
     local nodes; nodes=$(IFS=,; echo "$*")
@@ -339,14 +339,18 @@ if command -v jq >/dev/null 2>&1; then
               "$(run completed success schedule "$BOT" 100 90)")
   CORPSE=$(runs "$(run queued null workflow_run someone 5000 5000)")
   ONE_DRAFT=$(repo_json main "$(pr 4 true main CLEAN)")
+  ONE_FORK=$(repo_json main "$(pr 7 false main CLEAN true)")
   ONE_OFFBASE=$(repo_json main "$(pr 5 false release CLEAN)")
   ONE_BLOCKED=$(repo_json main "$(pr 6 false main BLOCKED)")
   DISABLED=$(wfs "$(wf merge-lane.yml active)" "$(wf merge-lane-events.yml disabled_inactivity)")
-  export SUCC DISP CORPSE ONE_DRAFT ONE_OFFBASE ONE_BLOCKED DISABLED
+  export SUCC DISP CORPSE ONE_DRAFT ONE_FORK ONE_OFFBASE ONE_BLOCKED DISABLED
 
   mutant "a draft counts as ready" \
     's/select\(\.isDraft == false\)/select(true)/' \
     "readable=1;default=main;open=1;ready=0" 'printf "%s" "$ONE_DRAFT" | lane_retry_pr_facts'
+  mutant "a fork counts as ready" \
+    's/select\(\.isCrossRepository == false\)/select(true)/' \
+    "readable=1;default=main;open=1;ready=0" 'printf "%s" "$ONE_FORK" | lane_retry_pr_facts'
   mutant "a pull request on any base counts as ready" \
     's/select\(\.baseRefName == \$d\)/select(true)/' \
     "readable=1;default=main;open=1;ready=0" 'printf "%s" "$ONE_OFFBASE" | lane_retry_pr_facts'

@@ -230,6 +230,8 @@ lane_retry_pr_facts() {
         else
           ([ .[].data.repository.pullRequests.nodes[]
              | select(.isDraft == false)
+             # The lane never merges a fork, so one is not work it is late for.
+             | select(.isCrossRepository == false)
              | select(.baseRefName == $d)
              | select(.mergeStateStatus | IN("CLEAN", "UNSTABLE", "HAS_HOOKS", "BEHIND"))
            ] | length) as $ready

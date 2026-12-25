@@ -3418,6 +3418,15 @@ lane_walk() {
       queue_row 9 "$num" "$list_title" skip:draft '' '' ''
       continue
     fi
+    # A FORK IS NEVER THE LANE'S TO MERGE: a person merges it by hand. Asked here,
+    # above the label gate and the batch, so its code is never put on a
+    # `lane/batch-*` branch either; `lane_premerge_verdict` asks once more.
+    # No list of forks is not "no forks": every head is then held.
+    if [ -n "${LANE_SNAP:-}" ] && { [ ! -f "$LANE_SNAP/forks" ] || grep -qxF -- "$num" "$LANE_SNAP/forks"; }; then
+      echo "lane: #$num skip:fork — from another repository, so a person merges it by hand"
+      queue_row 9 "$num" "$list_title" skip:fork '' '' ''
+      continue
+    fi
     local pr_calls_before
     pr_calls_before="$(lane_calls)"
 
@@ -4943,12 +4952,12 @@ lane_take_action() {
       fi
       local fresh=() premerge
       mapfile -t fresh < <(LANE_SNAP='' gh api "repos/$R/pulls/$action_num" \
-        --jq '.state, (.draft|tostring), .head.sha, ((.labels // []) | map(.name) | join(","))' 2>/dev/null)
-      if [ "${#fresh[@]}" -ne 4 ]; then
+        --jq '.state, (.draft|tostring), .head.sha, ((.labels // []) | map(.name) | join(",")), ((.head.repo.full_name // "") == .base.repo.full_name | tostring)' 2>/dev/null)
+      if [ "${#fresh[@]}" -ne 5 ]; then
         premerge="skip:fresh-read-unreadable"
       else
         premerge="$(lane_premerge_verdict "$REQUIRE_LABEL" "${LANE_LABEL_WAIVED[$action_num]:-}" \
-          "$action_sha" "${fresh[0]}" "${fresh[1]}" "${fresh[2]}" "${fresh[3]}")"
+          "$action_sha" "${fresh[0]}" "${fresh[1]}" "${fresh[2]}" "${fresh[3]}" "${fresh[4]}")"
       fi
       if [ "$premerge" != "ok" ]; then
         echo "::warning::lane: #$action_num NOT merged — $premerge on a fresh read immediately before the merge call (the walk had ranked it $action_verdict). Skipped for this pass; nothing else in the batch changes."

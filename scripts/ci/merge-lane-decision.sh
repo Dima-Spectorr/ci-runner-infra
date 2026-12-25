@@ -1079,10 +1079,10 @@ lane_tested_tip_verdict() {
 # lane_premerge_verdict — may the merge call go out, on a read made just now?
 #
 #   lane_premerge_verdict <require_label> <waived_sha> <verified_sha> \
-#                         <state> <draft> <head_sha> <labels>
+#                         <state> <draft> <head_sha> <labels> <same_repo>
 #
 # Prints `ok`, or `skip:<why>`. The first three are what the lane decided on;
-# the last four are a FRESH read of the pull request taken immediately before
+# the last five are a FRESH read of the pull request taken immediately before
 # the merge call (#1514).
 #
 # WHY THE WALK'S READ IS NOT ENOUGH. The walk reads every candidate first and
@@ -1099,12 +1099,15 @@ lane_tested_tip_verdict() {
 # a hold and never was; draft is. `waived_sha` is the head a pin-bump waiver was
 # granted for, and it waives the label for that head only.
 #
+# `same_repo` is `true` when the head branch lives in this repository. A fork's
+# pull request is skipped, labelled or not: a person merges it by hand.
+#
 # FAILS CLOSED. An empty or unexpected field is a read the lane does not
 # understand, and the answer to that is "do not merge this pass", never a guess.
 # ---------------------------------------------------------------------------
 lane_premerge_verdict() {
   local require="${1:-}" waived="${2:-}" verified="${3:-}"
-  local state="${4:-}" draft="${5:-}" head="${6:-}" labels="${7:-}"
+  local state="${4:-}" draft="${5:-}" head="${6:-}" labels="${7:-}" same_repo="${8:-}"
   if [ -z "$verified" ] || [ -z "$head" ] || [ -z "$state" ]; then
     echo "skip:fresh-read-unreadable"
     return 0
@@ -1117,6 +1120,17 @@ lane_premerge_verdict() {
     false) ;;
     true)
       echo "skip:draft"
+      return 0
+      ;;
+    *)
+      echo "skip:fresh-read-unreadable"
+      return 0
+      ;;
+  esac
+  case "$same_repo" in
+    true) ;;
+    false)
+      echo "skip:fork"
       return 0
       ;;
     *)

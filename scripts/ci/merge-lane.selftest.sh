@@ -2146,6 +2146,18 @@ skips_a_draft_before_it_spends_anything() {
   before "$code" '^    if \[ "\$draft" = "true" \]; then$' 'mapfile -t detail_lines'
 }
 
+# A fork is refused from the list read too: above the label gate, so nothing
+# admits it, and above everything that could put its head in a batch.
+skips_a_fork_before_it_spends_anything() {
+  local code
+  code=$(code_of "$1")
+  matches "$code" 'grep -qxF -- "\$num" "\$LANE_SNAP/forks"' || return 1
+  matches "$code" '\[ ! -f "\$LANE_SNAP/forks" \] \|\| grep -qxF' || return 1
+  matches "$code" 'queue_row 9 "\$num" "\$list_title" skip:fork' || return 1
+  before "$code" 'grep -qxF -- "\$num" "\$LANE_SNAP/forks"' '",\$list_labels," != ' || return 1
+  before "$code" 'grep -qxF -- "\$num" "\$LANE_SNAP/forks"' 'mapfile -t detail_lines'
+}
+
 # Every `gh api` goes through a counter that survives a subshell, and the run
 # says what it spent — without that, an exhausted quota cannot be attributed.
 counts_what_it_spends() {
@@ -2998,6 +3010,13 @@ check tells_a_rate_limit_from_a_missing_grant "$DRIVER" "a rate-limited status r
 mutate "a draft goes back to being judged after the per-candidate reads" "$DRIVER" \
   's@^    if \[ "\$draft" = "true" \]; then$@    if false; then@' \
   skips_a_draft_before_it_spends_anything
+check skips_a_fork_before_it_spends_anything "$DRIVER" "a pull request from another repository is the lane's to merge, when a person is meant to merge it by hand"
+mutate "a fork is a candidate like any other" "$DRIVER" \
+  's@grep -qxF -- "\$num" "\$LANE_SNAP/forks"@false@' \
+  skips_a_fork_before_it_spends_anything
+mutate "a missing list of forks reads as no forks" "$DRIVER" \
+  's@\[ ! -f "\$LANE_SNAP/forks" \] ||@false ||@' \
+  skips_a_fork_before_it_spends_anything
 mutate "the call counter is bypassed" "$DRIVER" \
   's@printf \. >>"\$LANE_CALLS"@:@' \
   counts_what_it_spends
@@ -4252,6 +4271,7 @@ behavioural_premerge_cases() {
       *'repos/owner/repo/pulls/7 '*'--jq'*)
         [ -f "$fix/fresh" ] || return 1
         cat "$fix/fresh"
+        echo "${SAME_REPO-true}"
         ;;
       # The base's recent commits, already shaped by `--jq` as "sha subject".
       *'repos/owner/repo/commits?sha=main'*)
@@ -4285,6 +4305,8 @@ behavioural_premerge_cases() {
   _pm_case "an unreadable fresh read — no merge call" held ready-to-merge __none__
   _pm_case "still labelled, open, same head — merges" merged ready-to-merge $'open\nfalse\n'"$V"$'\nready-to-merge\n'
   _pm_case "no label gate — the label is not a hold, so it merges" merged '' "$UNLABELLED"
+  SAME_REPO=false _pm_case "a green pull request from a fork — no merge call" held '' "$UNLABELLED"
+  SAME_REPO='' _pm_case "an unread head repository — no merge call" held '' "$UNLABELLED"
   # 2026-11-04: a merge call that got a 502 landed anyway and GitHub kept the
   # pull request open; merging it again added an empty commit to main.
   printf '%s\n' "1111111 fix: other (#6)" "f16ff79 feat: this one (#7)" >"$fix/commits"
@@ -5428,7 +5450,7 @@ numbered_cases() { # <driver> <decision>
       *'repos/owner/repo/pulls/'*'--jq'*)
         local n="${a#*pulls/}"
         n="${n%% *}"
-        printf 'open\nfalse\ns%s\n\n' "$n"
+        printf 'open\nfalse\ns%s\n\ntrue\n' "$n"
         ;;
       *'commits?sha=main'*) return 1 ;;
       *) echo "numbered stub: unexpected gh call '$*'" >&2; return 1 ;;

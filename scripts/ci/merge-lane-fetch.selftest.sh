@@ -679,14 +679,15 @@ fx_detail() { # <num> <mergeable-json> <labels-json> [n-th-read]
     "{\"mergeable\":$2,\"labels\":$3,\"head\":{\"sha\":\"$(sha_of "${5:-$1}")\"},\"title\":\"change $1\"}" "${4:-}"
 }
 build_fixtures() {
-  local q='[{"name":"queue"}]' list='' n draft labels
+  local q='[{"name":"queue"}]' list='' n draft fork labels
   fx "repos/$REPO/commits/main" '{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}}'
   fx "repos/$REPO/rules/branches/main" '[{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true}}]'
   fx_checks bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb completed '"success"'
   for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
-    draft=false labels="$q"
+    draft=false fork=false labels="$q"
     case "$n" in
-      1 | 12) draft=true ;;
+      1) draft=true ;;
+      12) fork=true ;;
       2) labels='[]' ;;
       10) labels='[{"name":"queue"},{"name":"merge-lane/priority-5"}]' ;;
     esac
@@ -695,7 +696,7 @@ build_fixtures() {
     # read from the REST fixtures below, as the cases here were written.
     [ "$n" -ne 11 ] || list="$list]}}}}"$'\n''{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":['
     [ "$n" -eq 1 ] || [ "$n" -eq 11 ] || list="$list,"
-    list="$list{\"number\":$n,\"headRefOid\":\"$(sha_of "$n")\",\"isDraft\":$draft,\"labels\":{\"nodes\":$labels},\"title\":\"change $n\",\"mergeable\":\"UNKNOWN\",\"author\":{\"__typename\":\"User\",\"login\":\"someone\"},\"commits\":{\"nodes\":[]}}"
+    list="$list{\"number\":$n,\"headRefOid\":\"$(sha_of "$n")\",\"isDraft\":$draft,\"isCrossRepository\":$fork,\"labels\":{\"nodes\":$labels},\"title\":\"change $n\",\"mergeable\":\"UNKNOWN\",\"author\":{\"__typename\":\"User\",\"login\":\"someone\"},\"commits\":{\"nodes\":[]}}"
     fx_checks "$(sha_of "$n")" completed '"success"'
     fx_detail "$n" true "$labels"
     fx "repos/$REPO/compare/main...$(sha_of "$n")" '{"behind_by":0}'
@@ -794,10 +795,10 @@ cases_e2e() {
   kinds=0
   for want in '#1 skip:draft' '#2 skip:no-label' '#3 skip:red' '#4 merge:' '#5 update:' '#6 skip:conflict' \
     '#8 wait:detail-unreadable' '#9 wait:base-comparison-unreadable' '#10 merge:' '#13 head moved' '#13 merge:' \
-    '#7 drop:' 'dry-run — would take'; do
+    '#7 drop:' '#12 skip:fork' 'dry-run — would take'; do
     if [ "$(grep -cF -- "$want" "$s/log")" -gt 0 ]; then kinds=$((kinds + 1)); else echo "  (serial run has no line with '$want')" >&2; fi
   done
-  [ "$kinds" -eq 13 ]
+  [ "$kinds" -eq 14 ]
   say e2e-queue-is-mixed $?
 }
 
@@ -1072,7 +1073,7 @@ cases_quota() { # <fetch-file>
 # stand-in answers that page the way gh does: body on stdout, exit 1.
 # ---------------------------------------------------------------------------
 snap_node() { # <number> <sha> <mergeable> <author-json> <commits-json>
-  printf '{"number":%s,"isDraft":false,"title":"change %s\\r\\nmore","headRefOid":"%s","mergeable":"%s","author":%s,"labels":{"nodes":[{"name":"queue"}]},"commits":{"nodes":%s}}' \
+  printf '{"number":%s,"isDraft":false,"isCrossRepository":false,"title":"change %s\\r\\nmore","headRefOid":"%s","mergeable":"%s","author":%s,"labels":{"nodes":[{"name":"queue"}]},"commits":{"nodes":%s}}' \
     "$1" "$1" "$2" "$3" "$4" "$5"
 }
 snap_suite() { # <id> <app-json> <workflow-run-json> <more-runs> <runs-json>
@@ -1181,6 +1182,15 @@ cases_snap() { # <fetch-file>
 
     [ "$(printf '%s\n' "$fields" | sed -n '2,6p' | tr '\n' '|')" = "$a|false|queue|change 21  more|someone|" ]
     say snap-list-fields-in-rest-order $?
+
+    # Only a plain `false` is this repository's own: a page without the field
+    # must not read as "no forks".
+    mkdir "$d/forks"
+    printf '%s\n' '{"number":1,"isCrossRepository":false}' '{"number":2,"isCrossRepository":true}' \
+      '{"number":3,"isCrossRepository":null}' '{"number":4}' >"$d/forks/in"
+    lane_snap_write "$d/forks/in" "$REPO" "$d/forks" >/dev/null
+    [ "$(tr '\n' ' ' <"$d/forks/forks")" = '2 3 4 ' ] && [ -e "$d/snap/forks" ] && [ ! -s "$d/snap/forks" ]
+    say snap-names-every-fork $?
 
     [ "$(printf '%s\n' "$fields" | sed -n '12p')" = 'pin-bot[bot]' ] && [ -z "$(printf '%s\n' "$fields" | sed -n '18p')" ]
     say snap-bot-login-in-rest-form $?
@@ -1588,7 +1598,7 @@ tally_lines "$(cases_kill "$FETCH" 2>&1)" 2 kill
 tally_lines "$(cases_shell "$FETCH" 2>&1)" 2 shell
 tally_lines "$(cases_retry "$FETCH" 2>&1)" 12 retry
 tally_lines "$(cases_quota "$FETCH" 2>&1)" 6 quota
-tally_lines "$(cases_snap "$FETCH" 2>&1)" 15 snap
+tally_lines "$(cases_snap "$FETCH" 2>&1)" 16 snap
 tally_lines "$(cases_par "$FETCH" 2>&1)" 8 "parallel open list"
 tally_lines "$(cases_heavy "$FETCH" 2>&1)" 5 "heavy open list page"
 
@@ -1598,6 +1608,8 @@ mutant "a refusal's headers are dropped" cases_quota "$FETCH"   's|^  lane_quota
 mutant "another bucket's window is taken for the REST quota" cases_quota "$FETCH"   's|^    graphql) file="\$LANE_QUOTA.graphql" ;;$|    graphql) file="$LANE_QUOTA" ;;|' quota-kept-over-another-bucket-and-a-bare-answer
 mutant "the graphql window is dropped" cases_quota "$FETCH"   's|^    graphql) file="\$LANE_QUOTA.graphql" ;;$|    graphql) return 0 ;;|' quota-graphql-noted-apart
 
+mutant "a head GitHub did not place is taken for this repository's own" cases_snap "$FETCH" \
+  's/select(\.isCrossRepository != false)/select(.isCrossRepository == true)/' snap-names-every-fork
 mutant "the list reads one page" cases_snap "$FETCH" \
   's|^    \[ "\$more" != - \] \|\| break$|    break|' snap-reads-every-page-by-cursor
 mutant "the next page is asked without its cursor" cases_snap "$FETCH" \
