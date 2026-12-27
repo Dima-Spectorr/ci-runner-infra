@@ -1883,6 +1883,102 @@ cut_mutant "the head a job stopped on is closed as if it had been read" merge-la
 cut_mutant "a pass that ran out of time acts on nothing" merge-lane.sh \
   '/^  if \[ "\$truncated_at" -ge 0 \]; then$/a\    candidates=()' cut-still-acts-on-what-it-read
 
+# --- a red base and what counts as its repair (IntegrateIT#48757) -------------
+# The incident of 2026-12-26, whole driver: `main-health` AND the required check
+# are red on the base. A pull request's `build` is green whatever it changes,
+# because it tests less than `build` on the base does. Three candidates, all
+# green on `build` and all containing the red tip, in the order the lane reads:
+#   21  `main-health` never ran on it — repairs nothing, was merged
+#   22  `main-health` ran on it and failed
+#   23  `main-health` passed on it — the repair
+# A second queue holds 21 alone: nothing merges, and the lane runs the check.
+red_checks() { # <sha> <build-conclusion> [main-health-conclusion]
+  local runs='' name end
+  for name in ${3:+main-health} build; do
+    end="$2"
+    [ "$name" = build ] || end="$3"
+    runs="$runs${runs:+,}{\"name\":\"$name\",\"status\":\"completed\",\"conclusion\":\"$end\",\"completed_at\":\"2026-01-02T00:00:00Z\",\"started_at\":\"2026-01-02T00:00:00Z\",\"app\":{\"slug\":\"ci\"},\"check_suite\":{\"id\":7}}"
+  done
+  fx_checks "$1" completed '"success"'
+  fx "repos/$REPO/commits/$1/check-runs" "{\"check_runs\":[$runs]}"
+}
+build_red_fixtures() { # <dir> <number>...
+  local FX_DIR="$1" tip=cccccccccccccccccccccccccccccccccccccccc n list=''
+  shift
+  mkdir "$FX_DIR"
+  fx "repos/$REPO/commits/main" "{\"sha\":\"$tip\",\"commit\":{\"committer\":{\"date\":\"2026-01-01T00:00:00Z\"}}}"
+  fx "repos/$REPO/rules/branches/main" '[{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true}}]'
+  red_checks "$tip" failure failure
+  # The run behind the red check, already past its retries; none on any head.
+  fx "repos/$REPO/actions/runs" '{"workflow_runs":[{"id":9,"workflow_id":42,"name":"main-health","conclusion":"failure","run_attempt":3}]}'
+  fx "repos/$REPO/actions/runs/9/jobs" '{"jobs":[{"name":"main-health","conclusion":"failure","steps":[{"name":"typecheck","conclusion":"failure"}]}]}'
+  fx "repos/$REPO/actions/workflows/42/runs" '{"workflow_runs":[]}'
+  for n in "$@"; do
+    list="$list${list:+,}{\"number\":$n,\"headRefOid\":\"$(sha_of "$n")\",\"isDraft\":false,\"isCrossRepository\":false,\"labels\":{\"nodes\":[{\"name\":\"queue\"}]},\"title\":\"change $n\",\"mergeable\":\"UNKNOWN\",\"author\":{\"__typename\":\"User\",\"login\":\"someone\"},\"commits\":{\"nodes\":[]}}"
+    fx "repos/$REPO/pulls/$n" "{\"mergeable\":true,\"labels\":[{\"name\":\"queue\"}],\"head\":{\"sha\":\"$(sha_of "$n")\",\"ref\":\"change-$n\",\"repo\":{\"full_name\":\"$REPO\"}},\"base\":{\"repo\":{\"full_name\":\"$REPO\"}},\"title\":\"change $n\"}"
+    fx "repos/$REPO/compare/main...$(sha_of "$n")" '{"behind_by":0}'
+    case "$n" in
+      21) red_checks "$(sha_of "$n")" success ;;
+      22) red_checks "$(sha_of "$n")" success failure ;;
+      23) red_checks "$(sha_of "$n")" success success ;;
+    esac
+  done
+  fx graphql '{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":['"$list"']}}}}'
+}
+red_runs() { # <scripts-dir> <tag-suffix>
+  GH_STUB_FIXTURES="$WORK/fix.red" BASE_HEALTH_CHECKS=main-health lane_run "$1" 1 "red$2"
+  GH_STUB_FIXTURES="$WORK/fix.redonly" BASE_HEALTH_CHECKS=main-health lane_run "$1" 1 "redonly$2"
+}
+# <three-candidate-run-tag> <unproven-alone-run-tag>
+cases_red() {
+  local r="$WORK/run.$1/log" o="$WORK/run.$2/log"
+  # The base really is red, on both checks, in both runs.
+  grep -q "^lane: base is red on main-health " "$r" && grep -q "^lane: base is red on main-health " "$o"
+  say red-base-is-red $?
+  grep -q '^lane: #21 wait:base-red fixes=0/1 ' "$r" && grep -q '^lane: #21 wait:base-red fixes=0/1 ' "$o" \
+    && ! grep -q 'would take .* on #' "$o"
+  say red-unproven-candidate-waits $?
+  grep -qF "lane: dry-run — would dispatch 'main-health' on #21 (change-21 @ " "$o"
+  say red-check-is-run-on-the-candidate $?
+  grep -q '^lane: #22 wait:base-red fixes=0/1 ' "$r"
+  say red-failed-candidate-waits $?
+  grep -q '^lane: #23 merge:base-fix fixes=1/1 ' "$r" \
+    && [ "$(grep -c 'would take .* on #' "$r")" -eq 1 ] && grep -q 'would take .* on #23$' "$r"
+  say red-only-the-repair-merges $?
+}
+build_red_fixtures "$WORK/fix.red" 21 22 23
+build_red_fixtures "$WORK/fix.redonly" 21
+red_runs "$real" ''
+tally_lines "$(cases_red red redonly 2>&1)" 5 "red base"
+if [ "$FAIL" -gt 0 ]; then
+  echo '--- red base, three candidates ---'
+  cat "$WORK/run.red/log"
+  echo '--- red base, the unproven candidate alone ---'
+  cat "$WORK/run.redonly/log"
+fi
+# <description> <file-name> <sed-program> <id>
+red_mutant() {
+  local desc="$1" name="$2" prog="$3" id="$4" dir out
+  dir="$(scripts_copy red)"
+  if ! sed "$prog" "$HERE/$name" >"$dir/$name" 2>/dev/null; then
+    bad "the mutation program is not valid sed, so it asserts nothing: $desc"
+    return
+  fi
+  if cmp -s "$dir/$name" "$HERE/$name"; then
+    bad "mutation changed nothing, so it asserts nothing: $desc"
+    return
+  fi
+  red_runs "$dir" .m
+  out="$(cases_red red.m redonly.m 2>/dev/null)"
+  if [ "$(printf '%s\n' "$out" | grep -cxF -- "FAIL $id")" -eq 1 ]; then ok; else bad "mutation not detected by '$id': $desc"; fi
+}
+red_mutant "a check that never ran on the head counts as passed" merge-lane-decision.sh \
+  's@\[ "\${seen\[\$name\]:-}" = "success" \]; then passed@[ "${seen[$name]:-}" != "failed" ]; then passed@' red-unproven-candidate-waits
+red_mutant "a check that failed on the head counts as passed" merge-lane-decision.sh \
+  's@\[ "\${seen\[\$name\]:-}" = "success" \]; then passed@[ -n "${seen[$name]:-}" ]; then passed@' red-failed-candidate-waits
+red_mutant "the check is never run on a candidate" merge-lane.sh \
+  '/^        lane_base_dispatch_fix "\$num" /d' red-check-is-run-on-the-candidate
+
 # --- how long the run waited --------------------------------------------------
 # An empty queue: the line is printed before the list is read, so these runs
 # need no pull request and cost four reads each.

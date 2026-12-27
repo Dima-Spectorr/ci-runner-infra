@@ -154,9 +154,6 @@ LANE_BASE_STATES="$LANE_TMP/base-health-states"
 # that turns the halt into "only a demonstrated fix merges".
 LANE_BASE_RED=''
 LANE_BASE_FAILING=()
-# The REQUIRED checks failing on that red tip, read only when a failing name is
-# outside the required list — they stand in for a push-only one (#1482).
-LANE_BASE_REQ_FAILING=()
 LANE_BASE_FIX_MERGED=''
 
 # ---------------------------------------------------------------------------
@@ -2024,8 +2021,8 @@ lane_base_rerun_failed() { # <base-sha>
 # Only `success` counts. A check that SKIPPED on the fix has not shown the break
 # is gone: it may have skipped precisely because the fix did not touch what it
 # covers, and admitting that would merge onto a red base on no evidence (#1443).
-# A push-only base-health check is the one exception, and stands in for nothing
-# on its own: see `lane_base_fix_count` (#1482).
+# A check the head never ran does not count either, and no other check stands in
+# for it: the lane runs it there (`lane_base_dispatch_fix`, IntegrateIT#48757).
 lane_record_states_of() { # <sha> <states-file> <name>...
   local sha="$1" states="$2"
   shift 2
@@ -2041,9 +2038,7 @@ lane_base_fix_passed() {
   while read -r bucket name; do
     [ -n "$name" ] && seen["$name"]="$bucket"
   done <"$states"
-  # The required checks failing on the base are read too: they stand in for a
-  # push-only base-health check the head can never report (#1482).
-  for name in "${LANE_BASE_FAILING[@]}" "${LANE_BASE_REQ_FAILING[@]}"; do
+  for name in "${LANE_BASE_FAILING[@]}"; do
     if [ -z "${seen[$name]+x}" ]; then
       unread+=("$name")
       seen["$name"]=unread
@@ -2054,8 +2049,7 @@ lane_base_fix_passed() {
   fi
   # The counting rule is `lane_base_fix_count`, tested case by case in the
   # decision selftest.
-  lane_base_fix_count "$states" "$(printf '%s\n' "${LANE_BASE_FAILING[@]}")" \
-    "$(printf '%s\n' "${LANE_BASE_REQ_FAILING[@]}")" "$(printf '%s\n' "${REQUIRED[@]}")"
+  lane_base_fix_count "$states" "$(printf '%s\n' "${LANE_BASE_FAILING[@]}")"
 }
 
 # ---------------------------------------------------------------------------
@@ -2068,9 +2062,9 @@ lane_base_fix_passed() {
 # the decision selftest; this function only gathers its facts and acts on it.
 #
 # WHY (#1830, #1761). IntegrateIT's `main-health` runs on a push to main and
-# never on a pull request, and its required checks never run on a push. When
-# `main-health` alone is red, nothing a head reports can show the fix — so the
-# lane dispatched nothing, counted 0/1 forever, and a person merged by hand
+# never on a pull request. When it is red, nothing a head reports can show the
+# fix, whatever else is red beside it (IntegrateIT#48757) — so the lane
+# dispatched nothing, counted 0/1 forever, and a person merged by hand
 # (2026-12-01, -11, -13). The lane now dispatches the workflow that produced
 # the failing check-run on the base, on the candidate's head branch. The
 # check-run lands on the head sha and is counted on a later pass by the
@@ -2092,7 +2086,7 @@ LANE_BASE_DISPATCH_SPENT=''
 # `<base-sha>\t<check name>\t<workflow id>\t<workflow name>` of the last lookup,
 # so a pass asks the base once however many candidates it walks.
 LANE_BASE_DISPATCH_WF=''
-LANE_BASE_REPAIR_BY_HAND="repair by hand: run that workflow on the fix's branch (Actions → Run workflow), or merge the green fix yourself — docs/merge-lane.md, 'A push-only base-health check'"
+LANE_BASE_REPAIR_BY_HAND="repair by hand: run that workflow on the fix's branch (Actions → Run workflow), or merge the green fix yourself — docs/merge-lane.md, 'The lane runs the base-health check on the fix itself'"
 lane_base_dispatch_fix() {
   local num="$1" sha="$2" states="$3" verdict="$4" behind="$5" red="$6"
   local name='' n b rest bucket='' plan same='' ref='' wf='' wfname='' run='' line='' enc suite err
@@ -2786,26 +2780,6 @@ lane_full_batch_step() {
   return 0
 }
 
-# ---------------------------------------------------------------------------
-# lane_base_read_required_failing — which REQUIRED checks fail on a red tip.
-#
-#   lane_base_read_required_failing <base-sha>
-#
-# Fills `LANE_BASE_REQ_FAILING`. Only asked when a check failing on the base is
-# outside the required list (#1482): `base-health-checks` may name a push-only
-# summary that no pull request ever reports, and what it summarises — the
-# required checks that are red on the same tip — is what a repair must turn
-# green instead. Read as a base tip (`BASE_TIP_READ`), so a superseded run is
-# not a failure; the diagnostics file is left alone, it was printed already.
-# Unreadable reads record nothing, so nothing stands in, and the repair waits.
-lane_base_read_required_failing() {
-  local states="$LANE_TMP/base-required-states"
-  : >"$states"
-  local BASE_TIP_READ=1 LANE_BASE_DIAG=''
-  lane_record_states_of "$1" "$states" "${REQUIRED[@]}"
-  mapfile -t LANE_BASE_REQ_FAILING < <(sed -n 's/^failed //p' "$states")
-}
-
 lane_name_in() { # <name> <list>...
   local want="$1" n
   shift
@@ -3153,7 +3127,6 @@ one_pass() {
   LANE_HALT_REASON=''
   LANE_BASE_RED=''
   LANE_BASE_FAILING=()
-  LANE_BASE_REQ_FAILING=()
   # One base-health dispatch a pass (#1830): cleared with the rest of the pass.
   LANE_BASE_DISPATCH_SPENT=''
   # Read once, and BOTH answers taken from it: whether to halt, and whether
@@ -3181,12 +3154,12 @@ one_pass() {
     local failing_list name
     failing_list="$(IFS=,; echo "${LANE_BASE_FAILING[*]}")"
     echo "lane: base is red on ${failing_list//,/, } — reading the queue for a pull request that fixes it; nothing else merges"
-    # A failing name outside the required list may be a push-only summary no
-    # pull request ever reports (#1482); read what it summarises.
+    # A failing name outside the required list may be a push-only check no pull
+    # request ever reports. Only its own pass on a head counts, so say who runs
+    # it there (#1830, IntegrateIT#48757).
     for name in "${LANE_BASE_FAILING[@]}"; do
       if ! lane_name_in "$name" "${REQUIRED[@]}"; then
-        lane_base_read_required_failing "$base_sha"
-        echo "lane: '$name' is not a required check — a candidate it never ran on shows the fix by passing the required checks failing on the base: ${LANE_BASE_REQ_FAILING[*]:-(none — so the lane runs $name on the first green, up-to-date candidate itself, #1830)}"
+        echo "lane: '$name' is not a required check — a candidate counts as the fix only when '$name' passed on its own head; the lane runs it on the first green, up-to-date candidate it has not run on (#1830)"
         break
       fi
     done

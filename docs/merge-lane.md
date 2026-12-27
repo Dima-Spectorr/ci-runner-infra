@@ -1704,33 +1704,30 @@ one, the lane does not try to prevent it. It **bounds** it, with two things:
    - every check **failing on the base passed** on its head — a *skipped* one
      does not count, because it has not shown the break is gone.
 
-   **A push-only base-health check is shown fixed by the required checks
-   (#1482).** `base-health-checks` may name a summary that runs on a push to the
-   base and never on a pull request (one consumer's `main-health`), so no head
-   can ever report it. When such a check — not in `required-checks`, and with
-   no check-run of that name on the head — is failing on the base, the lane
-   reads the **required** checks on the same red tip, and the head counts as
-   fixing it only if every required check failing there is `success` on the
-   head. If no required check is failing on the base (the summary is red for
-   some other reason) or none can be read, nothing stands in and the candidate
-   waits. The log says `lane: '<name>' is not a required check — … passing the
-   required checks failing on the base: <names>`.
+   **No other check stands in for it (IntegrateIT#48757).**
+   `base-health-checks` may name a check that runs on a push to the base and
+   never on a pull request (one consumer's `main-health`), so no head reports it
+   by itself. From #1482 until v5.203.3 such a check counted as fixed when every
+   *required* check red on the same tip was green on the head. That is wrong as
+   soon as a required check tests less on a pull request than on the base: that
+   consumer's `ci` is a short check on a pull request and the full suite on
+   `main`, so on 2026-12-26 two pull requests that repaired nothing merged as
+   `base-fix`, and each put the real repair behind the tip. Now only the failing
+   check's own `success` on the head counts, whatever else is red beside it.
 
-   **When no required check is red, the lane runs the base-health check on the
-   fix itself (#1830, #1761).** A consumer whose required checks never run on a
-   push to the base has nothing to stand in: the stand-in list is empty
-   whenever the push-only summary alone is red, and every fix used to read
-   `wait:base-red fixes=0/1` until a person merged it (three times in
-   December 2026). So for the **first** candidate in a pass that is otherwise
-   everything a base fix needs — every required check green, `behind_by` 0
-   against the red tip, and a head branch in **this** repository — and whose
-   head has no check-run of the failing name, the lane dispatches the workflow
-   that produced the failing check-run on the base (found from that check-run's
-   suite, never from a file name) on the candidate's head branch:
+   **The lane runs the base-health check on the fix itself (#1830, #1761).** For
+   the **first** candidate in a pass that is otherwise everything a base fix
+   needs — every required check green, `behind_by` 0 against the red tip, and a
+   head branch in **this** repository — and whose head has no check-run of the
+   failing name, the lane dispatches the workflow that produced the failing
+   check-run on the base (found from that check-run's suite, never from a file
+   name) on the candidate's head branch:
    `POST /repos/{o}/{r}/actions/workflows/{id}/dispatches` with `ref=<branch>`.
    Its check-run lands on the head sha, and a later pass counts it by the
    ordinary rule: `success` merges the candidate as `base-fix`; a red result
-   keeps it out like any other failing check. Nothing new is counted.
+   keeps it out like any other failing check. The log says `lane: '<name>' is
+   not a required check — a candidate counts as the fix only when '<name>'
+   passed on its own head; …`.
 
    - **One dispatch a pass**, and never twice for one head: a run of that
      workflow on the head sha in any status means no new dispatch. While it

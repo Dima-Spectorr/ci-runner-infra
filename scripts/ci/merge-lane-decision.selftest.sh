@@ -528,17 +528,18 @@ basefix "skip:red" "a verdict that was never going to act passes through unchang
 basefix "wait:review" "a review hold stays a review hold" "wait:review grace" 0 2 2
 
 # ---------------------------------------------------------------------------
-# #1482 — A PUSH-ONLY BASE-HEALTH CHECK IS SHOWN FIXED BY THE REQUIRED CHECKS.
-# IntegrateIT: `main-health` runs on a push to main and never on a pull request,
-# so no head reports it. fixcount runs `lane_base_fix_count` on a head-states
-# file and feeds its count to `lane_base_fix_verdict`, exactly as the driver
-# does. args: head-states-lines failing base-required-failing required
+# IntegrateIT#48757 — A FAILING BASE CHECK IS SHOWN FIXED ONLY BY ITS OWN PASS.
+# `main-health` runs on a push to main and never on a pull request by itself.
+# fixcount runs `lane_base_fix_count` on a head-states file and feeds its count
+# to `lane_base_fix_verdict`, exactly as the driver does. The red-main case end
+# to end, base read included, is in merge-lane-fetch.selftest.sh.
+# args: head-states-lines failing
 FIXDIR="$(mktemp -d)"
 trap 'rm -rf "$FIXDIR"' EXIT
 fixcount() {
   local want="$1" desc="$2" states="$FIXDIR/states" failing="$4" fixed got nfail
   printf '%b' "$3" >"$states"
-  fixed=$(lane_base_fix_count "$states" "$failing" "$5" "$6")
+  fixed=$(lane_base_fix_count "$states" "$failing")
   nfail=$(printf '%s\n' "$failing" | grep -c . || true)
   got=$(lane_base_fix_verdict "merge:ready" 0 "$fixed" "$nfail")
   if [[ "$got" == "$want"* ]]; then
@@ -548,49 +549,37 @@ fixcount() {
     printf 'FAIL: %s\n  states: %s\n  want: %s*\n  got:  %s\n' "$desc" "$3" "$want" "$got"
   fi
 }
-REQ=$'ci\ngeneric-binary'
 GREEN_HEAD='success ci\nsuccess generic-binary\nabsent main-health\n'
+fixcount "wait:base-red fixes=0/1 " \
+  "main-health red on the base and never run on the head: a green ci shows nothing" \
+  "$GREEN_HEAD" main-health
+fixcount "wait:base-red fixes=1/2 " \
+  "ci and main-health both red on the base: a green ci counts for ci alone" \
+  "$GREEN_HEAD" $'ci\nmain-health'
 fixcount "merge:base-fix fixes=1/1" \
-  "push-only base-health red + required ci red on the base + PR ci success merges" \
-  "$GREEN_HEAD" main-health ci "$REQ"
+  "main-health passed on the head: the fix is shown and merges" \
+  'success ci\nsuccess generic-binary\nsuccess main-health\n' main-health
+fixcount "merge:base-fix fixes=2/2" \
+  "both failing checks passed on the head: merges" \
+  'success ci\nsuccess generic-binary\nsuccess main-health\n' $'ci\nmain-health'
 fixcount "wait:base-red fixes=0/1 " \
-  "the same, but the PR's ci is failing: it waits" \
-  'failed ci\nsuccess generic-binary\nabsent main-health\n' main-health ci "$REQ"
+  "main-health ran on the head and failed: waits" \
+  'success ci\nsuccess generic-binary\nfailed main-health\n' main-health
 fixcount "wait:base-red fixes=0/1 " \
-  "base-health red with no required check failing on the base waits (fail closed)" \
-  "$GREEN_HEAD" main-health "" "$REQ"
+  "main-health still running on the head: waits" \
+  'success ci\nsuccess generic-binary\npending main-health\n' main-health
 fixcount "wait:base-red fixes=0/1 " \
-  "a skipped required check is not a demonstration, even standing in" \
-  'skipped ci\nsuccess generic-binary\nabsent main-health\n' main-health ci "$REQ"
+  "main-health skipped on the head is not a pass (#1443)" \
+  'success ci\nsuccess generic-binary\nskipped main-health\n' main-health
+fixcount "wait:base-red fixes=1/2 " \
+  "a skipped check beside a passed one is not a pass (#1443)" \
+  'success ci\nsuccess generic-binary\nskipped lint\n' $'ci\nlint'
 fixcount "wait:base-red fixes=0/1 " \
-  "every required check failing on the base must pass, not just one" \
-  'success ci\nfailed generic-binary\nabsent main-health\n' main-health $'ci\ngeneric-binary' "$REQ"
-fixcount "wait:base-red fixes=0/1 " \
-  "a base-health check the head has not reported YET is pending, not push-only" \
-  'success ci\nsuccess generic-binary\npending main-health\n' main-health ci "$REQ"
-fixcount "wait:base-red fixes=0/1 " \
-  "a base-health check that RAN on the head and failed is not stood in for" \
-  'success ci\nsuccess generic-binary\nfailed main-health\n' main-health ci "$REQ"
-fixcount "wait:base-red fixes=0/1 " \
-  "an absent REQUIRED check never stands in for itself" \
-  'absent ci\nsuccess generic-binary\n' ci ci "$REQ"
+  "an absent required check shows nothing" \
+  'absent ci\nsuccess generic-binary\n' ci
 fixcount "wait:base-red fixes=0/1 " \
   "an unreadable head (no states at all) counts nothing" \
-  '' main-health ci "$REQ"
-fixcount "merge:base-fix fixes=2/2" \
-  "a failing required check is still counted on its own success beside a push-only one" \
-  "$GREEN_HEAD" $'ci\nmain-health' ci "$REQ"
-fixcount "wait:base-red fixes=1/2 " \
-  "a skipped base-health check that ran on PRs is still not a pass (#1443)" \
-  'success ci\nsuccess generic-binary\nskipped lint\n' $'ci\nlint' ci "$REQ"
-# #1830: once the lane has RUN the push-only check on the head, its result is
-# counted by the ordinary rule, with no required check failing on the base.
-fixcount "merge:base-fix fixes=1/1" \
-  "a dispatched base-health run that passed on the head merges, nothing standing in" \
-  'success ci\nsuccess generic-binary\nsuccess main-health\n' main-health "" "$REQ"
-fixcount "wait:base-red fixes=0/1 " \
-  "a dispatched base-health run that FAILED on the head still waits (fail closed)" \
-  'success ci\nsuccess generic-binary\nfailed main-health\n' main-health "" "$REQ"
+  '' main-health
 
 # ---------------------------------------------------------------------------
 # #1830 / #1761 — RUN THE PUSH-ONLY CHECK ON THE FIX, ONCE, NEVER ON A FORK.
