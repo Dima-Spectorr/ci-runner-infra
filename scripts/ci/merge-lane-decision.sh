@@ -437,62 +437,40 @@ lane_base_fix_verdict() {
 # ---------------------------------------------------------------------------
 # lane_base_fix_count — how many of the base's failing checks a head has fixed.
 #
-#   lane_base_fix_count <head-states> <failing> <base-required-failing> <required>
+#   lane_base_fix_count <head-states> <failing>
 #
 # <head-states> is the `<bucket> <name>` file `check_counts` writes for the
-# head. The other three are newline-separated name lists: the base-health
-# checks failing on the red tip, the REQUIRED checks failing on that same tip,
-# and the required list itself. Prints the count `lane_base_fix_verdict` takes
-# as <fixed>.
+# head, <failing> the newline-separated base-health checks failing on the red
+# tip. Prints the count `lane_base_fix_verdict` takes as <fixed>.
 #
-# A failing check counts when it is `success` on the head. A skip never counts:
-# it may have skipped precisely because the head did not touch what it covers,
-# and admitting that merges onto a red base on no evidence (#1443).
+# A failing check counts when it is `success` ON THIS HEAD, and in no other way.
+# A skip never counts: it may have skipped precisely because the head did not
+# touch what it covers, and admitting that merges onto a red base on no evidence
+# (#1443). An absent one never counts either.
 #
-# A PUSH-ONLY BASE-HEALTH CHECK IS SHOWN FIXED BY THE REQUIRED CHECKS (#1482).
-# `base-health-checks` may name a check that runs on a push to the base and
-# never on a pull request — IntegrateIT's `main-health`. No head can ever report
-# it, so counting only its own `success` refused every repair forever: lane run
-# 37278255198, `#23682 wait:base-red fixes=0/1` with `ci`, `build`,
-# `typecheck + lint` and `generic-binary` all green at behind=0, and the whole
-# repository frozen behind it. Such a check — not a required one, and with NO
-# check-run of that name on the head (`absent`) — counts as fixed when every
-# required check failing on the base tip is `success` on the head. Those do run
-# on pull requests, and they are what turned the summary red.
-#
-# Fail closed: with no required check failing on the base (the summary is red
-# for some other reason), or none readable, there is nothing to stand in for it
-# and it does not count. A head that merely has not reported it yet is
-# `pending`, not `absent`, and does not count either.
+# NO OTHER CHECK STANDS IN FOR IT (IntegrateIT#48757). From #1482 a push-only
+# base-health check no head had reported counted as fixed when every REQUIRED
+# check failing on the red tip was `success` on the head. That holds only while
+# a required check tests the same thing on both sides. IntegrateIT's `ci` is a
+# short check on a pull request and the full suite on main, under one name: on
+# 2026-12-26 `main-health` and `ci` were both red on main, and #48701 and #48753
+# merged as `base-fix` on a green short `ci` while repairing nothing. Each moved
+# the red tip and put the real repair behind it. The lane cannot see from a name
+# that two runs test different things, so it asks the failing check itself:
+# `lane_base_dispatch_verdict` below runs it on the candidate.
 # ---------------------------------------------------------------------------
 lane_base_fix_count() {
-  local states="${1:-}" failing="${2:-}" req_failing="${3:-}" required="${4:-}"
-  local bucket name proxy='' passed=0
-  local -A seen=() req=()
+  local states="${1:-}" failing="${2:-}"
+  local bucket name passed=0
+  local -A seen=()
   if [ -n "$states" ] && [ -r "$states" ]; then
     while read -r bucket name; do
       [ -n "$name" ] && seen["$name"]="$bucket"
     done <"$states"
   fi
   while IFS= read -r name; do
-    [ -n "$name" ] && req["$name"]=1
-  done <<<"$required"
-  # `yes` only when at least one required check failed on the base AND every
-  # one of them passed on this head; a single miss, or an empty list, is no.
-  while IFS= read -r name; do
     [ -n "$name" ] || continue
-    if [ "${seen[$name]:-}" = "success" ]; then
-      [ -n "$proxy" ] || proxy=yes
-    else
-      proxy=no
-    fi
-  done <<<"$req_failing"
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    [ "${seen[$name]:-}" = "success" ] && passed=$((passed + 1)) && continue
-    if [ "${seen[$name]:-}" = "absent" ] && [ -z "${req[$name]+x}" ] && [ "$proxy" = "yes" ]; then
-      passed=$((passed + 1))
-    fi
+    if [ "${seen[$name]:-}" = "success" ]; then passed=$((passed + 1)); fi
   done <<<"$failing"
   echo "$passed"
 }
@@ -504,12 +482,10 @@ lane_base_fix_count() {
 #   lane_base_dispatch_verdict <verdict> <behind> <bucket> <spent> \
 #                              <same-repo> <workflow-id> <run>
 #
-# THE DEADLOCK THIS ENDS. The stand-in above needs a REQUIRED check failing on
-# the red tip. On IntegrateIT the required checks never run on a push to main,
-# so that list is empty whenever `main-health` alone is red, and every fix read
+# THE DEADLOCK THIS ENDS. A check that is red on the base and never runs on a
+# pull request is never `success` on a head by itself, so every fix read
 # `wait:base-red fixes=0/1` until a person merged it by hand: 2026-12-01 (seven
-# hours), 2026-12-11 and 2026-12-13. Nothing the head reports can ever count,
-# because the check that is red never runs on a pull request.
+# hours), 2026-12-11 and 2026-12-13.
 #
 # So the lane runs it there. The driver dispatches the workflow that produced
 # the failing check-run on the BASE, on the candidate's head branch; its
